@@ -101,3 +101,57 @@ describe('frontmatterDiff', () => {
     ])
   })
 })
+
+describe('skill history', () => {
+  const skill = itemFixture({
+    id: 'id-k3',
+    handle: 'K3',
+    space: 'skills',
+    type: null,
+    confidence: null,
+    revision: 2,
+    title: 'Review a PR',
+    extra: { name: 'review-prs', description: 'Review pull requests.' },
+  })
+  const rev = (n: number, name: string, description: string) => ({
+    ...summary(n, n === 1 ? 'create' : 'update'),
+    title: 'Review a PR',
+    body: 'Read the diff.\n',
+    frontmatter: { spoor_id: 'id-k3', title: 'Review a PR', tags: [], anchors: [], name, description },
+  })
+  const routes = (role: 'viewer' | 'editor', can: boolean) => ({
+    ...baseRoutes(role, 'acme', { can_edit_library: can }),
+    'GET /api/v1/projects/acme/items/K3': [200, skill] as [number, unknown],
+    'GET /api/v1/projects/acme/items/K3/revisions': [
+      200,
+      { items: [summary(2, 'update'), summary(1, 'create')], next_cursor: null },
+    ] as [number, unknown],
+    'GET /api/v1/projects/acme/items/K3/revisions/1': [
+      200,
+      rev(1, 'review-pr', 'Review a pull request.'),
+    ] as [number, unknown],
+    'GET /api/v1/projects/acme/items/K3/revisions/2': [
+      200,
+      rev(2, 'review-prs', 'Review pull requests.'),
+    ] as [number, unknown],
+  })
+
+  it('shows the renamed skill in the diff and restores name and description with the version', async () => {
+    mockApi(routes('viewer', true))
+    const { router } = renderApp('/projects/acme/i/K3/history?rev=1&base=none')
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: 'Restore this version' }))
+    await waitFor(() => expect(router.state.location.pathname).toBe('/projects/acme/i/K3/edit'))
+    expect(await screen.findByText(/Loaded r1 into the form/)).toBeInTheDocument()
+    expect(screen.getByLabelText(/^Name/)).toHaveValue('review-pr')
+    expect(screen.getByLabelText(/^Description/)).toHaveValue('Review a pull request.')
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
+  })
+
+  it('offers no restore to an editor without the library right', async () => {
+    mockApi(routes('editor', false))
+    renderApp('/projects/acme/i/K3/history?rev=1&base=none')
+    expect(await screen.findByRole('region', { name: 'Body' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Restore this version' })).not.toBeInTheDocument()
+  })
+})

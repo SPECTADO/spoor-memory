@@ -19,7 +19,9 @@ RUN pnpm -r build
 # pnpm 10 deploy relies on injectWorkspacePackages: true (set in pnpm-workspace.yaml)
 RUN pnpm --filter @spoor/server deploy --prod /out \
  && cp -r packages/server/drizzle /out/drizzle \
- && cp -r packages/server/scripts /out/scripts
+ && cp -r packages/server/scripts /out/scripts \
+ && test -f /out/dist/index.js \
+ && test -f /out/dist/updater.js
 
 # ---- model: bake the embedding weights, then prove they load offline --------------------------
 FROM build AS model
@@ -55,6 +57,8 @@ COPY --from=build --chown=node:node /repo/packages/web/dist /app/web
 COPY --from=model --chown=node:node /opt/spoor/models /opt/spoor/models
 USER node
 EXPOSE 3000
+# The same image also runs the optional `updater` compose service and its one-shot worker
+# (`node dist/updater.js`, one-click update): compose sets that command, user 0:0 and the Docker socket there.
 HEALTHCHECK --interval=15s --timeout=5s --start-period=120s --retries=5 \
   CMD node -e "fetch('http://127.0.0.1:'+(process.env.SPOOR_PORT||3000)+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 CMD ["node", "dist/index.js"]

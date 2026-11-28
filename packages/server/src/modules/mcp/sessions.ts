@@ -1,11 +1,11 @@
 /**
- * The in-memory MCP session table (docs/design/mcp.md section 3): one `McpServer` + transport per session,
- * bound to the token that created it; idle TTL 30 min (swept every 5 min, `mcp-session-sweep`), at most 20
+ * The in-memory MCP session table (docs/design/mcp.md section 3), for 2025-era clients only (a 2026-07-28
+ * client is served statelessly and never gets a session): one `McpServer` + transport per session, bound to
+ * the token that created it; idle TTL 30 min (swept every 5 min, `mcp-session-sweep`), at most 20
  * sessions per token and 2000 in total, the least recently used one evicted. A restart empties it; clients
  * get 404 and re-initialize.
  */
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
-import type { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
+import type { McpServer, WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/server'
 import type { ProjectRole } from '@spoor/shared'
 
 export const SESSION_IDLE_TTL_MS = 30 * 60_000

@@ -29,7 +29,7 @@ describe('extractWikilinks', () => {
 
 describe('resolution order', () => {
   const c = (
-    space: 'memories' | 'decisions' | 'docs' | 'library',
+    space: 'memories' | 'decisions' | 'docs' | 'library' | 'skills',
     slug: string,
     number = 1,
     adrNumber: number | null = null,
@@ -48,12 +48,23 @@ describe('resolution order', () => {
     expect(pickRefTarget(cands, 'docs', 'm4')?.space).toBe('memories')
     expect(pickRefTarget(cands, 'docs', 'd2')?.space).toBe('docs')
     expect(pickRefTarget(cands, 'docs', 'm9')).toBeNull()
-    // the own space, then docs, decisions, memories (rank 0 belongs to library, see below)
-    expect(spaceRank('memories', 'memories')).toBe(1)
-    expect(spaceRank('memories', 'docs')).toBe(2)
-    expect(spaceRank('memories', 'decisions')).toBe(3)
+    // the own space, then docs, decisions, memories (ranks 0 and 1 belong to library and skills, see below)
+    expect(spaceRank('memories', 'memories')).toBe(2)
+    expect(spaceRank('memories', 'docs')).toBe(3)
+    expect(spaceRank('memories', 'decisions')).toBe(4)
     expect(spaceRank('docs', 'decisions')).toBeLessThan(spaceRank('docs', 'memories'))
     expect(spaceRank('decisions', 'docs')).toBeLessThan(spaceRank('decisions', 'memories'))
+  })
+
+  it('a skill wins a slug over every agent-writable space, and loses only to a library page', () => {
+    expect(refTarget('k5')).toEqual({ kind: 'skill', number: 5 })
+    for (const src of ['memories', 'decisions', 'docs', 'library', 'skills'] as const) {
+      expect(spaceRank(src, 'skills')).toBe(1)
+      const cands = [c('memories', 'x', 4), c('docs', 'x', 2), c('decisions', 'x', 3, 7), c('skills', 'x', 6)]
+      expect(pickRefTarget(cands, src, 'x')?.space, src).toBe('skills')
+      expect(pickRefTarget([...cands, c('library', 'x', 5)], src, 'x')?.space, src).toBe('library')
+      expect(pickRefTarget(cands, src, 'k6')?.space, src).toBe('skills')
+    }
   })
 
   it('refTarget reads library handles', () => {

@@ -60,6 +60,7 @@ export function projectFixture(
       dedupe: { threshold: 0.92, related_min_cos: 0.7, refuse_threshold: null },
       embedding: { provider: 'local' },
       memory: { exclusive: true },
+      skills: { optional: [] },
     },
     role,
     can_edit_library: opts.can_edit_library ?? role === 'admin',

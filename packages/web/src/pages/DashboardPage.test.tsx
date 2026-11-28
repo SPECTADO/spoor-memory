@@ -9,7 +9,13 @@ import { reviewCounts } from './DashboardPage'
 
 const lc = (active: number, stale: number, archived: number) => ({ active, stale, archived })
 const dashboard = (review: Record<string, number>) => ({
-  counts: { memories: lc(12, 2, 1), decisions: lc(3, 0, 0), docs: lc(4, 1, 0), library: lc(2, 0, 1) },
+  counts: {
+    memories: lc(12, 2, 1),
+    decisions: lc(3, 0, 0),
+    docs: lc(4, 1, 0),
+    library: lc(2, 0, 1),
+    skills: lc(5, 0, 3),
+  },
   review,
   links: { unlinked_items: 12, dangling_refs: 3 },
   recent: [
@@ -94,6 +100,57 @@ describe('DashboardPage', () => {
     )
   })
 
+  it('says how many agents are live now and links to the Live page', async () => {
+    setup('viewer', undefined, {
+      'GET /api/v1/projects/acme/dashboard': [200, { ...dashboard({}), live_sessions: 3, live_working: 2 }],
+    })
+    renderApp('/projects/acme')
+    const link = await screen.findByRole('link', { name: 'Agents live now' })
+    expect(link).toHaveAttribute('href', '/projects/acme/live')
+    const tile = link.closest('div') as HTMLElement
+    expect(tile).toHaveTextContent('Agents live now3')
+    expect(within(tile).getByText('2 working')).toBeInTheDocument()
+  })
+
+  it('drops the live tile right after live reporting is switched off in the settings', async () => {
+    const api = setup('admin', undefined, {
+      // with reporting off the server sends no live numbers
+      'GET /api/v1/projects/acme/dashboard': [
+        [200, { ...dashboard({}), live_sessions: 2, live_working: 1 }],
+        [200, dashboard({})],
+      ],
+      'PATCH /api/v1/projects/acme': [200, projectFixture('acme', 'admin')],
+    })
+    const { router } = renderApp('/projects/acme')
+    await screen.findByRole('link', { name: 'Agents live now' })
+    await router.navigate('/projects/acme/settings')
+    await userEvent.click(await screen.findByLabelText('Agents report what they are doing'))
+    await userEvent.click(screen.getByRole('button', { name: 'Save live sessions' }))
+    await screen.findByText('Live sessions settings saved.')
+    // the cached answer is not shown for its half minute: the save asked for a new one
+    await router.navigate('/projects/acme')
+    await screen.findByRole('heading', { name: 'Status' })
+    await waitFor(() => expect(screen.queryByText('Agents live now')).not.toBeInTheDocument())
+    expect(api.find('GET', '/api/v1/projects/acme/dashboard')).toHaveLength(2)
+  })
+
+  it('has no live tile when the server sends no count (before 0.9, or reporting off), and none on the shared space', async () => {
+    setup('viewer', undefined, {
+      'GET /api/v1/projects/_shared': [200, projectFixture('_shared', 'viewer')],
+      'GET /api/v1/projects/_shared/dashboard': [
+        200,
+        { ...dashboard({}), live_sessions: 0, live_working: 0 },
+      ],
+    })
+    const { router } = renderApp('/projects/acme')
+    await screen.findByRole('heading', { name: 'Status' })
+    expect(screen.queryByText('Agents live now')).not.toBeInTheDocument()
+    await router.navigate('/shared')
+    await screen.findByRole('heading', { level: 1, name: 'Shared knowledge' })
+    await screen.findByRole('heading', { name: 'Status' })
+    expect(screen.queryByText('Agents live now')).not.toBeInTheDocument()
+  })
+
   it('prints only the non-zero link parts, pluralised', async () => {
     setup('viewer', undefined, {
       'GET /api/v1/projects/acme/dashboard': [
@@ -146,7 +203,19 @@ describe('DashboardPage', () => {
     expect(within(card).getByText('2')).toBeInTheDocument()
     expect(within(card).getByText('never stale')).toBeInTheDocument()
     expect(within(card).getByText('1 archived')).toBeInTheDocument()
-    expect(within(counts).getAllByRole('listitem')).toHaveLength(4)
+    expect(within(counts).getAllByRole('listitem')).toHaveLength(5)
+  })
+
+  it('shows a fifth Skills card that is never stale', async () => {
+    setup('viewer')
+    renderApp('/projects/acme')
+    const counts = await screen.findByRole('region', { name: 'Items per space' })
+    const skills = within(counts).getByRole('link', { name: 'Skills' })
+    expect(skills).toHaveAttribute('href', '/projects/acme/skills')
+    const card = skills.closest('li') as HTMLElement
+    expect(within(card).getByText('5')).toBeInTheDocument()
+    expect(within(card).getByText('never stale')).toBeInTheDocument()
+    expect(within(card).getByText('3 archived')).toBeInTheDocument()
   })
 
   it('shows every member how to connect, with this server and CLI version in the commands', async () => {
@@ -242,8 +311,8 @@ describe('DashboardPage', () => {
     expect(within(tile('Active agents, 14 days')).getByText('3')).toBeInTheDocument()
     expect(within(tile('Active people, 14 days')).getByText('2')).toBeInTheDocument()
     expect(within(tile('Items changed, 7 days')).getByText('7')).toBeInTheDocument()
-    // from the counts: 12 + 3 + 4 + 2 active, 2 + 1 stale; review 2 + 1
-    expect(within(tile('Active items')).getByText('21')).toBeInTheDocument()
+    // from the counts: 12 + 3 + 4 + 2 + 5 active, 2 + 1 stale; review 2 + 1
+    expect(within(tile('Active items')).getByText('26')).toBeInTheDocument()
     expect(within(tile('Stale items')).getByText('3')).toBeInTheDocument()
     expect(within(tile('In the review queue')).getByText('3')).toBeInTheDocument()
     expect(within(tile('Last cleanup')).getByText(/ago/)).toBeInTheDocument()

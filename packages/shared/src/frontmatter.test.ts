@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { extrasOf, frontmatterSchemas, knownKeys, spaces } from './frontmatter.js'
+import { extrasOf, frontmatterSchemas, knownKeys, skillMetaOf, spaces } from './frontmatter.js'
 import { projectSettings } from './settings.js'
 
 describe('frontmatter schemas', () => {
@@ -33,6 +33,35 @@ describe('frontmatter schemas', () => {
     expect(knownKeys('library').has('status')).toBe(true)
     expect(knownKeys('library').has('type')).toBe(false)
     expect(extrasOf('library', { status: 'active', title: 't', foo: 2 })).toEqual({ foo: 2 })
+  })
+  it('skills: name and description by the agentskills.io rules, stored as extras', () => {
+    expect(spaces).toContain('skills')
+    const ok = { name: 'code-review', description: 'Review a diff. Use before a commit.' }
+    const r = frontmatterSchemas.skills.parse({ ...ok, title: 'Code review', x: 1 })
+    expect(r.name).toBe('code-review')
+    expect(r.required).toBeUndefined()
+    expect(r.pinned).toBe(false)
+    expect((r as Record<string, unknown>).x).toBe(1)
+    expect(frontmatterSchemas.skills.safeParse({ ...ok, required: true }).success).toBe(true)
+    expect(frontmatterSchemas.skills.safeParse({ description: 'd' }).success).toBe(false)
+    expect(frontmatterSchemas.skills.safeParse({ name: 'a' }).success).toBe(false)
+    for (const name of ['', 'Code', 'a_b', '-a', 'a-', 'a--b', 'a b', 'x'.repeat(65)])
+      expect(frontmatterSchemas.skills.safeParse({ ...ok, name }).success, name).toBe(false)
+    for (const name of ['a', 'a1', '9', 'a-b-c', 'x'.repeat(64)])
+      expect(frontmatterSchemas.skills.safeParse({ ...ok, name }).success, name).toBe(true)
+    for (const description of ['', '   ', 'x'.repeat(1025)])
+      expect(frontmatterSchemas.skills.safeParse({ ...ok, description }).success).toBe(false)
+    expect(frontmatterSchemas.skills.safeParse({ ...ok, description: 'x'.repeat(1024) }).success).toBe(true)
+    expect(frontmatterSchemas.skills.safeParse({ ...ok, required: 'yes' }).success).toBe(false)
+    // the skill keys are extras: export writes them, import reads them back
+    expect(knownKeys('skills').has('name')).toBe(false)
+    expect(extrasOf('skills', { status: 'active', title: 't', ...ok, required: true })).toEqual({
+      ...ok,
+      required: true,
+    })
+    expect(skillMetaOf(ok)).toEqual({ ...ok, required: false })
+    expect(skillMetaOf({ ...ok, required: true })?.required).toBe(true)
+    expect(skillMetaOf({ name: 'a' })).toBeNull()
   })
 })
 

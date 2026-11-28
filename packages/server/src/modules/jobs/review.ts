@@ -25,6 +25,7 @@ import { withTx } from '../../lib/db.js'
 import type { ServerDeps } from '../../lib/deps.js'
 import { ApiError } from '../../lib/errors.js'
 import { cursorTimestamp, decodeTypedCursor, page, paginationQuery } from '../../lib/pagination.js'
+import { notInHumanOnlySpace } from '../../lib/spaces.js'
 import {
   itemHandle,
   type LoadedItem,
@@ -59,6 +60,8 @@ export interface UndraftedScope {
 /** "Recently archived" window and "expiring" horizon (cleanup-and-jobs.md section 6). */
 const ARCHIVED_WINDOW = sql`interval '30 days'`
 const EXPIRING_HORIZON = sql`interval '48 hours'`
+/** Library pages and skills never go stale and are not reviewed (ADR-0014, ADR-0044). */
+const reviewable = notInHumanOnlySpace(items.space)
 /** `decisions/undrafted`: default and floor of `since`. */
 const UNDRAFTED_DAYS = 14
 const UNDRAFTED_MAX = 200
@@ -98,22 +101,27 @@ interface SectionSpec {
   dir: 'asc' | 'desc'
 }
 
-/** Open possible duplicates: not dismissed, both items live (not archived, not superseded); deleted ones cascade. */
+/**
+ * Open possible duplicates: not dismissed, both items live (not archived, not superseded); deleted ones cascade.
+ * Never a pair of library pages or skills (a pair is within one space): none is written since 0.9, and one an
+ * older version recorded for library pages stays out of the queue.
+ */
 const n = alias(items, 'n')
 const x = alias(items, 'x')
-const openPair = () => and(sql`${duplicatePairs.dismissedAt} IS NULL`, live(n), live(x))
+const openPair = () =>
+  and(sql`${duplicatePairs.dismissedAt} IS NULL`, live(n), live(x), notInHumanOnlySpace(n.space))
 
 function sectionSpec(section: Exclude<ReviewSection, 'conflicts' | 'duplicates'>): SectionSpec {
   switch (section) {
     case 'stale':
       return {
-        where: sql`${items.lifecycle} = 'stale' AND ${items.space} <> 'library'`,
+        where: sql`${items.lifecycle} = 'stale' AND ${reviewable}`,
         sort: items.staleSince,
         dir: 'asc',
       }
     case 'archived':
       return {
-        where: sql`${items.lifecycle} = 'archived' AND ${items.space} <> 'library'
+        where: sql`${items.lifecycle} = 'archived' AND ${reviewable}
           AND ${items.archivedAt} > now() - ${ARCHIVED_WINDOW}`,
         sort: items.archivedAt,
         dir: 'desc',
@@ -147,8 +155,8 @@ export class ReviewService {
     const [row] = await this.deps.db
       .select({
         stale: sql<number>`(count(*) FILTER (WHERE ${items.lifecycle} = 'stale'
-          AND ${items.space} <> 'library'))::int`,
-        archived: sql<number>`(count(*) FILTER (WHERE ${items.lifecycle} = 'archived' AND ${items.space} <> 'library'
+          AND ${reviewable}))::int`,
+        archived: sql<number>`(count(*) FILTER (WHERE ${items.lifecycle} = 'archived' AND ${reviewable}
           AND ${items.archivedAt} > now() - ${ARCHIVED_WINDOW}))::int`,
         expiring: sql<number>`(count(*) FILTER (WHERE ${items.type} = 'observation'
           AND ${items.lifecycle} = 'active' AND ${items.expiresAt} < now() + ${EXPIRING_HORIZON}))::int`,

@@ -102,3 +102,18 @@ describe('tags and counts', () => {
     expect(activeFilterCount({ ...DEFAULT_FILTERS, type: 'fact', tags: ['a', 'b'], pinned: true })).toBe(4)
   })
 })
+
+describe('human-only spaces', () => {
+  it('library and skills have no stale, all or pinned filter', () => {
+    for (const space of ['library', 'skills'] as const) {
+      const f = parseFilters(space, new URLSearchParams('lifecycle=stale&pinned=1&status=active'))
+      expect(f).toMatchObject({ lifecycle: 'default', pinned: false, status: '' })
+      expect(parseFilters(space, new URLSearchParams('lifecycle=all')).lifecycle).toBe('default')
+      expect(parseFilters(space, new URLSearchParams('lifecycle=archived')).lifecycle).toBe('archived')
+    }
+    expect(parseFilters('docs', new URLSearchParams('lifecycle=stale&pinned=1'))).toMatchObject({
+      lifecycle: 'stale',
+      pinned: true,
+    })
+  })
+})

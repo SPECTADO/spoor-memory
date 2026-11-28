@@ -8,7 +8,7 @@
  * Provenance in the archive is untrusted text. Here every actor label becomes `imported: <label>` and the
  * original `{via, actor_label, token_id, client_name}` is kept in `imported_from`; no user id exists.
  */
-import { cleanLine, frontmatterSchemas, spaces } from '@spoor/shared'
+import { cleanLine, frontmatterSchemas, isHumanOnlySpace, spaces } from '@spoor/shared'
 import type { Space } from '../../ports.js'
 import { canonicalFrontmatter, sameContent } from '../items/index.js'
 import { readMarkdown, sha256Hex } from './canonical.js'
@@ -36,7 +36,7 @@ export const ENTRY_ALLOWLIST: RegExp[] = [
   /^manifest\.json$/,
   /^README\.md$/,
   /^audit\.jsonl$/,
-  /^(?:memories|docs|library)\/[a-z0-9-]{1,80}\.md$/,
+  /^(?:memories|docs|library|skills)\/[a-z0-9-]{1,80}\.md$/,
   /^decisions\/\d{4,5}-[a-z0-9-]{1,80}\.md$/,
   /^revisions\/[0-9a-f-]{36}\.jsonl$/,
 ]
@@ -199,12 +199,12 @@ function checkState(m: ManifestItem, c: Content): void {
 }
 
 /**
- * Library pages have one shape (ADR-0014, the DB's `items_library_shape_check`): never stale, pinned,
- * expiring, agent-written or repo-mirrored. A crafted manifest is brought into that shape, not refused, and
- * every change is listed in the import notes.
+ * Library pages and skills have one shape (ADR-0014, ADR-0044; the DB's `items_library_shape_check` and
+ * `items_skills_shape_check`): never stale, pinned, expiring, agent-written or repo-mirrored. A crafted
+ * manifest is brought into that shape, not refused, and every change is listed in the import notes.
  */
 export function normaliseLibraryItem(m: ManifestItem, notes: string[]): ManifestItem {
-  if (m.space !== 'library') return m
+  if (!isHumanOnlySpace(m.space)) return m
   const changed: string[] = []
   const out: ManifestItem = { ...m }
   if (out.lifecycle === 'stale') {
@@ -229,9 +229,11 @@ export function normaliseLibraryItem(m: ManifestItem, notes: string[]): Manifest
     out.push_conflict_at = null
     changed.push('not repo-mirrored')
   }
-  if (changed.length > 0) notes.push(`${m.path}: library page normalised (${changed.join(', ')}).`)
+  if (changed.length > 0) notes.push(`${m.path}: ${pageNoun(m.space)} normalised (${changed.join(', ')}).`)
   return out
 }
+
+const pageNoun = (space: Space) => (space === 'skills' ? 'skill' : 'library page')
 
 function provenanceOfRevision(
   l: RevisionLine,
@@ -587,9 +589,9 @@ function parseFiles(entries: Map<string, Uint8Array>): FilesArchive {
       defaultStatus: space === 'decisions' ? 'accepted' : 'active',
     })
     const lv = typeof typed.last_verified === 'string' ? new Date(typed.last_verified) : null
-    // a library page is never pinned (ADR-0014); the flag of a file is dropped, not refused
-    const pinned = typed.pinned === true && space !== 'library'
-    if (typed.pinned === true && !pinned) notes.push(`${name}: library page normalised (unpinned).`)
+    // a library page or skill is never pinned (ADR-0014); the flag of a file is dropped, not refused
+    const pinned = typed.pinned === true && !isHumanOnlySpace(space)
+    if (typed.pinned === true && !pinned) notes.push(`${name}: ${pageNoun(space)} normalised (unpinned).`)
     files.push({
       path: name,
       space,

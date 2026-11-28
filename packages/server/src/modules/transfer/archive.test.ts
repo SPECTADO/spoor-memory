@@ -618,3 +618,88 @@ describe('library pages (ADR-0014)', () => {
     expect(a.notes).toEqual(['library/graphics-guide.md: library page normalised (unpinned).'])
   })
 })
+
+describe('skills (ADR-0044)', () => {
+  const skillFile = (over: Record<string, unknown> = {}) =>
+    renderMarkdown(
+      {
+        spoor_id: ID,
+        title: 'Code review',
+        tags: [],
+        anchors: [],
+        pinned: false,
+        last_verified: T,
+        relations: [],
+        description: 'Review a diff before a commit.',
+        name: 'code-review',
+        ...over,
+      },
+      'Read the diff.\n',
+    )
+  const skill = (over: Record<string, unknown> = {}, text = skillFile()) =>
+    item({ space: 'skills', slug: 'code-review', path: 'skills/code-review.md', ...over }, text)
+
+  it('a skill item carries its keys as extras; a crafted one is normalised like a library page', () => {
+    const a = parseArchive(build({ it: skill({ provenance: 'human' }), history: false }))
+    if (a.kind !== 'lossless') throw new Error('expected lossless')
+    expect(a.notes).toEqual([])
+    expect(a.items[0]?.content).toMatchObject({
+      status: 'active',
+      extras: { name: 'code-review', description: 'Review a diff before a commit.' },
+    })
+    const crafted = parseArchive(
+      build({
+        it: skill({ pinned: true, provenance: 'agent' }, skillFile({ pinned: true })),
+        history: false,
+      }),
+    )
+    if (crafted.kind !== 'lossless') throw new Error('expected lossless')
+    expect(crafted.items[0]?.m).toMatchObject({ pinned: false, provenance: 'human' })
+    expect(crafted.notes).toContain('skills/code-review.md: skill normalised (unpinned, provenance human).')
+  })
+
+  it('`required` is kept as written (it counts in _shared only)', () => {
+    const a = parseArchive(
+      build({ it: skill({ provenance: 'human' }, skillFile({ required: true })), history: false }),
+    )
+    if (a.kind !== 'lossless') throw new Error('expected lossless')
+    expect(a.items[0]?.content.extras).toMatchObject({ required: true })
+  })
+
+  it.each([
+    ['a missing name', { name: undefined }, /extra\.name: required for a skill/],
+    ['a bad name', { name: 'Code Review' }, /extra\.name/],
+    ['a missing description', { description: undefined }, /extra\.description: required for a skill/],
+    ['a non-boolean required', { required: 'yes' }, /extra\.required/],
+    ['a status other than active', { status: 'superseded' }, /status is invalid for skills/],
+  ])('%s is invalid_archive', (_what, over, message) => {
+    const text = skillFile(over)
+    expect(
+      issue(() => parseArchive(build({ it: skill({ provenance: 'human' }, text), history: false }))),
+    ).toMatch(message)
+  })
+
+  it('the allowlist takes skills/<slug>.md; a folder skill file needs its keys and is never pinned', () => {
+    expect(entryAllowed('skills/code-review.md')).toBe(true)
+    expect(entryAllowed('skills/code-review/SKILL.md')).toBe(false)
+    const folder = (text: string) =>
+      parseArchive(readZip(writeZip({ 'skills/code-review.md': strToU8(text) }, new Date(T)), entryAllowed))
+    const a = folder(
+      '---\nname: code-review\ndescription: Review a diff.\npinned: true\n---\n# Code review\n',
+    )
+    if (a.kind !== 'files') throw new Error('expected files')
+    expect(a.files[0]).toMatchObject({
+      space: 'skills',
+      slug: 'code-review',
+      pinned: false,
+      content: {
+        title: 'Code review',
+        status: 'active',
+        type: null,
+        extras: { name: 'code-review', description: 'Review a diff.' },
+      },
+    })
+    expect(a.notes).toEqual(['skills/code-review.md: skill normalised (unpinned).'])
+    expect(issue(() => folder('# Code review\n'))).toMatch(/^invalid_archive: Frontmatter is invalid/)
+  })
+})

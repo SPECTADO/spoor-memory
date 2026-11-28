@@ -19,6 +19,10 @@
  * scalar totals. The request log is read through `request_log_project_idx` (its rows are at most 14 days
  * old), the audit log through `audit_project_idx`. On `_shared` the request parts are left out.
  *
+ * `live_sessions` and `live_working`: how many agent sessions are live on the project right now and how many
+ * of them work (the Live page's numbers). Both are left out on `_shared` and while `live.enabled` is off: then
+ * nothing is reported, and a 0 would read as "no agent runs".
+ *
  * `links` (ADR-0021): live items (active or stale, not superseded or deprecated) with no edge of any kind in
  * either direction, and the distinct dangling wikilink refs written in such items. For `_shared`, incoming
  * edges from every project count (only a number, so no membership filter).
@@ -38,6 +42,7 @@ import { and, desc, eq, inArray, sql } from 'drizzle-orm'
 import { auditLog, edges, items } from '../../db/schema.js'
 import type { ServerDeps } from '../../lib/deps.js'
 import { loadItems, summaryJson } from '../items/index.js'
+import type { LiveService } from '../live/index.js'
 import type { ProjectAccess } from '../projects/index.js'
 import type { RequestLogService } from '../requests/index.js'
 import type { ReviewService } from './review.js'
@@ -60,6 +65,7 @@ export class DashboardService {
     private readonly deps: ServerDeps,
     private readonly review: ReviewService,
     private readonly requests: RequestLogService,
+    private readonly live: LiveService,
   ) {}
 
   /** `GET /api/v1/projects/:slug/dashboard`. */
@@ -73,7 +79,7 @@ export class DashboardService {
       .from(items)
       .where(eq(items.projectId, p))
       .groupBy(items.space, items.lifecycle)
-    const counts = { memories: zero(), decisions: zero(), docs: zero(), library: zero() }
+    const counts = { memories: zero(), decisions: zero(), docs: zero(), library: zero(), skills: zero() }
     for (const g of grouped) {
       const space = counts[g.space as keyof typeof counts]
       if (space && g.lifecycle in space) space[g.lifecycle as keyof LifecycleCounts] = g.n
@@ -120,11 +126,15 @@ export class DashboardService {
         at: r.at.toISOString(),
       })
     }
-    const [links, lastRequests, stats, activity] = await Promise.all([
+    const [links, lastRequests, stats, activity, live] = await Promise.all([
       this.links(p),
       this.requests.last(p),
       this.stats(p, access.shared),
       access.can('requests.read') ? this.requests.latest(p, DASHBOARD_ACTIVITY) : undefined,
+      // only while the project reports: a 0 next to agents that run unreported would be a wrong number
+      access.can('live.read') && this.live.enabled(access.project)
+        ? this.live.counts(access.project)
+        : undefined,
     ])
     return {
       counts,
@@ -134,6 +144,7 @@ export class DashboardService {
       last_requests: lastRequests,
       stats,
       ...(activity ? { activity } : {}),
+      ...(live ? { live_sessions: live.sessions, live_working: live.working } : {}),
     }
   }
 

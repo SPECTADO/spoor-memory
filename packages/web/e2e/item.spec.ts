@@ -94,7 +94,7 @@ async function mockApi(
               name: 'Acme',
               description: '',
               role: 'editor',
-              counts: { memories: 1, decisions: 0, docs: 0, library: 0 },
+              counts: { memories: 1, decisions: 0, docs: 0, library: 0, skills: 0 },
               review_total: 0,
             },
           ],

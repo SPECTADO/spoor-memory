@@ -4,6 +4,10 @@
  * overrode it. Unknown keys are rejected on write.
  */
 import { z } from 'zod'
+import { skillNameSchema } from './frontmatter.js'
+
+/** At most this many optional shared skills switched on per project. */
+export const SKILLS_OPTIONAL_MAX = 200
 
 /** One schema per field, shared by the full schema (with defaults) and the patch schema (all optional). */
 const fields = {
@@ -35,6 +39,20 @@ const fields = {
     /** Spoor is the agents' only memory (ADR-0015): MCP instructions, the AGENTS.md block, auto-memory off. */
     exclusive: z.boolean(),
   },
+  skills: {
+    /**
+     * Names of the optional `_shared` skills this project switched on (ADR-0044). A required shared skill
+     * needs no entry; a name no live shared skill carries is inert.
+     */
+    optional: z.array(skillNameSchema).max(SKILLS_OPTIONAL_MAX),
+  },
+  live: {
+    /**
+     * Agents report what they do right now (the Live page). Off: the server refuses the events, deletes the
+     * project's stored sessions, and the CLI reporter stops sending for an hour at a time.
+     */
+    enabled: z.boolean(),
+  },
 } as const
 
 export const SETTINGS_DEFAULTS = {
@@ -43,6 +61,8 @@ export const SETTINGS_DEFAULTS = {
   dedupe: { threshold: 0.87, related_min_cos: 0.7, refuse_threshold: null },
   embedding: { provider: 'local' },
   memory: { exclusive: true },
+  skills: { optional: [] as readonly string[] },
+  live: { enabled: true },
 } as const
 
 const f = fields
@@ -126,6 +146,8 @@ export const projectSettings = z.strictObject({
     .prefault({}),
   embedding: z.strictObject({ provider: f.embedding.provider.default(d.embedding.provider) }).prefault({}),
   memory: z.strictObject({ exclusive: f.memory.exclusive.default(d.memory.exclusive) }).prefault({}),
+  skills: z.strictObject({ optional: f.skills.optional.default([...d.skills.optional]) }).prefault({}),
+  live: z.strictObject({ enabled: f.live.enabled.default(d.live.enabled) }).prefault({}),
 })
 export type ProjectSettings = z.infer<typeof projectSettings>
 
@@ -168,6 +190,9 @@ export const projectSettingsPatch = z.strictObject({
     .optional(),
   embedding: z.strictObject({ provider: f.embedding.provider.optional() }).optional(),
   memory: z.strictObject({ exclusive: f.memory.exclusive.optional() }).optional(),
+  /** The whole list is replaced; the server stores it sorted and without repeats. */
+  skills: z.strictObject({ optional: f.skills.optional.optional() }).optional(),
+  live: z.strictObject({ enabled: f.live.enabled.optional() }).optional(),
 })
 export type ProjectSettingsPatch = z.infer<typeof projectSettingsPatch>
 

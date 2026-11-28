@@ -1,8 +1,10 @@
 /** Dialogs of the item view: add relation, supersede (memories), promote-and-restore an expired observation. */
+
 import { type FormEvent, useState } from 'react'
 import { useAddEdge, useRestoreItem, useSupersedeItem } from '../../api/hooks'
 import type { Confidence, ItemJson, MemoryType, RelationKind, SupersedeBody } from '../../api/types'
 import { isShared } from '../../lib/paths'
+import { mayConflict } from '../../lib/spaces'
 import { Alert, Button, Dialog, errorText, Input, Select, Textarea, useToast } from '../../ui'
 import { SPACES } from './common'
 import { CONFIDENCES, MEMORY_TYPES } from './editorModel'
@@ -36,9 +38,10 @@ function RelationForm({ slug, item, onDone }: { slug: string; item: ItemJson; on
   const add = useAddEdge(slug)
   const [kind, setKind] = useState<RelationKind>('refines')
   const [target, setTarget] = useState<PickedTarget | null>(null)
-  // conflicts_with is refused between a library page and anything else: hide it when either side is one
-  const involvesLibrary = item.space === 'library' || target?.space === 'library'
-  const kinds = involvesLibrary ? RELATION_KINDS.filter((k) => k !== 'conflicts_with') : RELATION_KINDS
+  // conflicts_with is refused between a library page or skill and any other item: hide it for such a pair
+  const kinds = mayConflict(item.space, target?.space)
+    ? RELATION_KINDS
+    : RELATION_KINDS.filter((k) => k !== 'conflicts_with')
   const effectiveKind: RelationKind = kinds.includes(kind) ? kind : 'refines'
   const submit = (e: FormEvent) => {
     e.preventDefault()

@@ -26,9 +26,9 @@ describe('handlesIn', () => {
   it('reads the handle at the start of digest and recall lines', () => {
     expect(
       handlesIn(
-        `Spoor digest acme · 3 items\n## Pinned\nm12~ [proc] x\nS:d4 [doc] y\nL2 [lib] z\n${RECALL}(+2 more: spoor_search)\n`,
+        `Spoor digest acme · 3 items\n## Pinned\nm12~ [proc] x\nS:d4 [doc] y\nL2 [lib] z\nK5 [skill] s\nS:K9 [skill] t\n${RECALL}(+2 more: spoor_search)\n`,
       ),
-    ).toEqual(['m12', 'S:d4', 'L2', 'm12', 'ADR-0007'])
+    ).toEqual(['m12', 'S:d4', 'L2', 'K5', 'S:K9', 'm12', 'ADR-0007'])
   })
 })
 
@@ -109,12 +109,23 @@ describe('hook user-prompt-submit', () => {
 describe('spoor init --recall', () => {
   const settings = (repo: string) => JSON.parse(readFileSync(join(repo, '.claude/settings.json'), 'utf8'))
   const config = (repo: string) => JSON.parse(readFileSync(join(repo, 'spoor.config.json'), 'utf8'))
+  // the live-session reporter is always on UserPromptSubmit (cli-and-hooks.md section 7.2); recall follows it
+  const report = {
+    hooks: [
+      {
+        type: 'command',
+        async: true,
+        timeout: 5,
+        command: 'command -v spoor >/dev/null 2>&1 && exec spoor hook report || exit 0',
+      },
+    ],
+  }
 
   it('on installs the UserPromptSubmit hook and stores the choice; off removes both; default is off', async () => {
     const repo = makeRepo({ local: localEnv(srv.url) })
     srv.on('GET /p/acme/install.json', { body: { version: '0.1.0', project: 'acme' } })
     await run(['init'], { cwd: repo })
-    expect(settings(repo).hooks.UserPromptSubmit).toBeUndefined()
+    expect(settings(repo).hooks.UserPromptSubmit).toEqual([report])
 
     expect((await run(['init', '--recall', 'maybe'], { cwd: repo })).code).toBe(1)
     const on = await run(['init', '--recall', 'on'], { cwd: repo })
@@ -122,6 +133,7 @@ describe('spoor init --recall', () => {
     expect(on.out).toContain('updated spoor.config.json\n')
     expect(config(repo).recall).toEqual({ enabled: true })
     expect(settings(repo).hooks.UserPromptSubmit).toEqual([
+      report,
       {
         hooks: [
           {
@@ -135,12 +147,21 @@ describe('spoor init --recall', () => {
     // a plain init keeps it (the stored choice), and changes nothing
     const again = await run(['init'], { cwd: repo })
     expect(again.out).toContain('unchanged .claude/settings.json\n')
-    expect(settings(repo).hooks.UserPromptSubmit).toHaveLength(1)
+    expect(settings(repo).hooks.UserPromptSubmit).toHaveLength(2)
 
     await run(['init', '--recall', 'off'], { cwd: repo })
     expect(config(repo).recall).toEqual({ enabled: false })
-    expect(settings(repo).hooks.UserPromptSubmit).toBeUndefined()
-    expect(Object.keys(settings(repo).hooks).sort()).toEqual(['PostToolUse', 'SessionStart', 'Stop'])
+    expect(settings(repo).hooks.UserPromptSubmit).toEqual([report])
+    expect(Object.keys(settings(repo).hooks).sort()).toEqual([
+      'Notification',
+      'PostToolUse',
+      'PreToolUse',
+      'SessionEnd',
+      'SessionStart',
+      'Stop',
+      'SubagentStop',
+      'UserPromptSubmit',
+    ])
   })
 
   it('keeps another UserPromptSubmit hook of the user when turning recall off', async () => {
@@ -152,8 +173,8 @@ describe('spoor init --recall', () => {
     })
     srv.on('GET /p/acme/install.json', { body: { version: '0.1.0', project: 'acme' } })
     await run(['init'], { cwd: repo })
-    expect(settings(repo).hooks.UserPromptSubmit).toHaveLength(2)
+    expect(settings(repo).hooks.UserPromptSubmit).toHaveLength(3)
     await run(['init', '--recall', 'off'], { cwd: repo })
-    expect(settings(repo).hooks.UserPromptSubmit).toEqual([mine])
+    expect(settings(repo).hooks.UserPromptSubmit).toEqual([mine, report])
   })
 })

@@ -5,7 +5,7 @@
  *
  * Layout, flat and manifest-less so it re-imports as a folder of Markdown files: a root `README.md` (an index
  * the importer skips), `memories/<slug>.md`, `decisions/<NNNN>-<slug>.md`, `docs/<slug>.md`,
- * `library/<slug>.md`. Pure: no database, no disk.
+ * `library/<slug>.md`, `skills/<slug>.md`. Pure: no database, no disk.
  */
 import { markdownZipFileName, serializeMarkdown } from '@spoor/shared'
 import { strToU8 } from 'fflate'
@@ -35,12 +35,13 @@ export interface MarkdownZip {
   counts: { items: number; active: number; inactive: number; bySpace: Record<Space, number> }
 }
 
-const SPACE_ORDER: readonly Space[] = ['memories', 'decisions', 'docs', 'library']
+const SPACE_ORDER: readonly Space[] = ['memories', 'decisions', 'docs', 'library', 'skills']
 const SPACE_TITLE: Record<Space, string> = {
   memories: 'Memories',
   decisions: 'Decisions (ADRs)',
   docs: 'Docs',
   library: 'Library',
+  skills: 'Skills',
 }
 const TYPE_TITLE: Record<(typeof MEMORY_TYPES)[number], string> = {
   decision: 'Decision notes',
@@ -200,7 +201,7 @@ export function markdownZip(
   )
   // the README first in the zip (a reader opening it sees the index on top); filled in below
   const files: Record<string, Uint8Array> = { [README_ENTRY]: new Uint8Array() }
-  const bySpace: Record<Space, number> = { memories: 0, decisions: 0, docs: 0, library: 0 }
+  const bySpace: Record<Space, number> = { memories: 0, decisions: 0, docs: 0, library: 0, skills: 0 }
   let inactive = 0
   for (const i of parsed.items) {
     files[markdownPath(i.m)] = itemFile(i, edgeFm)

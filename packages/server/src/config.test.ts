@@ -2,7 +2,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { ConfigError, DEFAULT_UPDATE_URL, loadConfig } from './config.js'
+import { ConfigError, DEFAULT_UPDATE_URL, DEFAULT_UPDATER_URL, loadConfig } from './config.js'
 
 const base = { DATABASE_URL: 'postgres://u:p@localhost:5432/spoor' }
 
@@ -104,6 +104,35 @@ describe('loadConfig', () => {
     expect(loadConfig({ ...base, SPOOR_UPDATE_URL: mirror }).SPOOR_UPDATE_URL).toBe(mirror)
     expect(() => loadConfig({ ...base, SPOOR_UPDATE_CHECK: 'yes' })).toThrow(/SPOOR_UPDATE_CHECK/)
     expect(() => loadConfig({ ...base, SPOOR_UPDATE_URL: 'ftp://x/y' })).toThrow(/SPOOR_UPDATE_URL/)
+  })
+
+  it('one-click update: off without SPOOR_UPDATER_SECRET; the secret is 32 characters or more, also from a file', () => {
+    const off = loadConfig({ ...base, SPOOR_UPDATER_SECRET: '' })
+    expect(off.SPOOR_UPDATER_SECRET).toBeUndefined()
+    expect(off.SPOOR_UPDATER_URL).toBe(DEFAULT_UPDATER_URL)
+    expect(DEFAULT_UPDATER_URL).toBe('http://updater:8765')
+    const secret = 'x'.repeat(32)
+    const on = loadConfig({
+      ...base,
+      SPOOR_UPDATER_SECRET: secret,
+      SPOOR_UPDATER_URL: 'http://10.0.0.5:9000',
+    })
+    expect(on.SPOOR_UPDATER_SECRET).toBe(secret)
+    expect(on.SPOOR_UPDATER_URL).toBe('http://10.0.0.5:9000')
+    const dir = mkdtempSync(join(tmpdir(), 'spoor-cfg-'))
+    writeFileSync(join(dir, 'updater'), `${secret}\n`)
+    expect(
+      loadConfig({ ...base, SPOOR_UPDATER_SECRET_FILE: join(dir, 'updater') }).SPOOR_UPDATER_SECRET,
+    ).toBe(secret)
+    try {
+      loadConfig({ ...base, SPOOR_UPDATER_SECRET: 'too-short-secret', SPOOR_UPDATER_URL: 'ftp://updater' })
+      expect.unreachable()
+    } catch (err) {
+      const problems = (err as ConfigError).problems.join('\n')
+      expect(problems).toContain('SPOOR_UPDATER_SECRET: must be at least 32 characters')
+      expect(problems).toContain('SPOOR_UPDATER_URL: must be http or https')
+      expect(problems).not.toContain('too-short-secret')
+    }
   })
 
   it('rejects a public URL with a path', () => {

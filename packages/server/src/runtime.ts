@@ -6,6 +6,7 @@
  *   jobs        = the jobs module's scheduler (JobsPort: `enqueue` is a nudge)
  *   search      = the search module's SearchService (SearchPort: prepare / index chunks, dedupe)
  *   updates     = the status module's update check (UpdatePort: the newest release, cached; off with SPOOR_UPDATE_CHECK=off)
+ *   updater     = the update module's client of the `updater` compose service (UpdaterPort; `NO_UPDATER` without SPOOR_UPDATER_SECRET)
  *
  * The scheduler runs the search module's job functions directly: both modules code against `SearchJobs` and
  * `BatchContext` in src/ports.ts. src/index.ts only reads env, opens the pool and the HTTP server, and calls
@@ -14,6 +15,7 @@
 import { sql } from 'drizzle-orm'
 import type { Logger } from 'pino'
 import type { Config } from './config.js'
+import { SchemaNewerError } from './db/migrate.js'
 import type { Db } from './lib/db.js'
 import type { ServerDeps } from './lib/deps.js'
 import { bootstrapAdmin } from './modules/auth/index.js'
@@ -21,7 +23,15 @@ import { createScheduler, registerJobs, type Scheduler, type SchedulerOptions } 
 import { ensureSharedProject } from './modules/projects/index.js'
 import { createEmbeddingRegistry, createSearchModule, type SearchModule } from './modules/search/index.js'
 import { createUpdateChecker } from './modules/status/index.js'
-import { type EmbeddingRegistry, NoopSearchPort, type Ports, type UpdatePort } from './ports.js'
+import { createUpdaterClient } from './modules/update/index.js'
+import {
+  type EmbeddingRegistry,
+  NO_UPDATER,
+  NoopSearchPort,
+  type Ports,
+  type UpdatePort,
+  type UpdaterPort,
+} from './ports.js'
 import type { ReadyState } from './types.js'
 import { VERSION } from './version.js'
 
@@ -45,6 +55,8 @@ export interface RuntimeOptions {
   scheduler?: Partial<Omit<SchedulerOptions, 'db' | 'store' | 'logger' | 'jobs'>>
   /** Defaults to the update check configured by env (`SPOOR_UPDATE_CHECK`, `SPOOR_UPDATE_URL`). */
   updates?: UpdatePort
+  /** Defaults to the updater client configured by env (`SPOOR_UPDATER_SECRET`, `SPOOR_UPDATER_URL`). */
+  updater?: UpdaterPort
 }
 
 /** Build the ports and the modules that implement them, sharing one SearchService and one scheduler. */
@@ -60,7 +72,11 @@ export function createRuntime(base: RuntimeBase, opts: RuntimeOptions = {}): Run
       currentVersion: VERSION,
       logger: base.logger,
     })
-  const ports: Ports = { embeddings, jobs: scheduler, search: new NoopSearchPort(), updates }
+  const secret = base.config.SPOOR_UPDATER_SECRET
+  const updater =
+    opts.updater ??
+    (secret ? createUpdaterClient({ url: base.config.SPOOR_UPDATER_URL, secret }) : NO_UPDATER)
+  const ports: Ports = { embeddings, jobs: scheduler, search: new NoopSearchPort(), updates, updater }
   const deps: ServerDeps = { ...base, ports }
   const search = createSearchModule(deps)
   ports.search = search.search
@@ -77,12 +93,24 @@ export interface StartupOptions {
  * Startup steps 3 to 8 (deployment.md section 4). Flips `state` as each gate passes; `/healthz` turns 200
  * only after the default embedding provider is ready and the scheduler has started. Throws on any failure
  * (index.ts retries, then exits non-zero); `state.embedding` is `failed` when the provider was the cause.
+ *
+ * A database migrated by a newer Spoor (`SchemaNewerError` from step 4) sets `state.schemaNewer` and throws
+ * before anything is written: no migration, no seeding, no scheduler. index.ts then keeps serving /healthz
+ * and the help page only.
  */
 export async function startup(rt: Runtime, state: ReadyState, opts: StartupOptions): Promise<void> {
   const { db, logger } = rt.deps
   await db.execute(sql`SELECT 1`) // step 3
   state.db = 'ok'
-  await opts.migrate() // step 4
+  try {
+    await opts.migrate() // step 4
+  } catch (err) {
+    if (err instanceof SchemaNewerError) {
+      state.migrations = 'failed'
+      state.schemaNewer = true
+    }
+    throw err
+  }
   state.migrations = 'ok'
   const parts = startupParts(rt)
   await seedBaseRows(parts)

@@ -3,6 +3,7 @@
  * suggested links (`GET …/related`, one-click "Link" for writers), "Add relation", "Open item" and
  * "Focus here". A node of another space (a shared ghost) opens there. Escape or the close button closes it.
  */
+
 import { Link2, Plus, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router'
@@ -11,6 +12,7 @@ import type { RelatedItem, RelationKind } from '../../api/types'
 import { useCan } from '../../components/RequireRole'
 import type { GraphView, ViewEdge, ViewNode } from '../../lib/graphLayout'
 import { graphPath, projectPath } from '../../lib/paths'
+import { danglingTarget, humanOnly, mayConflict } from '../../lib/spaces'
 import { Button, ButtonLink, IconButton, Select, SkeletonRows, useToast } from '../../ui'
 import { handleText, ItemBadges, ItemLink, SPACE_LABEL, summaryPath } from '../item/common'
 import { RELATION_KINDS, RELATION_LABEL, RelationDialog } from '../item/ItemDialogs'
@@ -38,7 +40,7 @@ export function NodeCard({
   const full = useItem(n ? n.project : slug, plain)
   const canEdit = useCan('editor').allowed
   const canLibrary = useCan('library').allowed
-  const canWrite = local && (n?.space === 'library' ? canLibrary : canEdit)
+  const canWrite = local && (humanOnly(n?.space) ? canLibrary : canEdit)
   const [adding, setAdding] = useState(false)
   const heading = useRef<HTMLHeadingElement>(null)
 
@@ -99,7 +101,13 @@ export function NodeCard({
             </span>
           )}
         </p>
-        {!n && <DanglingNote slug={slug} refText={v.ref ?? ''} />}
+        {!n && (
+          <DanglingNote
+            slug={slug}
+            refText={v.ref ?? ''}
+            sources={inc.map((e) => byId.get(e.src)?.node?.space)}
+          />
+        )}
       </div>
 
       <div className="mt-3 flex flex-wrap gap-2">
@@ -124,7 +132,7 @@ export function NodeCard({
             icon={<Plus className="size-4" aria-hidden="true" />}
             onClick={() => setAdding(true)}
           >
-            {n?.space === 'library' ? 'Add link' : 'Add relation'}
+            {humanOnly(n?.space) ? 'Add link' : 'Add relation'}
           </Button>
         )}
       </div>
@@ -217,21 +225,44 @@ function LinkGroup({
   )
 }
 
-function DanglingNote({ slug, refText }: { slug: string; refText: string }) {
+/**
+ * A reference no item has yet, and where "create" goes. A dangling link written in a library page or skill is
+ * resolved only by a library page (ADR-0014), which also resolves the ones written elsewhere; a doc resolves
+ * only those written in the agent-writable spaces. `sources` are the spaces of the items that carry the link.
+ */
+function DanglingNote({
+  slug,
+  refText,
+  sources,
+}: {
+  slug: string
+  refText: string
+  sources: (string | undefined)[]
+}) {
   const canEdit = useCan('editor').allowed
+  const canLibrary = useCan('library').allowed
+  const fromHumanOnly = sources.some((x) => humanOnly(x))
+  const fromOthers = sources.length === 0 || sources.some((x) => !humanOnly(x))
+  // the library page when a library page or skill asks for it and the caller may write one; else the doc,
+  // for the links a doc can resolve
+  const target =
+    fromHumanOnly && canLibrary ? danglingTarget('library') : fromOthers && canEdit ? 'docs' : null
   return (
     <p className="text-muted">
       No item has this reference yet.
-      {canEdit && (
+      {target && (
         <>
           {' '}
           <Link
-            to={projectPath(slug, `docs/new?title=${encodeURIComponent(refText)}`)}
+            to={projectPath(slug, `${target}/new?title=${encodeURIComponent(refText)}`)}
             className="text-accent underline"
           >
-            Create it as a doc
+            {target === 'library' ? 'Create it as a library page' : 'Create it as a doc'}
           </Link>
         </>
+      )}
+      {fromHumanOnly && target !== 'library' && (
+        <> A library page or skill links here; only a library page resolves that link.</>
       )}
     </p>
   )
@@ -295,11 +326,10 @@ function Suggestion({
 }) {
   const add = useAddEdge(slug)
   const toast = useToast()
-  // conflicts_with is refused between a library page and anything else
-  const kinds =
-    space === 'library' || r.item.space === 'library'
-      ? RELATION_KINDS.filter((k) => k !== 'conflicts_with')
-      : RELATION_KINDS
+  // conflicts_with is refused between a library page or skill and any other item
+  const kinds = mayConflict(space, r.item.space)
+    ? RELATION_KINDS
+    : RELATION_KINDS.filter((k) => k !== 'conflicts_with')
   const [kind, setKind] = useState<RelationKind>('refines')
   // stays set after this row's own successful link, until the refetch drops the row (no duplicate edge)
   const [linked, setLinked] = useState(false)

@@ -3,8 +3,8 @@ import { spaces } from './frontmatter.js'
 import { HUMAN_ONLY_SPACES, isHumanOnlySpace } from './spaces.js'
 
 describe('human-only spaces', () => {
-  it('library only', () => {
-    expect(HUMAN_ONLY_SPACES).toEqual(['library'])
-    expect(spaces.filter(isHumanOnlySpace)).toEqual(['library'])
+  it('library and skills', () => {
+    expect(HUMAN_ONLY_SPACES).toEqual(['library', 'skills'])
+    expect(spaces.filter(isHumanOnlySpace)).toEqual(['library', 'skills'])
   })
 })

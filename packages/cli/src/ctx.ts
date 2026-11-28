@@ -59,6 +59,11 @@ export interface Ctx {
   initialized: boolean
   /** The root is the user's home directory: never a project, `login` and `init` refuse it. */
   home: boolean
+  /**
+   * Work a hook started next to its own (the live-session event of SessionStart and Stop): the hook runner waits
+   * for it, briefly, after the hook's output is written. The promises never reject.
+   */
+  pending: Promise<unknown>[]
 }
 
 export function makeCtx(rt: Rt, flags: Flags = {}, cwd?: string): Ctx {
@@ -79,6 +84,7 @@ export function makeCtx(rt: Rt, flags: Flags = {}, cwd?: string): Ctx {
     optedOut: !existsSync(join(root, '.claude', 'settings.local.json')) && !env.SPOOR_TOKEN && !flags.token,
     initialized: projectInitialized(root, env),
     home: isHomeDir(root, env),
+    pending: [],
   }
   if (repoError) ctx.repoError = repoError
   if (cfg) {

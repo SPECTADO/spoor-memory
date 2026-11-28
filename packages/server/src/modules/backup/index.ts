@@ -12,7 +12,8 @@
  *   service.ts     BackupService: list/status, settings, manual + scheduled backups, pin, delete, verify
  *   routes.ts      the HTTP routes
  *   restore.ts     RestoreService: full restore (prepare, confirm, the psql transaction, restore-state.json)
- *   maintenance.ts the maintenance gate of a full restore (503 `maintenance`, requests in flight)
+ *   maintenance.ts the maintenance gate of a full restore or an update (503 `maintenance`, requests in flight)
+ *   quiet.ts       what a full restore and a one-click update share (background host, `other_instances`)
  *   restore-routes.ts, project-restore.ts, project-routes.ts   full restore and one project from a backup
  *
  * Wiring (src/app.ts): `const backup = createBackupModule(deps, opts)`, `api.route('/', backup.routes)`, the
@@ -50,7 +51,13 @@ export {
   writeManifest,
 } from './catalog.js'
 export { busyError, HeavyLock, type HeldLock } from './lock.js'
-export { MaintenanceGate, RESTORE_STATUS_PATH, redactRestoreStatus } from './maintenance.js'
+export {
+  MaintenanceGate,
+  type MaintenanceReason,
+  RESTORE_STATUS_PATH,
+  redactRestoreStatus,
+  UPDATE_RUN_PATH,
+} from './maintenance.js'
 export { currentMigration, databaseMigration } from './migrations.js'
 export {
   assertSafeArgs,
@@ -72,6 +79,12 @@ export {
   type ProjectRestoreTransfer,
   safetyArchiveName,
 } from './project-restore.js'
+export {
+  assertNoOtherInstances,
+  type BackgroundHost,
+  shortError,
+  writeJsonFileAtomic,
+} from './quiet.js'
 export {
   RESTORE_PRELUDE,
   RESTORE_STATE_FILE,

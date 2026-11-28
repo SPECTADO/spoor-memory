@@ -84,6 +84,15 @@ e2e/           Playwright specs; support/ has the server launcher (server.mjs), 
   its own, `data` stays). Tests pass `pollMs` to `RestoreDialog` to poll fast and `onDone` instead of the real page load.
 - Task lists poll every 5 s only while a task is queued or running (`refetchInterval` as a function of the data).
 
+## Live sessions (0.9)
+
+- `/projects/:slug/live` (`pages/LivePage.tsx`) shows every live session and the newest finished one; the rest sit
+  behind a toggle. `useLive` (key `['live', slug]`) polls every 5 s, pauses in a hidden tab and keeps the last answer on
+  screen when a refresh fails. Times are measured against the server's `now`, not the browser clock.
+- Only the summary line is a live region, so a screen reader hears a changed count and not every refresh.
+- The route tree is mounted under `/shared` too; there the page renders "Not found" without a request. The dashboard
+  tile reads `live_sessions` and `live_working` (absent while reporting is off, and then there is no tile); the switch is `LiveForm` in `pages/settings/SettingsForm.tsx`.
+
 ## Shell, routes and roles
 
 - Build links with `lib/paths.ts`: `projectPath(slug, rest)`, `itemPath`, `wikiPath` (the shared space is `/shared/…`,

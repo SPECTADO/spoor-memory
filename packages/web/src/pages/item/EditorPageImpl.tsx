@@ -2,9 +2,11 @@
  * The editor (web-ui.md §5), one component for `…/:space/new` and `…/i/:ref/edit`: frontmatter fields above,
  * CodeMirror Markdown with a live preview (split pane from 1024 px, Write/Preview toggle below), revision-
  * aware save (409 `revision_conflict` opens `ConflictDialog`), unsaved-changes guard, and a per-viewer draft.
+ * A skill has `name` and `description` as fields of their own, and in `_shared` the "Required" switch.
  * History's "Restore this version" arrives here as navigation state (`restore`); a dangling wikilink's
  * "create" arrives as `?title=`.
  */
+
 import { codePointLength, ITEM_LIMITS } from '@spoor/shared'
 import { type FormEvent, useEffect, useId, useRef, useState } from 'react'
 import { useBlocker, useLocation, useNavigate, useParams, useSearchParams } from 'react-router'
@@ -13,7 +15,8 @@ import { revisionConflict, useCreateItem, useItem, usePatchItem } from '../../ap
 import type { ItemJson, RevisionConflictDetails, Space } from '../../api/types'
 import { useCan } from '../../components/RequireRole'
 import { dateTime } from '../../lib/format'
-import { itemPath, projectPath, useProjectSlug } from '../../lib/paths'
+import { isShared, itemPath, projectPath, useProjectSlug } from '../../lib/paths'
+import { humanOnly, wikilinkFrom } from '../../lib/spaces'
 import {
   Alert,
   Button,
@@ -54,6 +57,8 @@ export interface RestoreState {
   body: string
   tags: string[]
   anchors: string[]
+  /** A skill's keys at that revision. */
+  skill?: { name: string; description: string; required: boolean }
 }
 
 export function EditorPageImpl({ mode }: { mode: 'create' | 'edit' }) {
@@ -68,13 +73,13 @@ export function EditorPageImpl({ mode }: { mode: 'create' | 'edit' }) {
   if (canEditor.pending || canLibrary.pending) return <SkeletonRows rows={6} />
   if (mode === 'create') {
     const space = params.space as Space
-    if (!(space === 'library' ? canLibrary : canEditor).allowed) return <Forbidden />
+    if (!(humanOnly(space) ? canLibrary : canEditor).allowed) return <Forbidden />
     return <ItemEditor key={`new:${space}`} slug={slug} space={space} />
   }
   if (item.isPending) return <SkeletonRows rows={6} />
   if (item.error instanceof ApiError && item.error.status === 404) return back
   if (item.isError) return <ErrorState error={item.error} onRetry={() => item.refetch()} />
-  if (!(item.data.space === 'library' ? canLibrary : canEditor).allowed) return <Forbidden />
+  if (!(humanOnly(item.data.space) ? canLibrary : canEditor).allowed) return <Forbidden />
   return <ItemEditor key={item.data.id} slug={slug} space={item.data.space} item={item.data} />
 }
 
@@ -82,6 +87,8 @@ interface Base {
   /** null in create mode */
   revision: number | null
   values: EditorValues
+  /** The stored extras at `revision` (empty in create mode). */
+  extra: Record<string, unknown>
 }
 
 function ItemEditor({ slug, space, item }: { slug: string; space: Space; item?: ItemJson }) {
@@ -92,9 +99,11 @@ function ItemEditor({ slug, space, item }: { slug: string; space: Space; item?: 
   const toast = useToast()
   const restore = item ? (location.state as { restore?: RestoreState } | null)?.restore : undefined
   const key = draftKey(slug, item ? { id: item.id } : { space })
+  const shared = isShared(slug)
 
   const [base, setBase] = useState<Base>(() => ({
     revision: item?.revision ?? null,
+    extra: item?.extra ?? {},
     values: item
       ? valuesFromItem(item)
       : emptyValues({ title: (search.get('title') ?? '').replace(/[\r\n]+/g, ' ').slice(0, 200) }),
@@ -107,6 +116,7 @@ function ItemEditor({ slug, space, item }: { slug: string; space: Space; item?: 
           body: restore.body,
           tags: restore.tags,
           anchors: restore.anchors.join('\n'),
+          ...(restore.skill ?? {}),
         }
       : base.values,
   )
@@ -129,8 +139,13 @@ function ItemEditor({ slug, space, item }: { slug: string; space: Space; item?: 
 
   const clientErrors = validate(values, space, mode)
   const shownErrors: FieldErrors = { ...serverErrors }
+  // A skill's Name and Description say what they miss as soon as anything is edited: Save stays disabled
+  // while they are invalid (so it cannot be "attempted"), and they sit in the middle of a form that
+  // otherwise looks complete (the name follows the title by itself).
+  const upFront = (k: FieldName) =>
+    space === 'skills' && touched.size > 0 && (k === 'name' || k === 'description')
   for (const [k, msg] of Object.entries(clientErrors) as [FieldName, string][]) {
-    if (attempted || touched.has(k)) shownErrors[k] = msg
+    if (attempted || touched.has(k) || upFront(k)) shownErrors[k] = msg
   }
   const dirty = isChanged(values, base.values)
   const canSave = !hasErrors(clientErrors) && (mode === 'create' || dirty) && !saving
@@ -187,6 +202,9 @@ function ItemEditor({ slug, space, item }: { slug: string; space: Space; item?: 
     } else if (isApiError(e, 'already_exists') && space === 'decisions') {
       fe.adr_number = e.message
       summary = null
+    } else if (isApiError(e, 'already_exists') && space === 'skills') {
+      fe.name = e.message
+      summary = null
     } else if (isApiError(e, 'too_large')) {
       fe.body = e.message
       summary = null
@@ -201,9 +219,10 @@ function ItemEditor({ slug, space, item }: { slug: string; space: Space; item?: 
     navigate(to, state === undefined ? undefined : { state })
   }
 
-  const sendPatch = (revision: number) => {
+  // `extra`: the stored extras of the revision the PATCH is based on (a skill's keys travel there)
+  const sendPatch = (revision: number, extra: Record<string, unknown>) => {
     if (!item) return
-    patch.mutate(patchBody(values, base.values, revision, space), {
+    patch.mutate(patchBody(values, base.values, revision, space, { shared, extra }), {
       onSuccess: (res) => {
         setConflict(null)
         const mirrored = res.warnings.some((w) => w.code === 'mirrored_item')
@@ -231,7 +250,7 @@ function ItemEditor({ slug, space, item }: { slug: string; space: Space; item?: 
     if (!canSave) return
     setFormError(null)
     if (mode === 'create') {
-      create.mutate(createBody(values, space), {
+      create.mutate(createBody(values, space, { shared }), {
         onSuccess: (res) => {
           toast.success(`Created ${res.item.handle}`)
           finish(itemPath(slug, res.item.handle), { warnings: res.warnings })
@@ -239,14 +258,14 @@ function ItemEditor({ slug, space, item }: { slug: string; space: Space; item?: 
         onError: handleError,
       })
     } else if (base.revision !== null) {
-      sendPatch(base.revision)
+      sendPatch(base.revision, base.extra)
     }
   }
 
   const discardMine = () => {
     if (!conflict) return
     const cur = valuesFromItem(conflict.current)
-    setBase({ revision: conflict.current.revision, values: cur })
+    setBase({ revision: conflict.current.revision, values: cur, extra: conflict.current.extra })
     setValues(cur)
     setTouched(new Set())
     setServerErrors({})
@@ -323,6 +342,7 @@ function ItemEditor({ slug, space, item }: { slug: string; space: Space; item?: 
         <FrontmatterFields
           space={space}
           mode={mode}
+          shared={shared}
           values={values}
           errors={shownErrors}
           onChange={onChange}
@@ -373,11 +393,7 @@ function ItemEditor({ slug, space, item }: { slug: string; space: Space; item?: 
               )}
             >
               {preview.trim() ? (
-                <MarkdownView
-                  source={preview}
-                  slug={slug}
-                  from={space === 'library' ? 'library' : undefined}
-                />
+                <MarkdownView source={preview} slug={slug} from={wikilinkFrom(space)} />
               ) : (
                 <p className="text-sm text-muted">Nothing to preview yet.</p>
               )}
@@ -409,7 +425,7 @@ function ItemEditor({ slug, space, item }: { slug: string; space: Space; item?: 
         mine={{ title: values.title, body: values.body }}
         pending={patch.isPending}
         onKeepEditing={() => setConflict(null)}
-        onOverwrite={() => conflict && sendPatch(conflict.current_revision)}
+        onOverwrite={() => conflict && sendPatch(conflict.current_revision, conflict.current.extra)}
         onDiscard={discardMine}
       />
 

@@ -3,6 +3,7 @@
  * list filtered by tag), anchors, provenance (`~`), dates, who and via what, revision with a history link,
  * the mirrored source path, the superseded-by chain and the extra frontmatter keys.
  */
+import { SKILL_META_KEYS } from '@spoor/shared'
 import { Network } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { Link } from 'react-router'
@@ -10,6 +11,7 @@ import { useItem } from '../../api/hooks'
 import type { ItemJson } from '../../api/types'
 import { dateTime } from '../../lib/format'
 import { graphPath, itemPath, projectPath } from '../../lib/paths'
+import { humanOnly } from '../../lib/spaces'
 import { ButtonLink } from '../../ui'
 import { lifecycleText, When } from './common'
 
@@ -53,7 +55,10 @@ export function SupersededChain({
 
 export function ItemMeta({ slug, item }: { slug: string; item: ItemJson }) {
   const life = lifecycleText(item)
-  const extraKeys = Object.keys(item.extra ?? {})
+  // a skill's own keys are shown above its body, not as extra metadata
+  const extraKeys = Object.keys(item.extra ?? {}).filter(
+    (k) => item.space !== 'skills' || !(SKILL_META_KEYS as readonly string[]).includes(k),
+  )
   return (
     <section aria-labelledby="meta-heading" className="rounded-md border border-border p-4 text-sm">
       <h2 id="meta-heading" className="mb-2 text-base font-semibold">
@@ -65,7 +70,7 @@ export function ItemMeta({ slug, item }: { slug: string; item: ItemJson }) {
       </ButtonLink>
       <dl className="divide-y divide-border">
         {item.type && <Row label="Type">{item.type}</Row>}
-        {((item.space !== 'docs' && item.space !== 'library') || item.status !== 'active') && (
+        {((item.space !== 'docs' && !humanOnly(item.space)) || item.status !== 'active') && (
           <Row label="Status">{item.status}</Row>
         )}
         {item.adr_number !== null && <Row label="ADR">{String(item.adr_number).padStart(4, '0')}</Row>}
@@ -121,7 +126,7 @@ export function ItemMeta({ slug, item }: { slug: string; item: ItemJson }) {
             'a human (or reviewed by one)'
           )}
         </Row>
-        {item.space !== 'library' && (
+        {!humanOnly(item.space) && (
           <Row label="Last verified">
             <When iso={item.last_verified_at} />
           </Row>

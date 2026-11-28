@@ -57,7 +57,7 @@ describe('MembersPanel library editor', () => {
     const box = await library('ann@example.com')
     expect(box).toBeChecked()
     expect(box).toBeDisabled()
-    expect(box).toHaveAttribute('title', 'Admins can always edit the library')
+    expect(box).toHaveAttribute('title', 'Admins can always edit the library and skills')
   })
 
   it('sends PUT {library_editor} when toggled', async () => {
@@ -105,7 +105,7 @@ describe('MembersPanel library editor', () => {
     await userEvent.selectOptions(await screen.findByLabelText('Role of ann@example.com'), 'editor')
     expect(
       await screen.findByText(
-        'Library editing is not kept after leaving admin; tick Library editor to grant it.',
+        'Library and skill editing is not kept after leaving admin; tick Library editor to grant it.',
       ),
     ).toBeInTheDocument()
     await waitFor(() =>

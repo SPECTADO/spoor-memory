@@ -24,6 +24,8 @@ describe('backup ids', () => {
     expect(id).toBe('20261120T030007Z-auto')
     expect(parseBackupId(id)).toEqual({ at: new Date('2026-11-20T03:00:07Z'), kind: 'auto' })
     expect(parseBackupId(backupIdFor(at, 'pre-restore'))?.kind).toBe('pre-restore')
+    expect(backupIdFor(at, 'pre-update')).toBe('20261120T030007Z-pre-update')
+    expect(parseBackupId(backupIdFor(at, 'pre-update'))?.kind).toBe('pre-update')
   })
 
   it('rejects traversal, other kinds and impossible dates', () => {

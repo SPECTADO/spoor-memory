@@ -9,6 +9,7 @@ const SHAPE_TEXT: Record<Space, string> = {
   decisions: 'diamond',
   docs: 'square',
   library: 'hexagon',
+  skills: 'triangle',
 }
 
 function Swatch({ children }: { children: ReactNode }) {

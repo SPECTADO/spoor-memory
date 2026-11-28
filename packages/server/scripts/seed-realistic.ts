@@ -15,8 +15,7 @@
  */
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client'
 import { estimateTokens, SETTINGS_DEFAULTS } from '@spoor/shared'
 import { sql } from 'drizzle-orm'
 import pg from 'pg'

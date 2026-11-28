@@ -284,6 +284,54 @@ describe('possible duplicates', () => {
     expect((await list(ed, 'other')).items).toHaveLength(0)
   })
 
+  it('a library page or skill saved next to a similar one: the warning, but no pair and nothing in the queue', async () => {
+    const pa = await s.login(s.pa)
+    for (const [space, body] of [
+      ['library', { title: 'Deploy guide (staging)', body: 'Run the checks, then ship.' }],
+      [
+        'skills',
+        {
+          title: 'Deploy staging',
+          body: 'Run the checks, then ship.',
+          extra: {
+            name: 'deploy-staging',
+            description: 'Deploy to staging. Use when asked to ship to staging.',
+          },
+        },
+      ],
+    ] as const) {
+      const existing = await createItem(db(), {
+        projectId: s.acme.id,
+        space,
+        title: 'Deploy prod',
+        ...(space === 'skills'
+          ? { extras: { name: 'deploy-prod', description: 'Deploy to production.' } }
+          : {}),
+      })
+      s.search.candidates = [candidateOf(existing, { space, type: null, cos: 0.95 })]
+      const res = await pa.post(`/api/v1/projects/acme/spaces/${space}/items`, body)
+      expect(res.status, space).toBe(201)
+      const saved = await json<{ item: { id: string }; warnings: { code: string }[] }>(res)
+      expect(saved.warnings.map((w) => w.code)).toEqual(['near_duplicate'])
+      expect(await pairs()).toHaveLength(0)
+
+      // a pair an older version recorded (library pages took this path before 0.9) stays out of the queue
+      await db().insert(duplicatePairs).values({
+        projectId: s.acme.id,
+        newItemId: saved.item.id,
+        existingItemId: existing.id,
+        cos: 0.95,
+      })
+      expect((await list(pa)).items).toHaveLength(0)
+      expect((await counts(pa)).duplicates).toBe(0)
+      const projects = await json<{ items: { slug: string; review_total: number }[] }>(
+        await pa.get('/api/v1/projects'),
+      )
+      expect(projects.items.find((p) => p.slug === 'acme')?.review_total).toBe(0)
+      await db().delete(duplicatePairs)
+    }
+  })
+
   it('a similar item deleted after the dedupe check: the create is saved, no pair', async () => {
     const existing = await createItem(db(), { projectId: s.acme.id, title: 'Sessions are server-side' })
     s.search.candidates = [candidateOf(existing, { cos: 0.93 })]

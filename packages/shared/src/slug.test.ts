@@ -38,6 +38,11 @@ describe('itemSlug', () => {
     expect(itemSlug('L3')).toBe('x-l3')
     expect(itemSlug('l42')).toBe('x-l42')
   })
+  it('prefixes skill handle shapes', () => {
+    expect(isReservedSlugShape('k5')).toBe(true)
+    expect(itemSlug('K5')).toBe('x-k5')
+    for (const s of ['kit', 'k', 'k5x', 'x-k5', 'k-5']) expect(isReservedSlugShape(s), s).toBe(false)
+  })
   it('leaves ordinary slugs alone', () => {
     expect(itemSlug('Session store')).toBe('session-store')
     for (const s of ['lab', 'l', 'l3x', 'x-l3', 'l-3']) expect(isReservedSlugShape(s), s).toBe(false)

@@ -23,9 +23,13 @@ export const ERROR_STATUS = {
   token_project_mismatch: 403,
   /** Restore confirmation: wrong password or a phrase / slug that does not match (0.8). */
   confirmation_failed: 403,
+  /** `POST /p/:slug/api/live` while the project's `live.enabled` is off (0.9); the reporter pauses for an hour. */
+  live_disabled: 403,
   // 404
   not_found: 404,
   user_not_found: 404,
+  /** One-click update without an updater configured (`SPOOR_UPDATER_SECRET` unset; 0.9). */
+  not_configured: 404,
   // 409
   revision_conflict: 409,
   slug_taken: 409,
@@ -47,6 +51,12 @@ export const ERROR_STATUS = {
   backups_unavailable: 409,
   /** MCP edit of a repo-mirrored ADR or doc (mcp.md section 7); never raised by REST. */
   mirrored_item: 409,
+  /** One-click update: the version asked for is not the newest release the server knows (0.9). */
+  stale_version: 409,
+  /** One-click update: an update is already running (0.9). */
+  update_running: 409,
+  /** One-click update: the updater's own checks refused it; `details.reason` says why (0.9). */
+  updater_refused: 409,
   // 413
   payload_too_large: 413,
   zip_limits: 413,
@@ -54,12 +64,20 @@ export const ERROR_STATUS = {
   too_large: 413,
   // 422
   invalid_archive: 422,
+  // 429
+  /** Too many live events from one token within a minute (0.9). */
+  rate_limited: 429,
+  // 502
+  /** One-click update: the updater service did not answer (0.9). */
+  updater_unreachable: 502,
   // 503
   busy: 503,
   too_many_pending: 503,
   starting: 503,
-  /** A full restore is running: every route except /healthz and the restore status (0.8). */
+  /** A full restore or a one-click update is running: every route except /healthz and its status (0.8). */
   maintenance: 503,
+  /** The database was migrated by a newer Spoor than this image: only /healthz and a help page answer (0.9). */
+  schema_newer: 503,
   // 500
   internal: 500,
 } as const

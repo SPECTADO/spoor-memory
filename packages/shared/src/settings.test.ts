@@ -22,8 +22,12 @@ describe('project settings', () => {
       dedupe: { threshold: 0.87, related_min_cos: 0.7, refuse_threshold: null },
       embedding: { provider: 'local' },
       memory: { exclusive: true },
+      skills: { optional: [] },
+      live: { enabled: true },
     })
     expect(projectSettings.safeParse({ cleanup: { nope: 1 } }).success).toBe(false)
+    expect(projectSettings.safeParse({ live: { enabled: 'no' } }).success).toBe(false)
+    expect(projectSettings.safeParse({ live: { nope: true } }).success).toBe(false)
     expect(projectSettings.safeParse({ memory: { exclusive: 'yes' } }).success).toBe(false)
     expect(projectSettings.safeParse({ digest: { default_budget: 100 } }).success).toBe(false)
     expect(projectSettings.safeParse({ dedupe: { threshold: 0.995 } }).success).toBe(false)
@@ -62,6 +66,29 @@ describe('project settings', () => {
     expect(relatedMinCos(projectSettings.parse({ dedupe: { threshold: 0.85, related_min_cos: 0.9 } }))).toBe(
       0.84,
     )
+  })
+
+  it('live.enabled: on by default, switched off by a patch', () => {
+    expect(projectSettings.parse({ live: { enabled: false } }).live.enabled).toBe(false)
+    expect(projectSettingsPatch.parse({ live: { enabled: false } })).toEqual({ live: { enabled: false } })
+    expect(projectSettingsPatch.safeParse({ live: { enabled: 1 } }).success).toBe(false)
+    expect(mergeSettings({}, { live: { enabled: false } })).toEqual({ live: { enabled: false } })
+    expect(settingsPatchPaths({ live: { enabled: true } })).toEqual(['live.enabled'])
+  })
+
+  it('skills.optional: a list of shared skill names, replaced as a whole by a patch', () => {
+    expect(projectSettings.parse({ skills: { optional: ['code-review'] } }).skills.optional).toEqual([
+      'code-review',
+    ])
+    for (const bad of ['Code', 'a--b', '-a', 'a-', '', 'x'.repeat(65)])
+      expect(projectSettingsPatch.safeParse({ skills: { optional: [bad] } }).success, bad).toBe(false)
+    expect(projectSettingsPatch.safeParse({ skills: { optional: 'a' } }).success).toBe(false)
+    expect(projectSettingsPatch.safeParse({ skills: { nope: [] } }).success).toBe(false)
+    const merged = mergeSettings({ skills: { optional: ['a', 'b'] } }, { skills: { optional: ['c'] } })
+    expect(merged).toEqual({ skills: { optional: ['c'] } })
+    expect(settingsPatchPaths({ skills: { optional: [] } })).toEqual(['skills.optional'])
+    // defaults are a fresh array per parse
+    expect(projectSettings.parse({}).skills.optional).not.toBe(projectSettings.parse({}).skills.optional)
   })
 
   it('lists the dotted paths a patch sets', () => {

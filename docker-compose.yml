@@ -54,6 +54,9 @@ services:
       # backups (ADR-0038): bundles, Markdown zips and safety archives live here; off until an admin enables them
       SPOOR_BACKUP_DIR: ${SPOOR_BACKUP_DIR:-/var/lib/spoor/backups}
       SPOOR_PG_BIN_DIR: ${SPOOR_PG_BIN_DIR:-/usr/lib/postgresql/17/bin}
+      # one-click update: empty = off; the same value reaches the updater service below
+      SPOOR_UPDATER_SECRET: ${SPOOR_UPDATER_SECRET:-}
+    networks: [default, updater]
     volumes:
       # a named volume; a bind mount (./backups:/var/lib/spoor/backups) works too if uid 1000 can write it
       - spoor-backups:/var/lib/spoor/backups
@@ -86,8 +89,36 @@ services:
       - caddy-data:/data
       - caddy-config:/config
 
+  # optional: COMPOSE_PROFILES=updater plus SPOOR_UPDATER_SECRET (one-click update on /admin/status).
+  # The only service that holds the Docker socket, which is root-equivalent on the host. It answers the app on
+  # the internal `updater` network only, and can do one thing: pull a newer release of its image repository
+  # and recreate the `app` container from it, with a rollback. Works only with SPOOR_IMAGE=<repository>:latest.
+  updater:
+    profiles: ["updater"]
+    image: ${SPOOR_IMAGE:-spoor-memory:local}
+    command: ["node", "dist/updater.js"]
+    restart: unless-stopped
+    init: true
+    user: "0:0" # owner of the socket; all capabilities dropped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    environment:
+      SPOOR_UPDATER_SECRET: ${SPOOR_UPDATER_SECRET:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - spoor-updater-state:/state
+    networks: [updater]
+    healthcheck: { disable: true }
+
+networks:
+  updater: { internal: true } # app <-> updater only: no route out, nothing published
+
 volumes:
   spoor-pgdata:
   spoor-backups:
+  spoor-updater-state:
   caddy-data:
   caddy-config:

@@ -17,6 +17,7 @@ import {
   cleanAnchors,
   cleanBody,
   cleanExtras,
+  cleanSkillExtras,
   cleanTags,
   cleanTitle,
 } from '../items/index.js'
@@ -39,6 +40,7 @@ export const STATUSES: Record<Space, readonly string[]> = {
   decisions: ['proposed', 'accepted', 'superseded', 'deprecated'],
   // library pages are never superseded (ADR-0014): archived is a lifecycle, not a status
   library: ['active'],
+  skills: ['active'],
 }
 
 function fail(path: string, message: string): never {
@@ -105,7 +107,11 @@ export function contentFrom(
   const status = opts.status ?? (fm.status === undefined ? opts.defaultStatus : fm.status)
   if (!isStr(status) || !STATUSES[space].includes(status)) return fail(path, `status is invalid for ${space}`)
 
-  const extras = field(path, () => cleanExtras(extrasOf(space, fm), knownKeys(space)))
+  // a skill's `name` and `description` are checked like the API checks them; `required` is kept as written
+  // (it counts only in `_shared`, and is ignored on a project's own skill)
+  const extras = field(path, () =>
+    cleanSkillExtras(space, 'shared', cleanExtras(extrasOf(space, fm), knownKeys(space))),
+  )
   return { title, body, status, type, confidence, tags, anchors, extras }
 }
 

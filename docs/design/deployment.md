@@ -15,6 +15,8 @@ browser / agents ──HTTP──▶ [caddy]? ──▶ app (Node 22, Hono, SPA,
   backup directory (the `spoor-backups` volume, `SPOOR_BACKUP_DIR`); it can be replaced freely as long as that volume is kept, and all knowledge is in Postgres.
 - Plain HTTP on one port by default. The `caddy` profile adds automatic HTTPS.
 - Only `app` (or `caddy`) publishes a port. `db` is reachable on the compose network only.
+- Since 0.9 the same image also runs the optional `updater` service (profile `updater`, off by default; §3.1): the only
+  container that holds the Docker socket, on an internal network of its own with `app`. It publishes nothing.
 
 ## 2. Dockerfile (repo root)
 
@@ -43,7 +45,9 @@ RUN pnpm -r build
 # pnpm 10 deploy relies on injectWorkspacePackages: true (set in pnpm-workspace.yaml); pnpm >= 12.2 would not need it
 RUN pnpm --filter @spoor/server deploy --prod /out \
  && cp -r packages/server/drizzle /out/drizzle \
- && cp -r packages/server/scripts /out/scripts
+ && cp -r packages/server/scripts /out/scripts \
+ && test -f /out/dist/index.js \
+ && test -f /out/dist/updater.js
 
 # ---- model: bake the embedding weights, then prove they load offline --------------------------
 FROM build AS model
@@ -160,6 +164,8 @@ services:
       SPOOR_TRUST_PROXY: ${SPOOR_TRUST_PROXY:-}
       SPOOR_BACKUP_DIR: ${SPOOR_BACKUP_DIR:-/var/lib/spoor/backups}   # backups (ADR-0038)
       SPOOR_PG_BIN_DIR: ${SPOOR_PG_BIN_DIR:-/usr/lib/postgresql/17/bin}
+      SPOOR_UPDATER_SECRET: ${SPOOR_UPDATER_SECRET:-}   # one-click update: empty = off; the same value reaches the updater
+    networks: [default, updater]
     volumes:
       - spoor-backups:/var/lib/spoor/backups   # or a bind mount writable by uid 1000
     ports:
@@ -181,9 +187,33 @@ services:
       - caddy-data:/data
       - caddy-config:/config
 
+  updater:                               # optional: COMPOSE_PROFILES=updater plus SPOOR_UPDATER_SECRET (§3.1)
+    profiles: ["updater"]
+    image: ${SPOOR_IMAGE:-spoor-memory:local}
+    command: ["node", "dist/updater.js"]
+    restart: unless-stopped
+    init: true
+    user: "0:0"                          # owner of the socket; all capabilities dropped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    environment:
+      SPOOR_UPDATER_SECRET: ${SPOOR_UPDATER_SECRET:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - spoor-updater-state:/state
+    networks: [updater]
+    healthcheck: { disable: true }
+
+networks:
+  updater: { internal: true }            # app <-> updater only: no route out, nothing published
+
 volumes:
   spoor-pgdata:
   spoor-backups:
+  spoor-updater-state:
   caddy-data:
   caddy-config:
 ```
@@ -227,14 +257,155 @@ keep secrets off the environment use `DATABASE_URL_FILE`, `DATABASE_MIGRATE_URL_
 secrets (§5).
 `SPOOR_ADMIN_*` are read only while the `users` table is empty.
 
+### 3.1 The `updater` service (one-click update, 0.9)
+
+An instance admin installs a newer release from `/admin/status` ([api.md](api.md) §10.4, [web-ui.md](web-ui.md) §8). The
+operator's view, with the manual recovery commands, is [operations.md](../operations.md) §7; the trust boundary is
+[auth-and-security.md](auth-and-security.md) §15. This section is the shape.
+
+**Why a second service.** Replacing a container needs the Docker socket, and the socket is root on the host. Mounted into
+`app` it would hand the host to anything that compromises the web server. So `app` never gets it. `updater` is the same
+image started as `node dist/updater.js` (`packages/server/src/updater/`, entry `src/updater.ts`): it imports neither
+`config.ts` nor the logger nor any module of the server, only Node builtins, zod and the shared version compare, and talks to
+the Engine over `node:http` with `socketPath` (API path prefix `/v1.44`, so Docker Engine 25.0 or newer). It runs as uid 0
+(the socket's owner) with all capabilities dropped, a read-only root, `no-new-privileges`, 128 MB and 64 pids, no
+healthcheck and no published port. The `updater` network is `internal`; `app` joins it for everyone (also with the profile
+off), because adding a network later would recreate `app` anyway. No `:?` interpolation is used, so `docker compose`
+commands work without the profile and without the secret.
+
+**Allowlist.** The compose project is the updater's own (read from its own container's `com.docker.compose.project`
+label, found by `os.hostname()`), the service is `SPOOR_UPDATER_SERVICE` (default `app`), the image repository is
+`SPOOR_UPDATER_IMAGE_REPO` (default `ghcr.io/spectado/spoor-memory`). Port 8765, `/state` and the timeouts are constants.
+It touches exactly one container (that service's, re-checked by label on every step), its own container and the workers it
+starts (labels `spoor.updater.worker`, `spoor.updater.project`), and pulls exactly `<repo>:<x.y.z>`.
+
+**HTTP API** (`Authorization: Bearer <SPOOR_UPDATER_SECRET>`, compared in constant time; bodies up to 1 KiB; the only
+inputs are `version`, `^\d+\.\d+\.\d+$`, and `update_id`, a UUID):
+
+| route | behaviour |
+|---|---|
+| `GET /v1/status` | `{protocol: 1, updater_version, run}`; `run` is null or `{update_id, from, to, phase, error_code?, message?, warnings?, started_at, deadline_at?, finished_at?}` |
+| `POST /v1/preflight` `{version}` | every check, no side effects: `{ok: true}` or `{ok: false, reason}` |
+| `POST /v1/pull` `{version, update_id}` | 202 `{run}`. Runs preflight (409 `refused` with `reason`). A new `update_id` supersedes a run in `pulling` or `pulled`; 409 `busy` in a later open phase or while a worker runs; the same id and version again returns the run |
+| `POST /v1/apply` `{update_id}` | 202 `{run}`. Needs that run in `pulled` (404 `unknown_update`, 409 `wrong_phase`); runs preflight again (409 `refused`, the run becomes `failed`); 500 `worker_failed` |
+
+Other answers: 401 `unauthorized`, 400 `invalid_json`, `invalid_body` or `invalid_version`, 413 `too_large`, 404 `not_found`.
+Phases: `pulling → pulled → launching → stopping → starting → waiting → succeeded | rolled_back | failed | stuck`.
+
+**Preflight refusals**, first failing check wins: `docker_unreachable`; `docker_too_old` (API below 1.44);
+`self_not_found`; `leftover_previous` (a `…_spoor_prev` container of the service exists); `not_found`;
+`multiple_instances`; `repo_not_allowed` (the container's image reference is not `<repo>:…` or the image has no registry
+digest in the repository: a local build, `build:`); `tag_not_latest` (a version tag or a digest); `version_unknown` or
+`not_newer` (the running version is the `org.opencontainers.image.version` label of the container's image, read through
+the Engine, never the server's own claim); `anonymous_volume`; `no_shared_network` (the health wait reaches the new
+container over a network the worker shares with it).
+
+**Pull** (the long-lived updater): `POST /images/create?fromImage=<repo>&tag=<x.y.z>`, anonymous, every NDJSON line
+parsed (an `error` line inside a 200 is a failure), 30-minute limit. The pulled image must have a `RepoDigests` entry in
+the repository and the version label equal to the target (`image_mismatch` otherwise). No progress percentage.
+
+**Apply** runs in a one-shot **worker container started from the new image** (`node dist/updater.js worker <update_id>`),
+so a bug in the swap can be fixed by the release being installed; the long-lived updater only pulls, launches and
+supervises. The worker gets the updater's own mounts (socket, state volume) and network, the same hardening, restart
+policy `no`, no compose labels and no secret. It:
+
+1. Looks before touching: the container must still be the one preflight saw (same id, name, image), else `failed` /
+   `target_changed` with nothing changed.
+2. Builds the create body from the old container's inspect output (`recreate.ts`): `Config` minus whatever the old
+   image put there (Env, Cmd, Entrypoint, Labels, WorkingDir, User, Healthcheck, ExposedPorts, Volumes, StopSignal,
+   Shell), `Hostname` dropped when it is the short id, `MacAddress` dropped, `HostConfig` verbatim, every network with
+   its aliases (minus the short id), links, driver options and `IPAMConfig`, and the compose labels verbatim except
+   `com.docker.compose.image`, set to the new image id. `Image` is `<repo>:latest`, so `Config.Image` matches a
+   compose-created container.
+3. Swaps: tag the new image as `<repo>:latest`, stop the container (`t` = its `StopTimeout`, else 40), rename it to
+   `<name>_spoor_prev`, create the new one, check that it resolved to the pulled image id, start it. Any failure rolls
+   back: remove the new container, rename the old one back, start it, then move the tag back. The tag comes last because
+   a running instance matters more; a tag that cannot be moved back is the warning `tag_not_restored`.
+4. Health wait, every 2 s. Success: `/healthz` answers `ok` with the target version and Docker's health is `healthy`
+   (or the container has no healthcheck). Fail fast: `RestartCount >= 2` (`crash_loop`), state `exited` or `dead`
+   (`exited`), `ok` with another version (`wrong_version`), the container gone (`container_gone`). Deadline 10 minutes
+   (`health_timeout`), moved on by 5 minutes at a time, to 60 at most, while the container runs with no restart and
+   `/healthz` says `starting` (a long migration); `deadline_at` is in the state file. A failure rolls back: phase
+   `rolled_back` with the code. A rollback that itself fails ends as `stuck` / `rollback_failed`.
+5. On success, best effort, replaces the updater container the same way when it runs the same `<repo>:latest`, so the
+   old image becomes prunable. The old updater is the only supervisor of this worker, so it is **not stopped first**: it
+   is renamed while it runs, the new one is created and started under the service's name, and only when that one
+   answers is the old one stopped and removed. A failure puts the old updater back and gives `updater_not_refreshed`.
+   Then the worker deletes `_spoor_prev` (`previous_not_removed` if it cannot) and writes `succeeded` **last, with every
+   warning**, so the server reads the complete outcome once. Until then the run is `waiting`, and a worker that dies
+   there is resumed and repeats these steps (each is a no-op when done).
+
+A rollback first copies the last 40 log lines of the new container into the worker's log (and so into the updater's):
+the container is removed with its log, and those lines are what says why the release did not start.
+
+**Images.** A release that is pulled and then not applied does not stay on disk: when a run is replaced by one for
+another release, refused at `apply`, fails its checks, or ends `failed` or `rolled_back`, the updater untags
+`<repo>:<x.y.z>` (never forced: the Engine keeps an image a container uses). After a successful update the previous
+image stays, untagged, until the operator prunes it.
+
+**Known limit of the create body.** Inspect shows the merged `Config`, so a value the compose file sets to exactly the
+old image's default (the repository's file does that for `SPOOR_PG_BIN_DIR`) cannot be told from that default and is
+dropped with it: the new container gets the new image's default. Keeping such values would pin every default of the old
+image (PATH, the Node version) onto the new one. `docker compose up -d` sees no difference (the config hash is copied);
+a later recreate applies the compose file's value again.
+
+**State and recovery.** `/state/update-state.json` (volume `spoor-updater-state`) is written atomically before every
+step, by one writer at a time (the updater up to `launching`, then the worker). What is written is closed: fixed codes,
+our own messages, container and image ids; never the app's environment, a create body or an Engine error text. The Engine
+client discards error bodies, and logs (JSON lines on stdout) carry only our call names and HTTP statuses.
+
+Two versions share the file in every update (the updater runs the old image, the worker the new one), and the reader
+that meets a newer file is always code already deployed. So reading is tolerant, and these rules bind every later
+release (`format: 1` while they hold): a field may be added (optional), never removed, renamed or retyped, and unknown
+fields are kept on the next write (short scalars only); a phase may be added only as an open one, because any word that
+is not one of the four outcomes or the three phases before the swap reads as "the swap is under way". A file that is
+present but unusable is never "no run": `/v1/status` serves what identifies the run (or fails with 500
+`state_unreadable`), and nothing is acted on.
+
+When a worker exits, or the updater starts, with the run open: `pulling`, `pulled`, `launching` are closed as `failed` /
+`interrupted` (nothing was changed); any phase of the swap gets a resume worker. A resume worker that ran and died counts,
+and after two the run is `stuck` / `resume_exhausted`. Recovery is not tried once: every 15 seconds the updater looks
+again at an open run that has no worker, so an Engine that failed one call (after a host reboot, say) does not leave a
+stopped instance unattended; a resume worker the Engine refuses to create or start is tried again and does not count,
+until it was refused ten times in a row (`stuck` / `worker_failed`). A worker whose start the Engine did not confirm is
+looked at before anything is concluded: one that runs is kept and watched, and the state is never overwritten with
+"nothing was changed" once a worker has written to it. The same tick tidies up after an interrupted refresh of the
+updater: the one holding the service's name removes its predecessor; a predecessor whose successor never started takes
+the name back. A
+resume looks first: the old container still has its name → start it, `failed`; a started new container holds the name →
+carry on with the health wait and the remaining deadline; otherwise roll back. A `succeeded` run with a leftover
+`_spoor_prev` only gets it deleted. The updater copies a worker's last log lines into its own log and removes the worker.
+
+**The server's side** (`modules/update`, [api.md](api.md) §10.4): refusals, the pull, then scheduler and export runner
+stopped, MCP sessions closed and the maintenance gate on, a `pre-update` backup of the quiet database (the update is
+cancelled when it fails), `apply`, and polling until the process is stopped. After `apply` only an outcome the updater
+reports ends the run: an error answer, an answer without the run, or silence are waited for with maintenance on, up to
+the 5-minute launch timeout. Its own `update-state.json` in `SPOOR_BACKUP_DIR` carries the run across the restart; the
+next start resolves it, and a finished run is checked against the updater until the updater has an outcome too (its
+warnings after a success, a rollback after the new version's start, a success after an abort that could not know). The backstop for a rollback after a
+migration is the schema-newer guard of §4.
+
+Verified on Docker Engine 29.9 with Compose 5.6 (arm64): after an update `docker compose up -d` recreates nothing and the
+normalised inspect output equals a compose-created container. Not verified: the containerd image store, amd64, an older
+Engine, Podman and rootless Docker (the last two are unsupported).
+
 ## 4. Startup sequence (migrations at startup)
 
 1. Parse and validate the environment with zod; on any error print all problems (never values of secrets) and exit 1.
+   (The `updater` service has an entry point of its own and none of these steps: §3.1.)
 2. Start the HTTP server **immediately**: `/healthz` answers 503 `starting`; every other route answers 503 `starting` (`Retry-After: 5`).
 3. Connect to Postgres with retries (30 attempts, 2 s apart); compose already waits for `pg_isready`.
 4. **Extensions** (only when `DATABASE_MIGRATE_URL` is set): one short-lived superuser connection runs
    `CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS unaccent;` and closes. Without it the extensions must already
    exist (external Postgres: create them once by hand) and the server checks `pg_extension` and exits 1 with a clear message if not.
+   **Schema-newer guard** (0.9), before anything is written, extensions and grants included: when
+   `drizzle.__drizzle_migrations` holds a row newer than the newest migration this image ships (a newer Spoor migrated the
+   database: an update rolled back after its migration, or an older image started by hand), startup stops for good. The
+   process does **not** exit (a restart loop would hide the reason) and writes nothing: no migration, no seeding, no
+   scheduler, no audit row. `/healthz` answers 503 `{"status":"unhealthy","checks":{…,"schema":"newer"}}` (never
+   `starting`, which the updater would read as a migration still running), `/api/*` and `/p/*` answer 503 `schema_newer`,
+   and every other path a static page with the two ways out ([operations.md](../operations.md) §7). drizzle's migrator
+   compares the same two numbers and would silently apply nothing. A full restore's startup steps pass the same guard.
    **Migrations** run as the runtime role, so it owns every object: check out **one dedicated** `pg` client (not the pool), take
    `SELECT pg_advisory_lock(hashtext('spoor-migrate'))` on it, run drizzle `migrate()` with a drizzle instance bound to that same client,
    `pg_advisory_unlock` on it, and release the client in `finally`. A session-level lock taken through a pool could be unlocked on a
@@ -262,7 +433,7 @@ If steps 3 to 7 fail the process logs the error and exits non-zero; Docker resta
 
 ## 5. Environment variables
 
-`<NAME>_FILE` is accepted for every secret (`DATABASE_URL`, `DATABASE_MIGRATE_URL`, `SPOOR_ADMIN_PASSWORD`, `SPOOR_OPENAI_API_KEY`, `SPOOR_VOYAGE_API_KEY`): the value is read
+`<NAME>_FILE` is accepted for every secret (`DATABASE_URL`, `DATABASE_MIGRATE_URL`, `SPOOR_ADMIN_PASSWORD`, `SPOOR_OPENAI_API_KEY`, `SPOOR_VOYAGE_API_KEY`, `SPOOR_UPDATER_SECRET`): the value is read
 from that path (Docker secrets, `/run/secrets/...`), trailing newline trimmed; setting both is an error. `.env.example` lists all variables below
 with placeholders and comments; `.env` is gitignored.
 
@@ -299,7 +470,14 @@ with placeholders and comments; `.env` is gitignored.
 | `SPOOR_TRUST_PROXY` | unset (off) | Reverse proxies whose `X-Forwarded-For` is believed, for the requester IP the device approval page shows (the only use). Comma-separated keywords `loopback` (127.0.0.0/8, ::1) and `private` (10/8, 172.16/12, 192.168/16, fc00::/7), addresses and CIDR ranges, e.g. `private` for the compose `caddy` profile. When the TCP peer is trusted, the address is the right-most `X-Forwarded-For` hop that is not a trusted proxy (hops a client prepends do not count). Off, `off` or `false`: the TCP peer, forwarded headers ignored. Only list proxies that set or append `X-Forwarded-For` themselves; an invalid entry stops startup |
 | `SPOOR_BACKUP_DIR` | unset; compose: `/var/lib/spoor/backups` (named volume `spoor-backups`) | Backup directory (ADR-0038): `backups/<id>/`, `exports/`, `.tmp/`. Unset = backups unavailable (the app still runs). Absolute path; a bind mount must be writable by uid 1000 |
 | `SPOOR_PG_BIN_DIR` | unset (PATH); image: `/usr/lib/postgresql/17/bin` | Directory of pg_dump, pg_restore and psql. Missing tools, or tools older (major) than the server, make backups unavailable |
+| `SPOOR_UPDATER_SECRET` | unset | One-click update (§3.1): the bearer secret the app sends the updater, 32 to 512 characters (shorter is a configuration error). Unset = the feature is off and no call is ever made |
+| `SPOOR_UPDATER_URL` | `http://updater:8765` | Where the updater listens (http or https). Not passed through by `docker-compose.yml` |
 | `NODE_ENV` | `production` in the image | Set by the image; do not change |
+
+Read by the `updater` service only (its own parser, not `config.ts`): `SPOOR_UPDATER_SECRET` or
+`SPOOR_UPDATER_SECRET_FILE` (required, at least 32 characters; it exits 1 with a clear message otherwise),
+`SPOOR_UPDATER_SERVICE` (default `app`) and `SPOOR_UPDATER_IMAGE_REPO` (default `ghcr.io/spectado/spoor-memory`; a
+repository without tag or digest). `docker-compose.yml` passes only the secret.
 
 Compose-only (read by `docker-compose.yml`, not by the app):
 
@@ -307,7 +485,8 @@ Compose-only (read by `docker-compose.yml`, not by the app):
 |---|---|---|
 | `POSTGRES_PASSWORD` | none, **required** | Password of the `spoor` database superuser (extensions at startup only) |
 | `POSTGRES_APP_PASSWORD` | none, **required** | Password of the `spoor_app` runtime role, created by `deploy/initdb/01-app-role.sh` |
-| `SPOOR_IMAGE` | `spoor-memory:local` | App image: the local build by default; `ghcr.io/spectado/spoor-memory:<version>` (lowercase) for a published one, pinned in production |
+| `SPOOR_IMAGE` | `spoor-memory:local` | Image of `app` and `updater`: the local build by default; `ghcr.io/spectado/spoor-memory:<version>` (lowercase) for a published one, pinned in production, or `:latest` when one-click update is enabled (it works with that tag only, §3.1) |
+| `COMPOSE_PROFILES` | unset | Compose's own variable: `updater` and/or `caddy`, comma-separated |
 | `SPOOR_HTTP_PORT` | `3000` | Host port for the app |
 | `SPOOR_HTTP_BIND` | `0.0.0.0` | Host address to bind; `127.0.0.1` behind caddy or another proxy |
 | `SPOOR_DOMAIN` | none, required with `--profile caddy` | Public host name for Caddy |
@@ -378,7 +557,8 @@ steps: [docs/operations.md](../operations.md) §10.
 
 - **Logs**: `docker compose logs -f app`. Request lines carry a request id that also appears in `internal` error responses.
 - **Upgrade**: back up (§8), `docker compose pull && docker compose up -d`. Migrations run at startup and are forward-only; roll back by restoring the dump
-  and starting the older image. Pin `SPOOR_IMAGE` to a version tag in production.
+  and starting the older image. Pin `SPOOR_IMAGE` to a version tag in production, or use `:latest` if you enable one-click
+  update (§3.1; [operations.md](../operations.md) §7), which does the backup, the swap, the health check and the rollback from `/admin/status`.
 - **Re-embed**: automatic when the default model changes or a project switches provider; progress in the project's Settings page and `GET /api/v1/projects/:slug/jobs`.
 - **Reset a lost admin password** without SMTP: another instance admin creates a reset invite; if none exists, stop the app, set `users.is_admin` on a
   user through `psql`, or wipe and restore from a backup. (A CLI command for this is out of the MVP.)

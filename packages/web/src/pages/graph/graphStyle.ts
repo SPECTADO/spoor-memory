@@ -72,13 +72,14 @@ export const EDGE_STYLE: Record<EdgeKind, EdgeStyle> = {
   wikilink: { stroke: 'var(--c-muted)', width: 1, opacity: 0.75, pattern: 'thin line, arrow' },
 }
 
-export type NodeShape = 'circle' | 'diamond' | 'square' | 'hexagon'
+export type NodeShape = 'circle' | 'diamond' | 'square' | 'hexagon' | 'triangle'
 
 export const SPACE_STYLE: Record<Space, { fill: string; stroke: string; shape: NodeShape }> = {
   memories: { fill: 'var(--c-accent-soft)', stroke: 'var(--c-accent)', shape: 'circle' },
   decisions: { fill: 'var(--c-success-soft)', stroke: 'var(--c-success)', shape: 'diamond' },
   docs: { fill: 'var(--c-warning-soft)', stroke: 'var(--c-warning)', shape: 'square' },
   library: { fill: 'var(--c-surface-2)', stroke: 'var(--c-fg)', shape: 'hexagon' },
+  skills: { fill: 'var(--c-surface-2)', stroke: 'var(--c-accent)', shape: 'triangle' },
 }
 
 const f = (v: number) => Math.round(v * 100) / 100
@@ -103,6 +104,12 @@ export function shapePath(shape: NodeShape, r: number): string {
         return `${f(h * Math.cos(a))},${f(h * Math.sin(a))}`
       })
       return `M${pts.join('L')}Z`
+    }
+    case 'triangle': {
+      // point up, centred on its centroid
+      const t = r * 1.3
+      const w = t * Math.cos(Math.PI / 6)
+      return `M0,${f(-t)}L${f(w)},${f(t / 2)}L${f(-w)},${f(t / 2)}Z`
     }
   }
 }

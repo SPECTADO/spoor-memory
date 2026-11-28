@@ -1,7 +1,8 @@
 /**
  * Logs every call of the bearer REST API (`/p/:slug/api/*`, the spoor CLI and its hooks) to the request log
  * (ADR-0018). Mounted after the bearer guards, so only authenticated calls are logged. A route may enrich its
- * row through `c.get('requestNote')`. `GET /whoami` is a login check, not a memory access, and is skipped.
+ * row through `c.get('requestNote')`. `GET /whoami` is a login check, not a memory access, and is skipped; so
+ * is `POST /live`, the live-session reporter's event (one per tool call, kept in `live_sessions` instead).
  */
 import type { RequestKind } from '@spoor/shared'
 import type { MiddlewareHandler } from 'hono'
@@ -10,7 +11,7 @@ import type { AppEnv } from '../../types.js'
 import { requireBearer } from '../auth/index.js'
 import type { RequestLog, RequestNote } from './log.js'
 
-const SKIP = new Set(['GET /whoami'])
+const SKIP = new Set(['GET /whoami', 'POST /live'])
 
 /** The space a push route writes, from its path. */
 const PATH_SPACE: Record<string, string> = {

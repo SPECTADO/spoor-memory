@@ -18,6 +18,7 @@ import type { Logger } from 'pino'
 import type { Config } from '../../config.js'
 import type { Db } from '../../lib/db.js'
 import type { ServerDeps } from '../../lib/deps.js'
+import { LiveService } from '../live/index.js'
 import { RequestLogService } from '../requests/index.js'
 import { DashboardService } from './dashboard.js'
 import { jobDefinitions } from './definitions.js'
@@ -85,12 +86,17 @@ export function registerJobs(scheduler: Scheduler, opts: { searchJobs?: SearchJo
 
 export function createJobsModule(
   deps: ServerDeps,
-  opts: { scheduler?: Scheduler; requests?: RequestLogService } = {},
+  opts: { scheduler?: Scheduler; requests?: RequestLogService; live?: LiveService } = {},
 ) {
   const scheduler = opts.scheduler ?? createScheduler(deps)
   const review = new ReviewService(deps)
   const status = new JobStatusService(deps, scheduler)
-  const dashboard = new DashboardService(deps, review, opts.requests ?? new RequestLogService(deps))
+  const dashboard = new DashboardService(
+    deps,
+    review,
+    opts.requests ?? new RequestLogService(deps),
+    opts.live ?? new LiveService(deps),
+  )
   return {
     name: 'jobs',
     scheduler,

@@ -9,7 +9,8 @@
  * - relatedCandidates: best-chunk cosine over the project (+ `_shared` on the same model), unlinked only
  *   (related.ts, ADR-0022);
  * - search: FTS (`simple` + unaccent, prefix tsquery) and vector cosine on the active model, fused by RRF
- *   (k = 60), project and shared merged by score.
+ *   (k = 60), project and shared merged by score; shared skills that are not active in the project
+ *   (ADR-0044) are left out unless inactive items are asked for.
  */
 import { spaces } from '@spoor/shared'
 import { eq, type SQL, sql } from 'drizzle-orm'
@@ -30,6 +31,7 @@ import type {
   SearchPort,
   Space,
 } from '../../ports.js'
+import { inactiveSharedSkill } from '../items/index.js'
 import { chunkItem, type TokenCounter } from './chunker.js'
 import { LocalE5Provider } from './providers/local.js'
 import { dimsOfTag, fallbackCount, withTimeout } from './providers/util.js'
@@ -365,6 +367,8 @@ export class SearchService implements SearchPort {
     normQuery: string,
     p: SearchParams,
     notes: Set<string>,
+    /** A further condition on the item row `i` (the shared scope: skills not active in the project). */
+    extraFilter?: SQL,
   ): Promise<SearchHit[]> {
     const provider = this.#registry.byTag(scope.model)
     let vector: Float32Array | null = null
@@ -411,6 +415,7 @@ export class SearchService implements SearchPort {
     if (p.type) filters.push(sql`i.type = ${p.type}`)
     if (p.tags && p.tags.length > 0) filters.push(sql`i.tags @> ${textArray(p.tags)}`)
     if (p.digestEligible) filters.push(DIGEST_ELIGIBLE)
+    if (extraFilter) filters.push(extraFilter)
 
     const rows = await this.deps.db.transaction(async (tx) => {
       await tx.execute(sql`SET LOCAL hnsw.ef_search = 100`)
@@ -484,7 +489,10 @@ export class SearchService implements SearchPort {
     let shared: SearchHit[] = []
     if (p.includeShared && project.kind !== 'shared') {
       const s = await sharedProjectModels(this.deps.db)
-      if (s) shared = await this.#searchScope(s, true, tsq, normQuery, p, notes)
+      // a shared skill that is not active in this project (optional and not switched on, or replaced by an
+      // own skill of the same name: ADR-0044) is left out, unless inactive items are asked for
+      const activeOnly = p.includeInactive ? undefined : sql`NOT ${inactiveSharedSkill(project.id)}`
+      if (s) shared = await this.#searchScope(s, true, tsq, normQuery, p, notes, activeOnly)
     }
     return { hits: mergeScopes(own, shared, p.limit), notes: [...notes] }
   }

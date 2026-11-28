@@ -1,0 +1,111 @@
+{
+  "Architecture": "arm64",
+  "Author": "",
+  "Comment": "buildkit.dockerfile.v0",
+  "Config": {
+    "ArgsEscaped": true,
+    "AttachStderr": false,
+    "AttachStdin": false,
+    "AttachStdout": false,
+    "Cmd": ["node", "dist/index.js"],
+    "Domainname": "",
+    "Entrypoint": ["docker-entrypoint.sh"],
+    "Env": [
+      "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      "NODE_VERSION=22.23.3",
+      "YARN_VERSION=1.22.22",
+      "NODE_ENV=production",
+      "SPOOR_PORT=3000",
+      "SPOOR_WEB_DIR=/app/web",
+      "SPOOR_MIGRATIONS_DIR=/app/drizzle",
+      "SPOOR_MODEL_DIR=/opt/spoor/models"
+    ],
+    "ExposedPorts": {
+      "3000/tcp": {}
+    },
+    "Healthcheck": {
+      "Interval": 15000000000,
+      "Retries": 5,
+      "StartPeriod": 120000000000,
+      "Test": [
+        "CMD-SHELL",
+        "node -e \"fetch('http://127.0.0.1:'+(process.env.SPOOR_PORT||3000)+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""
+      ],
+      "Timeout": 5000000000
+    },
+    "Hostname": "",
+    "Image": "",
+    "Labels": {
+      "org.opencontainers.image.created": "2026-11-12T09:50:26.100Z",
+      "org.opencontainers.image.description": "Spoor memory: self-hosted team memory for coding agents (MCP) and humans (web UI)",
+      "org.opencontainers.image.licenses": "MIT",
+      "org.opencontainers.image.revision": "2e17eb0f85877dc8fba11c2da8cad597590faecd",
+      "org.opencontainers.image.source": "https://github.com/SPECTADO/spoor-memory",
+      "org.opencontainers.image.title": "spoor-memory",
+      "org.opencontainers.image.url": "https://github.com/SPECTADO/spoor-memory",
+      "org.opencontainers.image.version": "0.7.1"
+    },
+    "OnBuild": null,
+    "OpenStdin": false,
+    "StdinOnce": false,
+    "Tty": false,
+    "User": "node",
+    "Volumes": null,
+    "WorkingDir": "/app"
+  },
+  "Container": "",
+  "ContainerConfig": {
+    "Hostname": "",
+    "Domainname": "",
+    "User": "",
+    "AttachStdin": false,
+    "AttachStdout": false,
+    "AttachStderr": false,
+    "Tty": false,
+    "OpenStdin": false,
+    "StdinOnce": false,
+    "Env": null,
+    "Cmd": null,
+    "Image": "",
+    "Volumes": null,
+    "WorkingDir": "",
+    "Entrypoint": null,
+    "Labels": null
+  },
+  "Created": "2026-11-12T09:56:11.292115353Z",
+  "DockerVersion": "",
+  "GraphDriver": {
+    "Data": {
+      "LowerDir": "/var/lib/docker/overlay2/5ea39d87df71065d4aa3406de919568ba018975798f5f09562b2f488305e7dd7/diff:/var/lib/docker/overlay2/1af96126983564493a88290e62a9f2afd1bf9882130acc3ea5ba1fbec1279649/diff:/var/lib/docker/overlay2/2d5c04b118f16876cd133d5443151aba2fca416a553510ca271b17018a21fcfa/diff:/var/lib/docker/overlay2/b3ceef8e65773b893ab03564f593138977a45084c15bb66cd1d6aeb2d96f9e56/diff:/var/lib/docker/overlay2/9bd703c915ced83203d51e86f465119fe6b9c3394a467f5868f5cdda272907e5/diff:/var/lib/docker/overlay2/58dfda2e1b362885fcc64d2ab840d6f2da2945a55e2eed881472f2be8c114be9/diff:/var/lib/docker/overlay2/feec1bbea4b65c482add39e518fb649cc9edaaef840b304cc786c4c220bf3e0b/diff:/var/lib/docker/overlay2/b7796bf70ed71a543a2ed8a37fa2047b765aecee47e877a831606fffb4daf9d0/diff",
+      "MergedDir": "/var/lib/docker/overlay2/37d462377211224a3780218af629364f4f9e4d4bf8df256e19003a66744f05f8/merged",
+      "UpperDir": "/var/lib/docker/overlay2/37d462377211224a3780218af629364f4f9e4d4bf8df256e19003a66744f05f8/diff",
+      "WorkDir": "/var/lib/docker/overlay2/37d462377211224a3780218af629364f4f9e4d4bf8df256e19003a66744f05f8/work"
+    },
+    "Name": "overlay2"
+  },
+  "Id": "sha256:6496db0d53870c0ffcaeb7d6cc185466452e42cebd48d328d98200499f004ae1",
+  "Metadata": {
+    "LastTagTime": "0001-01-01T00:00:00Z"
+  },
+  "Os": "linux",
+  "Parent": "",
+  "RepoDigests": [
+    "ghcr.io/spectado/spoor-memory@sha256:57b5c5d4294869d9e8397550d23a9227fde0e280e3c5497983d0c320649be286"
+  ],
+  "RepoTags": ["ghcr.io/spectado/spoor-memory:latest"],
+  "RootFS": {
+    "Layers": [
+      "sha256:dca69811453d69d10b6c0345a5c49147162abe20a2f77802d66efc60667949ea",
+      "sha256:dfbab16ea050364c4973641e638ff1bc91bbd8dd1c85a07a78acff7dacc26ba5",
+      "sha256:2068cadf9bf53e56b27b28e3dce9b813fc5bf16e949418013c2cfb2257c1aaa3",
+      "sha256:2159eefdd14ef823afbcafe29f77340712de490822207abc72bdc37301fce893",
+      "sha256:98828a0c1698ac05c6d6c5e9ba116a9e44788be38ee6433fc1a387b2bca49afb",
+      "sha256:a01cbbf13ffd68603c424f9281189c1f5fa6c5eb57ee36eaeb4b74c4a0811efd",
+      "sha256:0d9d8e156de0093ff8d76ced2ddec9e585a7599b56f1c9eca7a8822ebd78b340",
+      "sha256:c57e79f34aae910e7710384aa712fa1339435846af021c1265b25894b4627338",
+      "sha256:1395e557391e6d3ed52171a1e611a2b3629bc69d7fa12a9feb622213128327a8"
+    ],
+    "Type": "layers"
+  },
+  "Size": 904339563
+}

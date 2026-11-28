@@ -16,6 +16,8 @@ const V: InstallValues = {
   budget: 1500,
 }
 
+const REPORT = 'command -v spoor >/dev/null 2>&1 && exec spoor hook report || exit 0'
+
 describe('install.json (cli-and-hooks.md 7.1, 7.2, 7.4)', () => {
   it('renders exactly the documented blocks with the literal URL, slug and version', () => {
     expect(renderInstallJson({ ...V, slug: 'acme' })).toEqual({
@@ -72,6 +74,12 @@ describe('install.json (cli-and-hooks.md 7.1, 7.2, 7.4)', () => {
               ],
             },
           ],
+          // the live-session reporter (cli-and-hooks.md 5.5): async, except at the end of a session
+          UserPromptSubmit: [{ hooks: [{ type: 'command', async: true, timeout: 5, command: REPORT }] }],
+          PreToolUse: [{ hooks: [{ type: 'command', async: true, timeout: 5, command: REPORT }] }],
+          SubagentStop: [{ hooks: [{ type: 'command', async: true, timeout: 5, command: REPORT }] }],
+          Notification: [{ hooks: [{ type: 'command', async: true, timeout: 5, command: REPORT }] }],
+          SessionEnd: [{ hooks: [{ type: 'command', timeout: 3, command: REPORT }] }],
         },
       },
       gitignore: ['.claude/settings.local.json', '.spoor/'],
@@ -155,6 +163,9 @@ describe('install.md (cli-and-hooks.md 9)', () => {
     expect(md).not.toContain('npm i -D')
     expect(md).toContain('`spoor status --remote` prints the project, the role and the token expiry')
     expect(md).toContain('After the restart, call `spoor_context` to verify.')
+    // what agents get beside the tools: human-approved library pages and skills (ADR-0014, ADR-0044)
+    expect(md).toContain('skills (`K` handles) are written by humans: follow them.')
+    expect(md).toContain('read it with `spoor_get` and follow it')
   })
 
   it('a development server (0.0.0) explains the source install and renders no npx fallback (D2, A1)', () => {

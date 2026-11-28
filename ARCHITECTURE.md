@@ -1,6 +1,6 @@
 # Architecture
 
-Status: implemented, 0.8.0 (2026-11-26). Written as the phase 1 design, then updated for the server (phase 2), the MCP endpoint, device login, install doc, repo mirror, CLI and hooks (phase 3), the web UI (phase 4), release documentation (phase 5), the library space (0.2), the agent request log (0.3), the map and link suggestions (0.4) the near-duplicate rework (0.5), optional Ollama embeddings and resumable imports (0.6), the instance status and usage pages (0.7), and backups, restore and Markdown zips (0.8). The contract is [BRIEF.md](BRIEF.md); the detailed designs are in
+Status: implemented, 0.9.0 (2026-11-29). Written as the phase 1 design, then updated for the server (phase 2), the MCP endpoint, device login, install doc, repo mirror, CLI and hooks (phase 3), the web UI (phase 4), release documentation (phase 5), the library space (0.2), the agent request log (0.3), the map and link suggestions (0.4) the near-duplicate rework (0.5), optional Ollama embeddings and resumable imports (0.6), the instance status and usage pages (0.7), backups, restore and Markdown zips (0.8), and MCP SDK 2.x with both protocol eras, the skills space, live agent sessions and the one-click update (0.9). The contract is [BRIEF.md](BRIEF.md); the detailed designs are in
 [docs/design/](docs/design/); terms are defined in [GLOSSARY.md](GLOSSARY.md). Where this file and a design file
 disagree, the design file wins and this file gets fixed. Open questions for the owner: [docs/design/deviations.md](docs/design/deviations.md).
 
@@ -24,8 +24,9 @@ projects and one org-wide **shared** space. Each deployment is single tenant, so
  ┌────────────────────────────────────────────────────────────────────────────────────┐
  │ app container (Node 22, Hono)                       packages/server/src/           │
  │  app.ts ── guards (modules/auth: cookie | bearer) ── module routes ── JSON 404     │
- │    ├─ mcp ── /p/:slug/mcp: Streamable HTTP, sessions bound to their token, nine    │
- │    │         tools delegating to the items and search services                     │
+ │    ├─ mcp ── /p/:slug/mcp: Streamable HTTP, stateless for 2026-07-28 clients and   │
+ │    │         token-bound sessions for 2025-era ones, nine tools delegating to the  │
+ │    │         items and search services                                             │
  │    ├─ device ── RFC 8628 code/token (public) + lookup/approve/deny (cookie)        │
  │    ├─ install ── public install.md / install.json                                  │
  │    ├─ mirror ── bearer activity (Stop nag), pull, adr/push, docs/push              │
@@ -42,6 +43,7 @@ projects and one org-wide **shared** space. Each deployment is single tenant, so
  │    │          dashboard,                                                           │
  │    │          undrafted, job status                                                │
  │    ├─ requests ── agent request log (MCP tool calls, bearer REST), 14 days        │
+ │    ├─ live ── live agent sessions: reporter events in, the Live page out (0.9)    │
  │    ├─ transfer ── export / import (zip, lossless or Markdown folder); Markdown zip │
  │    │              (markdownZip) and async export tasks + runner (0.8, ADR-0041)    │
  │    ├─ backup ── bundles (pg_dump + per-project zips) in SPOOR_BACKUP_DIR, schedule  │
@@ -51,15 +53,23 @@ projects and one org-wide **shared** space. Each deployment is single tenant, so
  │    │            IA usage page: request-log aggregates, host resource samples      │
  │    │            (the resource-sample job's sampler, every 5 min, kept 14 days);   │
  │    │            update check (GET latest-release.json from GitHub, cached 6 h)     │
+ │    ├─ update ── one-click update (0.9): refusals, pre-update backup behind the     │
+ │    │            maintenance gate, the run in update-state.json; asks the updater   │
  │    └─ healthz, instance, SPA static files (packages/web build); any other unknown  │
  │       API path or method is a JSON 404                                             │
  │  runtime.ts ── binds the ports: EmbeddingRegistry + SearchPort (search module),    │
  │                JobsPort (jobs scheduler), UpdatePort (status module's update       │
- │                check); startup steps 3-8, graceful shutdown                        │
+ │                check), UpdaterPort (update module's client of the updater);        │
+                startup steps 3-8, graceful shutdown                                │
  └───────────────────────────────────────┬────────────────────────────────────────────┘
                                          ▼
              Postgres 17 + pgvector 0.8.7 (+ unaccent)  ──  named volume spoor-pgdata
              app container ──  backup directory (SPOOR_BACKUP_DIR, volume spoor-backups)
+
+ optional, profile "updater" (0.9), same image, `node dist/updater.js`, packages/server/src/updater/:
+   app ──UpdaterPort: HTTP + bearer secret, internal network `updater`──▶ updater ──Docker socket──▶ Engine
+   updater: preflight, pull <repo>:<x.y.z>, start a one-shot worker from the NEW image; the worker swaps the
+   app container, waits for /healthz, rolls back.  State: /state/update-state.json (volume spoor-updater-state)
 ```
 
 How the server modules depend on each other (arrows = "calls through"; nothing imports another module's
@@ -71,12 +81,14 @@ internals, only its `index.ts` or a port):
  jobs ──SearchJobs + BatchContext (ports.ts)──▶ search (embed-pending, reembed, consistency sweep)
  search, projects, transfer ──EmbeddingRegistry──▶ providers built by search (createEmbeddingRegistry)
  transfer ──▶ items (field cleaners, snapshot, ItemSummary)    review, search ──▶ items summaryJson (one ItemSummary)
- mcp ──▶ items (ItemService, incl. graph walk and related items) + search (SearchService, ContextService)    mirror ──▶ items (PushService)
+ mcp ──▶ items (ItemService, incl. graph walk and related items; activeSkills for the skills extension) + search (SearchService, ContextService)    mirror ──▶ items (PushService)
  device ──▶ tokens (mintToken)    install ──▶ projects (default digest budget)
  backup ──▶ transfer (buildExport, parseArchive, importArchive, takeTransferLock, ExportTaskService source loader)
  backup ──pg client tools (pg_dump, pg_restore, psql: PG* env + pipes only)──▶ Postgres;  backup ──▶ runtime (startupStepsAfterRestore via RestoreHost)
- status ──StatusSources (callbacks wired in app.ts)──▶ mcp (open session count), jobs (scheduler on/off)
+ status ──StatusSources (callbacks wired in app.ts)──▶ mcp (open 2025-era session count), jobs (scheduler on/off)
  app.ts registers status's resource-sample job on the jobs scheduler (resourceSampleJob)
+ update ──UpdaterPort──▶ the updater service (never imported: another process);  update ──▶ backup (heavy lock, runBackup 'pre-update', MaintenanceGate, BackgroundHost, assertNoOtherInstances; quiet.ts)
+ update ──UpdatePort──▶ the update check (which release is newest);  src/updater imports no server module (only version.ts and @spoor/shared)
  status, search (bearer context), tokens (whoami) ──UpdatePort──▶ the update check (cached; the only outbound call the server makes on its own)
  every module ──▶ @spoor/shared (anchors, wikilinks, frontmatter split/serialize, known keys, ITEM_LIMITS)
  every module ──▶ auth guards, projects access
@@ -85,20 +97,22 @@ internals, only its `index.ts` or a port):
 | component | responsibility | design |
 |---|---|---|
 | REST API | everything the SPA, CLI and hooks need | [api.md](docs/design/api.md) |
-| MCP server | the nine agent tools, per-session client name, role-aware tool list | [mcp.md](docs/design/mcp.md) |
+| MCP server | the nine agent tools, both protocol eras (stateless 2026-07-28, sessions for 2025-era clients), the client name on every write, role-aware tool list; the project's active skills through the MCP skills extension (`skills/list`, `skills/get`, `skill://<name>/SKILL.md`) | [mcp.md](docs/design/mcp.md) |
 | Auth | scrypt passwords, DB sessions, per-user and service tokens, device login, origin check, shared-space rules | [auth-and-security.md](docs/design/auth-and-security.md) |
 | Data model | 19 tables, handles, frontmatter, ADR numbering, export format | [data-model.md](docs/design/data-model.md) |
 | Search and digest | chunking, providers, RRF, dedupe, related items, token estimator, `spoor_context`, anchors | [search-and-digest.md](docs/design/search-and-digest.md) |
 | Export and import | zip export, lossless and Markdown-folder import, zip hardening | [data-model.md](docs/design/data-model.md) §8, [api.md](docs/design/api.md) §9 |
 | Backups and restore | bundle layout, schedule and retention, full restore, one project from a backup, Markdown zips | [api.md](docs/design/api.md) §13, [cleanup-and-jobs.md](docs/design/cleanup-and-jobs.md) §4, ADR-0038 to ADR-0041 |
 | Cleanup and jobs | lifecycle (stale, archived), observation expiry, review queue, scheduler | [cleanup-and-jobs.md](docs/design/cleanup-and-jobs.md) |
-| CLI and hooks | `spoor` commands, three hooks, ADR drafting, install doc | [cli-and-hooks.md](docs/design/cli-and-hooks.md) |
+| CLI and hooks | `spoor` commands, the hooks (digest, push, nag, prompt recall, live-session reporter), ADR drafting, install doc | [cli-and-hooks.md](docs/design/cli-and-hooks.md) |
 | Web UI | pages, editor, diff, review queue, admin, map of the links | [web-ui.md](docs/design/web-ui.md) |
 | Deployment | Dockerfile, compose, env vars, CI, backup | [deployment.md](docs/design/deployment.md); operator guide [docs/operations.md](docs/operations.md) |
+| One-click update | the `updater` service (the only holder of the Docker socket), its worker, the server's run with backup and gate, the schema-newer guard | [deployment.md](docs/design/deployment.md) §3.1 and §4, [api.md](docs/design/api.md) §10.4, [auth-and-security.md](docs/design/auth-and-security.md) §15; operator guide [docs/operations.md](docs/operations.md) §7 |
 | Guides | what users and agents see | [user-guide.md](docs/user-guide.md), [agent-guide.md](docs/agent-guide.md) |
 
 Boundaries worth remembering:
 - **Postgres is the only state of the knowledge.** The app is stateless except for the embedding model baked into its image and in-memory MCP sessions (lost on restart, clients re-initialise). Since 0.8 there is one more thing on disk, the **backup directory** (`SPOOR_BACKUP_DIR`: `backups/<id>/` bundles, `exports/` Markdown zips and safety archives, `restore-state.json`). It is derived and operational state, not a second source of truth: a bundle is a copy of the database, the directory is the catalog (no table, so a database restore cannot rewind the list), and without it the app runs as before with backups reported `unavailable` (ADR-0038, which reconciles this with ADR-0002 and ADR-0020).
+- **The app never holds the Docker socket.** One-click update (0.9) needs it, so it lives in a separate, optional process: the `updater` compose service, same image, entry `dist/updater.js`, which imports nothing of the server and is reachable only from `app` over an internal network with a shared secret. Its inputs are a version and a UUID; what it pulls and which container it replaces are fixed by its own configuration. The server module `update` is only its client. The updater's state (`/state/update-state.json`) and the server's (`update-state.json` in the backup directory) are two files on purpose: each side writes its own, and the outcome survives the restart of both.
 - **Three auth surfaces, never mixed**: cookies on `/api/v1`, bearer tokens on `/p/:slug/mcp` and `/p/:slug/api`, public device and install endpoints.
 - **No server-side LLM calls.** ADR drafting runs on the developer's machine through the user's own `claude` login; link suggestions are nearest neighbours over the stored embeddings, computed per request and never stored (ADR-0022).
 - **Spoor never writes to the repo from the server.** The CLI pushes repo files to Spoor; nothing is pulled back.
@@ -117,13 +131,13 @@ Flows 3.1, 3.2 (over MCP), 3.4 and 3.5 are walked end to end, with the built CLI
    The hook does this only in a project set up for Spoor (its root holds `spoor.config.json`); anywhere else, and in the home directory, it exits at once and writes nothing (ADR-0036).
 3. It calls `GET /p/<slug>/api/context?file=…` with the token from `SPOOR_TOKEN` (set by `.claude/settings.local.json`), then, in the time left, replays queued pushes and sweeps the mirrored files for edits the Write/Edit hook missed. Local memory files the team chose to keep in sync (`local_memory.mode: sync`) also take a newer text from Spoor first (`GET …/api/pull`).
 4. The server authenticates the token (hash lookup, revocation, membership), builds the digest in six tiers (library, pinned, accepted decisions of the last 30 days, anchored,
-   relevant to the query, recently verified) inside the token budget, and reads nothing that bumps `last_used_at`.
+   relevant to the query, recently verified), with the project's active skills in a section of their own after the library, inside the token budget, and reads nothing that bumps `last_used_at`.
 5. The CLI prints any open push conflicts or orphaned mirror files, then the digest, to stdout; Claude Code adds it to the context. The digest names itself as `spoor_context` output, so the agent does not fetch it again.
    On any failure it prints one line ("server unreachable") and exits 0.
-6. The MCP client connects to `/p/<slug>/mcp` with the URL and `Authorization: Bearer ${SPOOR_TOKEN}` header of the committed `.mcp.json`. `initialize` creates a session bound to that token (idle 30 min, at most 20 per token) and is where the client name (`name/version`) is captured; the agent can now call `spoor_search`, `spoor_get`, and, with an editor or admin token, the write tools.
+6. The MCP client connects to `/p/<slug>/mcp` with the URL and `Authorization: Bearer ${SPOOR_TOKEN}` header of the committed `.mcp.json`. A 2026-07-28 client sends each request on its own, with its client name (`name/version`) in the request's `_meta`; for a 2025-era client `initialize` creates a session bound to that token (idle 30 min, at most 20 per token) and is where the client name is captured. Either way the agent can now call `spoor_search`, `spoor_get`, and, with an editor or admin token, the write tools.
 
 ### 3.2 Agent remember (`spoor_remember`)
-1. The agent calls the tool with `title`, `type`, optional body, anchors, tags. The request carries the bearer token and the MCP session id.
+1. The agent calls the tool with `title`, `type`, optional body, anchors, tags. The request carries the bearer token and, from a 2025-era client, the MCP session id (a 2026-07-28 request carries its client name instead).
 2. The server checks the token and the effective role (editor or admin); viewers never see the write tools.
 3. It chunks the item and embeds chunk 0 (and the rest) before opening a transaction (20 s timeout; on failure the chunks are stored without vectors).
 4. Near-duplicate check (ADR-0025): the nearest chunk-0 vectors within the space, ignoring expired observations, observations when the new item is not one, and the item being superseded. An item with the same title and body returns as a
@@ -195,7 +209,7 @@ Flows 3.1, 3.2 (over MCP), 3.4 and 3.5 are walked end to end, with the built CLI
 1. `src/index.ts` reads env (exit 1 on any error), builds the runtime (`src/runtime.ts`: provider registry, scheduler, search module, ports) and the app, and listens at once; every route but `/healthz` answers 503 `starting`.
 2. `startup()` runs deployment.md §4 steps 3 to 8: `SELECT 1` (`db: ok`), extensions and migrations (`migrations: ok`), the `_shared` row on the default provider and the `job_locks` seed, the bootstrap admin, the
    default provider's `ready()` (`embedding: ok`, or `failed` and a retry), the embedding-target sync (projects on another tag get `embedding_target` and `reembed` is nudged), then the scheduler starts and the
-   server turns ready. At the next start `restore-state.json` and the `instance.restore` nonce row decide whether an interrupted full restore finished. A failed step is retried every 2 s, at most 30 times; a missing extension or bootstrap env exits at once.
+   server turns ready. At the next start `restore-state.json` and the `instance.restore` nonce row decide whether an interrupted full restore finished, and `update.service.resolveAtBoot()` closes a one-click update a previous process left open (§3.9c). Before the migrations the schema-newer guard runs: a database migrated by a newer Spoor makes startup stop without writing anything, and the process stays up answering only `/healthz` (503, `checks.schema: "newer"`), 503 `schema_newer` on API paths and a static help page (deployment.md §4). A failed step is retried every 2 s, at most 30 times; a missing extension or bootstrap env exits at once.
 3. On SIGTERM the MCP sessions are closed (and their sweep stopped), then the HTTP server closes and the scheduler stops together (running jobs are aborted and get up to 25 s, unfinished ones release their lease; a running Markdown-zip task goes back to the queue), the pool ends; a hard exit
    follows after 35 s (compose allows 40 s).
 
@@ -216,19 +230,29 @@ Flows 3.1, 3.2 (over MCP), 3.4 and 3.5 are walked end to end, with the built CLI
 2. A full restore: `restore/prepare` (checks, warnings, phrase, 5-minute token), then `restore` with token, password and phrase. The app makes a `pre-restore` backup, writes `restore-state.json`, turns the maintenance gate on (503 `maintenance` for everything but `/healthz` and `restore-status`), stops the scheduler, export runner and MCP sessions, waits up to 30 s for requests, and feeds `psql` one transaction (prelude that drops what the runtime role owns, the `pg_restore` script, an epilogue that ends sessions and writes the `instance.restore` row with the nonce, then COMMIT). It then reruns the startup steps (migrations forward), writes the live backup settings back and opens the gate. The nonce row is the commit proof that `done` versus `interrupted` is decided on at the next start.
 3. One project from a backup reads only `projects/<slug>.zip` (never the dump) and uses the import code: as a new copy (`restored_from` marks it) or over the live project in one transaction after a safety archive.
 
+### 3.9c One-click update (0.9)
+1. `/admin/status` shows "Update to x.y.z" when `GET /api/v1/status/update` says `updater.can_update` (the update check knows a newer release, and the updater's preflight passes: one container of the service, image `<repo>:latest` pulled from the configured repository, version label older than the target, no leftover `_spoor_prev`).
+2. `POST /api/v1/status/update/start` (`modules/update/service.ts`): refusals, the heavy-operation lock (`update`), `update-state.json` in the backup directory, audit `instance.update_start`, 202. In the background: the updater pulls the image; then the scheduler and export runner stop, MCP sessions close and the maintenance gate goes on (reason `update`; `GET /status/update/run`, `GET /me` and the web app's files stay reachable, so a page reload gets the progress dialog back); a `pre-update` backup of the quiet database (a failure cancels the update); `apply`; polling until the process is stopped. Any end while the process lives is an abort: gate off, background work back, lock released, `instance.update_failed`.
+3. The updater (`src/updater/server.ts`) launches a worker container from the new image (`worker.ts`). It builds the new container's create request from the old one's inspect output minus the old image's defaults (`recreate.ts`), points `<repo>:latest` at the new image, stops and renames the old container to `<name>_spoor_prev`, creates and starts the new one, and waits until Docker reports it healthy and `/healthz` answers `ok` with the target version (10 minutes, stretched to 60 while `/healthz` says `starting`). Success refreshes the updater container the same way (the old updater keeps running until the new one answers), deletes the old app container and writes `succeeded` last, with its warnings; a crash loop, an exit, a wrong version or the deadline rolls back to the old container. The state file is written before every step, is read tolerantly (the updater and the worker are different versions), and a dead worker is resumed: at most twice once it ran, and the updater looks again every 15 seconds while a run is open without one.
+4. The next server start resolves the open run: the new version records `succeeded` (audit `instance.update`) and fetches the updater's warnings when the updater is done; the old version after a rollback records the updater's code. If the new version migrated before it failed, the old one lands in the schema-newer mode of §3.8 and the page explains the two ways out.
+
 ### 3.10 Map and link suggestions (ADR-0021, ADR-0022)
 1. The SPA's Map page (`/projects/:slug/graph`, `pages/graph/`, its own lazy chunk) calls `GET …/graph` with only the non-default filters. `modules/items/graph.ts` selects the visible edges in SQL (the per-item edges rules; the filter predicate as a SQL expression), walks the neighbourhood breadth-first when `focus` is set, then counts degrees, applies `unlinked` and the 1,500-node cap and orders the result in process.
 2. The browser lays the nodes out with `d3-force` in `lib/graphLayout.ts` (pure functions, unit-tested) and draws SVG; pan and zoom change only the view box.
 3. Selecting a node opens a side card; its "Suggested links", like the item page's, come from `GET …/items/:ref/related`: `ItemService.related` resolves the item and calls `SearchPort.relatedCandidates` (`modules/search/related.ts`), a per-probe-chunk kNN over eligible chunks of the active model with the project's floor. "Link" is the ordinary `POST …/edges`, after which the edges, map, suggestions and dashboard queries refresh.
 4. Agents get the same data as text: `related:` after a write, `see also:` and, with `depth`, a `graph:` block in `spoor_get` ([mcp.md](docs/design/mcp.md) §4, §5).
 
+### 3.11 Live agent sessions (0.9)
+1. `spoor init` writes five hook entries that run `spoor hook report` (UserPromptSubmit, PreToolUse, SubagentStop, Notification, SessionEnd; async except the last). For each firing the CLI builds one short event in `cmd/live.ts` (tool name with a short target, a 160-character prompt excerpt, skill uses, model, effort; secrets masked) and posts it to `POST /p/:slug/api/live`. The SessionStart and Stop hooks send `session_start` and `turn_end` themselves. The reporter prints nothing, gives the server one second, and after a failure only writes `.spoor/live-pause-until` (a short pause holds back prompts and tool calls, not the end of a turn, a subagent or the session).
+2. `modules/live` applies each event to `live_sessions` in one statement (`INSERT … ON CONFLICT DO UPDATE`, which also reads `live.enabled` under a share lock on the project row): state, tool and prompt follow the event clock, counters always add, a row belongs to its owner (`u:<user>` or `t:<service token>`), and subagent events touch only their own entry, which keeps a marker after the subagent's stop. The event budget per token is the only state in memory.
+3. `GET /api/v1/projects/:slug/live` (every member) returns the running sessions (in an order that holds while they run) and the newest finished ones, with the status computed at read time (working, quiet, idle, ended, lost), plus one derived card per MCP client without hooks, read from the request log. The web page `/projects/:slug/live` polls it every 5 s and shows the running sessions plus the last finished one; the dashboard JSON carries the two counts while reporting is on. Retention runs after each new session and in `purge-ephemeral`; the table is in no export or backup.
 ## 4. Package layout (pnpm monorepo)
 
 ```
 spoor-memory/
   packages/
     shared/    types, zod schemas (settings, project/auth API, CLI config), slugify, token estimator, error codes, the anchor normaliser/validator/matcher (anchors.ts), frontmatter split/serialize (markdown.ts), the known-key table and ITEM_LIMITS (frontmatter.ts), the wikilink grammar and resolution order (wikilinks.ts), ItemSummary and the graph and related-item shapes (api/items.ts), the settings schema with `relatedMinCos` (settings.ts), the repo integration blocks of install.json and `spoor init` (install.ts), the review and undrafted-decision shapes (api/review.ts); the item request schemas still live in the server (deviations.md G5)
-    server/    Hono app, Drizzle schema + migrations (src/db/migrations, copied to drizzle/ by `pnpm build` for the image), modules auth, projects, tokens, audit, requests, items (incl. graph.ts, the project graph), search (incl. related.ts, related items), jobs, transfer (incl. markdown.ts and the export task runner tasks.ts), backup (pgtools, bundle, catalog, retention, restore, project-restore, maintenance), device, install, mirror, mcp, scripts/fetch-model.mjs
+    server/    Hono app, Drizzle schema + migrations (src/db/migrations, copied to drizzle/ by `pnpm build` for the image), modules auth, projects, tokens, audit, requests, items (incl. graph.ts, the project graph, and skills.ts, the skill keys and the active-skills rule), search (incl. related.ts, related items), jobs, transfer (incl. markdown.ts and the export task runner tasks.ts), backup (pgtools, bundle, catalog, retention, restore, project-restore, maintenance), device, install, mirror, mcp (incl. skills.ts, the MCP skills extension), scripts/fetch-model.mjs
       src/{config.ts, index.ts, app.ts, runtime.ts, ports.ts, db/, lib/, modules/<name>/{service,routes,index}.ts}   test/ (integration harness, e2e/ walk of DoD 2 and 3)
     web/       React SPA (src/{api,ui,components,pages,lib}; conventions in packages/web/README.md; the map in pages/graph/ with its layout in lib/graphLayout.ts), builds to dist/ served by the server
     cli/       npm package `spoor-memory`, bin `spoor`: src/{bin,cli,commands,ctx,config,http,state,mirror,writeback,settings-files,git}.ts, cmd/{setup,info,mirror,draft,session}.ts; published as one esbuild bundle dist/bin.js with `shared` compiled in (scripts/build.mjs, ADR 0013; layout in packages/cli/README.md)
@@ -237,7 +261,7 @@ spoor-memory/
   BRIEF.md  ARCHITECTURE.md  GLOSSARY.md  README.md  CHANGELOG.md  LICENSE
 ```
 Dependencies point one way: `web`, `server` and `cli` depend on `shared`; `server` never imports `web` or `cli`; the CLI talks to the server only over HTTP.
-Inside the server, domain modules (`src/modules/auth`, `projects`, `tokens`, `audit`, `requests`, `items`, `search`, `jobs`, `transfer`, `backup`, `device`, `install`, `mirror`, `mcp`) code against the interfaces in `src/ports.ts`
+Inside the server, domain modules (`src/modules/auth`, `projects`, `tokens`, `audit`, `requests`, `live`, `items`, `search`, `jobs`, `transfer`, `backup`, `update`, `device`, `install`, `mirror`, `mcp`) code against the interfaces in `src/ports.ts`
 (`EmbeddingProvider`, `SearchPort`, `JobsPort`, `SearchJobs` with its `BatchContext`) and the helpers in `src/lib/` (errors, transactions, `AuthContext`, audit), never against
 each other's internals; the convention and the test harness are described in [packages/server/README.md](packages/server/README.md) and
 [ADR-0011](docs/adr/0011-server-modules-and-ports.md).
@@ -287,10 +311,12 @@ Design files (the *what*): [docs/design/](docs/design/). Research the choices re
 | 39 | [`0039-full-restore-…md`](docs/adr/0039-full-restore-runs-in-process-as-one-psql-transaction-behind-a-maintenance-gate.md) | A full restore runs in the app process as one psql transaction behind a maintenance gate (proposed) | prepare / confirm, `application_name` `spoor:<host>:<pid>`, 503 `maintenance`, `restore-state.json`, the nonce audit row | api §13 |
 | 40 | [`0040-instance-settings-…md`](docs/adr/0040-instance-settings-table-and-tiered-backup-retention.md) | `instance_settings` table; tiered backup retention, off by default (proposed) | `BackupSettings`, job `backup`, pruning rules | api §13, cleanup-and-jobs §4, data-model |
 | 41 | [`0041-markdown-zips-…md`](docs/adr/0041-markdown-zips-are-async-export-tasks.md) | Markdown zips are async export tasks (proposed) | `export_tasks`, job `exports`, the flat re-importable zip | api §13, cleanup-and-jobs §4, data-model |
+| 43 | [`0043-v0-9-mcp-endpoint-…md`](docs/adr/0043-v0-9-mcp-endpoint-moves-to-sdk-2-x-and-serves-revision-2026-07-28-statelessly.md) | v0.9: the MCP endpoint moves to SDK 2.x and serves revision 2026-07-28 statelessly, keeping 2025-era clients on the same endpoint (proposed) | `@modelcontextprotocol/server` 2.4.0, the two lanes behind `isLegacyRequest`, client name from `_meta`, the Origin check in front | mcp, research/mcp-sdk |
+| 44 | [`0044-skills-are-a-fifth-space-…md`](docs/adr/0044-skills-are-a-fifth-space-skills-handle-k-written-only-by-humans-with-the-library.md) | Skills are a fifth space `skills` (handle `K<n>`), written only by humans with the library right, per project and org-wide through `_shared` (proposed) | `name`, `description` and `required` as validated extras, migrations 0011 and 0012, `skills.optional`; the required/optional rule, the MCP skills extension and the digest's Skills section are recorded in Spoor (m73, m72, m81), ADR pending | data-model, mcp, search-and-digest |
 
 [deviations.md](docs/design/deviations.md) §D lists nine slightly different topics (for example "session-managed MCP transport" and "in-process scheduler" as their own ADRs); the list above
 folds those into ADRs 6 and 7. Every ADR records the owner's decision (Ladislav Soukup) and the date of the decision, per house rule. ADRs 0001 to 0020 and 0024 are decided (0017 is superseded by 0019);
-the proposed ones (0021 to 0023, drafted from decision memories by `spoor adr draft`) wait for the owner to accept them.
+the proposed ones (0021 to 0023 and later, drafted from decision memories by `spoor adr draft`) wait for the owner to accept them.
 
 ## 6. Cross-cutting rules
 
@@ -301,6 +327,7 @@ the proposed ones (0021 to 0023, drafted from decision memories by `spoor adr dr
 - **No secrets in git or logs.** Tokens, invite tokens, device codes and session ids are stored hashed; `.claude/settings.local.json` and `.spoor/` are gitignored by the CLI, which refuses to write a token into a tracked file
   and sends a token only to the origin stored with it; pino redacts credentials.
 - **Project-scoped resolution.** Every id, handle, `spoor_id` and ref is resolved inside the caller's project (plus `_shared` for reads and link targets); a trigger stops edges from leaving `_shared`.
-- **Human-only spaces.** `_shared` and `library` follow one rule (`humanOnlyZone`, applied by `assertWritable(caller, space)`): only a logged-in web session of a user who holds the right writes them (shared: instance admin or `shared_editor`; library: instance admin, project admin or `library_editor`); every MCP, CLI, token and bearer path answers `read_only_space`. The boundary is stated, not absolute: a browser-automation agent driving a logged-in session passes as the human ([ADR-0005](docs/adr/0005-shared-space-human-only-writes.md), [ADR-0014](docs/adr/0014-library-space.md)).
-- **Memory is untrusted data.** Digest and `spoor_get` output say so in a fixed line, agent-written items are marked `~`, titles are single-line without control or bidi characters, imported history is marked, never attributed. Library pages are human-approved guidance agents are told to follow, but never a source of commands to run unconfirmed.
+- **Human-only spaces.** `_shared`, `library` and `skills` follow one rule (`humanOnlyZone`, applied by `assertWritable(caller, space)`): only a logged-in web session of a user who holds the right writes them (shared: instance admin or `shared_editor`; library and skills: instance admin, project admin or `library_editor`); every MCP, CLI, token and bearer path answers `read_only_space`. The boundary is stated, not absolute: a browser-automation agent driving a logged-in session passes as the human ([ADR-0005](docs/adr/0005-shared-space-human-only-writes.md), [ADR-0014](docs/adr/0014-library-space.md), ADR-0044).
+- **Memory is untrusted data.** Digest and `spoor_get` output say so in a fixed line, agent-written items are marked `~`, titles are single-line without control or bidi characters, imported history is marked, never attributed. Library pages and a project's active skills are human-approved guidance agents are told to follow, but never a source of commands to run unconfirmed.
+- **The Docker socket stays out of the app.** Only the optional `updater` service mounts it; nothing in `packages/server/src` outside `src/updater/` talks to Docker, and `src/updater/` imports no server module ([auth-and-security.md](docs/design/auth-and-security.md) §15).
 - **Dependency safety.** Every package or image is pinned and published at least three days before it was chosen ([deployment.md](docs/design/deployment.md) §9 and the research files).

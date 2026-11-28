@@ -3,17 +3,22 @@
  * links claimed by new items, typed edges, and the scope trigger's error mapped to an API error.
  *
  * Wikilink resolution inside the source's project: handle forms by number (`m42`, `d7`, `adr-7`), then the
- * slug with the precedence of `spaceRank` (a library page first, then the source's own space, then docs,
- * decisions, memories). `shared:` resolves in `_shared` only. A shared source resolves only inside `_shared`
+ * slug with the precedence of `spaceRank` (a library page first, then a skill, then the source's own space,
+ * then docs, decisions, memories). `shared:` resolves in `_shared` only. A shared source resolves only inside `_shared`
  * (nothing points out of it). A link to the item itself is not stored.
  *
  * Library pages (ADR-0014): their outgoing links are a human choice at save time and may point anywhere,
  * but a later item never captures a library page's dangling link or takes over one it resolved (only a
  * new library page may claim a library page's dangling link). `conflicts_with` never joins a library page
  * and another item; `supersedes` and `drafted_from` never point at a library page.
+ *
+ * Skills (ADR-0044) take the same rules: wherever this file says "library page" it means an item of a
+ * human-only space (`isHumanOnlySpace`: library, skills), and the two count as one side of the boundary.
  */
 import {
   extractWikilinks,
+  HUMAN_ONLY_SPACES,
+  isHumanOnlySpace,
   pickRefTarget,
   refHandle,
   refTarget,
@@ -59,7 +64,7 @@ interface Candidate {
   slug: string
 }
 
-/** The canonical refs a new item answers to: its slug and its handle form (`m42`, `d7`, `l3`, `adr-7`). */
+/** The canonical refs a new item answers to: its slug and its handle form (`m42`, `d7`, `l3`, `k5`, `adr-7`). */
 export function refsOf(item: Pick<LoadedItem, 'space' | 'number' | 'adrNumber' | 'slug'>): string[] {
   return [item.slug, refHandle(item.space, item.number, item.adrNumber)]
 }
@@ -86,7 +91,7 @@ export async function resolveWikilinks(
   const adrs = new Set<number>()
   for (const l of links) {
     const adr = /^adr-(\d+)$/.exec(l.ref)
-    const md = /^[mdl](\d+)$/.exec(l.ref)
+    const md = /^[mdlk](\d+)$/.exec(l.ref)
     if (adr) adrs.add(Number(adr[1]))
     else if (md) numbers.add(Number(md[1]))
     else slugs.add(l.ref)
@@ -208,26 +213,29 @@ export function mapEdgeError(err: unknown): never {
  * The library edge rule (ADR-0014), checked before any typed or system edge is written: 400 `wrong_space`
  * for `conflicts_with` between a library page and any other item (it is stored once and read both ways,
  * so it would show on the library page as the page's own claim), and for `supersedes` or `drafted_from`
- * pointing at a library page. The DB backstop (SPL01) refuses the same.
+ * pointing at a library page. The same holds for a skill; library pages and skills are one side. The DB
+ * backstop (SPL01) refuses the same.
  */
 export function assertLibraryEdge(
   src: Pick<LoadedItem, 'space'>,
   kind: TypedKind | 'supersedes' | 'drafted_from',
   dst: Pick<LoadedItem, 'space'>,
 ): void {
-  const srcLib = src.space === 'library'
-  const dstLib = dst.space === 'library'
+  const srcLib = isHumanOnlySpace(src.space)
+  const dstLib = isHumanOnlySpace(dst.space)
   if (srcLib === dstLib) return
+  const skill = (srcLib ? src.space : dst.space) === 'skills'
+  const noun = skill ? 'skill' : 'library page'
   if (kind === 'conflicts_with') {
     throw new ApiError('wrong_space', {
-      message: 'conflicts_with never joins a library page and another item.',
-      hint: 'conflicts_with is symmetric; point at a library page with refines, supports or depends_on.',
+      message: `conflicts_with never joins a ${noun} and another item.`,
+      hint: `conflicts_with is symmetric; point at a ${noun} with refines, supports or depends_on.`,
     })
   }
   if (dstLib && (kind === 'supersedes' || kind === 'drafted_from')) {
     throw new ApiError('wrong_space', {
-      message: `A library page cannot be the target of ${kind}.`,
-      hint: 'Library pages are edited, not superseded; link to them with refines, supports or depends_on.',
+      message: `A ${noun} cannot be the target of ${kind}.`,
+      hint: `${skill ? 'Skills' : 'Library pages'} are edited, not superseded; link to them with refines, supports or depends_on.`,
     })
   }
 }
@@ -256,7 +264,7 @@ export async function rewriteWikilinks(
     links,
     sharedId,
   )
-  if (src.space === 'library') await keepLibraryTargets(tx, src.id, links, resolved)
+  if (isHumanOnlySpace(src.space)) await keepLibraryTargets(tx, src.id, links, resolved)
   // a link to the item itself is not stored
   const wanted = [...resolved.entries()].filter(([ref]) => {
     const self = refsOf(src)
@@ -297,7 +305,10 @@ export async function rewriteWikilinks(
   }
 }
 
-/** The library re-save rule of `rewriteWikilinks`: overwrite `resolved` for slug refs the page already links. */
+/**
+ * The library (and skill) re-save rule of `rewriteWikilinks`: overwrite `resolved` for slug refs the page
+ * already links.
+ */
 async function keepLibraryTargets(
   tx: Tx,
   srcId: string,
@@ -311,7 +322,7 @@ async function keepLibraryTargets(
     .from(edges)
     .where(and(eq(edges.srcId, srcId), eq(edges.kind, 'wikilink'), inArray(edges.dstRef, slugRefs)))
   if (existing.length === 0) return
-  // candidates for a stored dangling link: only a library page may fill it
+  // candidates for a stored dangling link: only a library page or a skill may fill it
   const fill = existing
     .filter((e) => e.dstId === null)
     .map((e) => resolved.get(e.dstRef))
@@ -322,7 +333,7 @@ async function keepLibraryTargets(
           await tx
             .select({ id: items.id })
             .from(items)
-            .where(and(inArray(items.id, fill), eq(items.space, 'library')))
+            .where(and(inArray(items.id, fill), inArray(items.space, [...HUMAN_ONLY_SPACES])))
         ).map((r) => r.id)
       : [],
   )
@@ -374,7 +385,8 @@ async function claim(tx: Tx, item: LoadedItem): Promise<void> {
       )
     : and(eq(edges.projectId, item.projectId), sql`${edges.dstRef} = ANY(${sqlTextArray(refs)})`)
   // 1. dangling links; a library page's only by a new library page
-  const fromLibrary = sql`EXISTS (SELECT 1 FROM ${items} s WHERE s.id = ${edges.srcId} AND s.space = 'library')`
+  const humanOnly = sqlTextArray(HUMAN_ONLY_SPACES)
+  const fromLibrary = sql`EXISTS (SELECT 1 FROM ${items} s WHERE s.id = ${edges.srcId} AND s.space = ANY(${humanOnly}))`
   await tx
     .update(edges)
     .set({ dstId: item.id })
@@ -384,7 +396,7 @@ async function claim(tx: Tx, item: LoadedItem): Promise<void> {
         eq(edges.kind, 'wikilink'),
         ne(edges.srcId, item.id),
         scope,
-        item.space === 'library' ? undefined : sql`NOT ${fromLibrary}`,
+        isHumanOnlySpace(item.space) ? undefined : sql`NOT ${fromLibrary}`,
       ),
     )
 
@@ -397,7 +409,7 @@ async function claim(tx: Tx, item: LoadedItem): Promise<void> {
     JOIN ${items} d ON d.id = e.dst_id
     WHERE e.kind = 'wikilink' AND e.dst_id <> ${item.id} AND e.src_id <> ${item.id}
       AND e.dst_ref = ANY(${sqlTextArray(slugRefs)})
-      AND s.space <> 'library'
+      AND s.space <> ALL(${humanOnly})
       AND d.project_id = ${item.projectId}
       AND ${shared ? sql`TRUE` : sql`e.project_id = ${item.projectId}`}`)
   const takeOver = rows.rows

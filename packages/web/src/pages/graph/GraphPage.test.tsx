@@ -136,6 +136,46 @@ describe('GraphPage', () => {
     expect(api.find('GET', '/api/v1/projects/acme/graph')[0]?.url.search).toBe('')
   })
 
+  describe('a dangling reference offers the item that can resolve it', () => {
+    const dangling = (space: GraphNode['space']): GraphResponse => ({
+      nodes: [node('k1', space === 'skills' ? 'K1' : 'm1', { space, title: 'Deploy', degree_out: 1 })],
+      edges: [
+        { id: 'e1', kind: 'wikilink', src: 'k1', dst: null, dst_ref: 'deploy-checklist', editable: false },
+      ],
+      meta: { truncated: false, node_cap: 1500, total_nodes: 1, unlinked_count: 0, dangling_count: 1 },
+    })
+    const open = async (role: 'editor' | 'admin', space: GraphNode['space']) => {
+      mockApi({ ...base(role), 'GET /api/v1/projects/acme/graph': [200, dangling(space)] })
+      renderApp('/projects/acme/graph')
+      await userEvent.click(await nodeButton(/^\[\[deploy-checklist\]\], no such item/))
+      return screen.findByRole('complementary', { name: /deploy-checklist/ })
+    }
+
+    it('written in a skill: a library page, for the holder of the library right', async () => {
+      const card = await open('admin', 'skills')
+      expect(within(card).getByRole('link', { name: 'Create it as a library page' })).toHaveAttribute(
+        'href',
+        '/projects/acme/library/new?title=deploy-checklist',
+      )
+      expect(within(card).queryByRole('link', { name: 'Create it as a doc' })).not.toBeInTheDocument()
+    })
+
+    it('written in a skill: an editor without the library right is not offered a doc that cannot resolve it', async () => {
+      const card = await open('editor', 'skills')
+      expect(within(card).getByText(/No item has this reference yet/)).toBeInTheDocument()
+      expect(within(card).queryByRole('link', { name: /Create it/ })).not.toBeInTheDocument()
+      expect(within(card).getByText(/only a library page resolves that link/)).toBeInTheDocument()
+    })
+
+    it('written in a memory: a doc, for an editor', async () => {
+      const card = await open('editor', 'memories')
+      expect(within(card).getByRole('link', { name: 'Create it as a doc' })).toHaveAttribute(
+        'href',
+        '/projects/acme/docs/new?title=deploy-checklist',
+      )
+    })
+  })
+
   it('sends filter toggles as query params and keeps them in the URL', async () => {
     const api = mockApi({ ...base('viewer'), 'GET /api/v1/projects/acme/graph': [200, graph()] })
     const user = userEvent.setup()
@@ -152,14 +192,14 @@ describe('GraphPage', () => {
     await settled(router)
     await waitFor(() => {
       const last = api.find('GET', '/api/v1/projects/acme/graph').at(-1)?.url.searchParams
-      expect(last?.get('spaces')).toBe('memories,decisions,docs')
+      expect(last?.get('spaces')).toBe('memories,decisions,docs,skills')
       expect(last?.get('kinds')).toBe('refines,supports,depends_on,conflicts_with,supersedes,drafted_from')
       expect(last?.get('lifecycle')).toBe('active,stale,archived')
       expect(last?.get('include_superseded')).toBe('true')
       expect(last?.has('depth')).toBe(false)
     })
     const sp = new URLSearchParams(router.state.location.search)
-    expect(sp.get('spaces')).toBe('memories,decisions,docs')
+    expect(sp.get('spaces')).toBe('memories,decisions,docs,skills')
     expect(sp.get('superseded')).toBe('1')
   })
 

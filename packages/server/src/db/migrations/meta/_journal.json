@@ -78,6 +78,27 @@
       "when": 1795691373190,
       "tag": "0010_backups",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1795869972159,
+      "tag": "0011_skills_space",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1795869995309,
+      "tag": "0012_skills_guards",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1795887080934,
+      "tag": "0013_live_sessions",
+      "breakpoints": true
     }
   ]
 }

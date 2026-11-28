@@ -17,6 +17,7 @@ const project: ProjectJson = {
     dedupe: { threshold: 0.92, related_min_cos: 0.7, refuse_threshold: null },
     embedding: { provider: 'local' },
     memory: { exclusive: true },
+    skills: { optional: [] },
   },
   role: 'admin',
   can_edit_library: true,
@@ -113,6 +114,33 @@ describe('SettingsForm', () => {
       settings: { memory: { exclusive: false } },
     })
     expect(await screen.findByText('Memory settings saved.')).toBeInTheDocument()
+  })
+
+  it('saves the live sessions switch; a project of an older server reads as on', async () => {
+    const api = mockApi({ [patchPath]: [200, project] })
+    renderWithProviders(<SettingsForm project={project} />)
+    const save = screen.getByRole('button', { name: 'Save live sessions' })
+    expect(save).toBeDisabled()
+    const box = screen.getByLabelText('Agents report what they are doing')
+    expect(box).toBeChecked()
+    expect(box).toHaveAccessibleDescription(/deletes the stored sessions/)
+    await userEvent.click(box)
+    await userEvent.click(save)
+    await waitFor(() => expect(api.find('PATCH', '/api/v1/projects/acme')).toHaveLength(1))
+    expect(api.find('PATCH', '/api/v1/projects/acme')[0]?.body).toEqual({
+      settings: { live: { enabled: false } },
+    })
+    expect(await screen.findByText('Live sessions settings saved.')).toBeInTheDocument()
+  })
+
+  it('shows the stored live switch, and no live section on the shared space', () => {
+    const off = { ...project, settings: { ...project.settings, live: { enabled: false } } }
+    const { unmount } = renderWithProviders(<SettingsForm project={off} />)
+    expect(screen.getByLabelText('Agents report what they are doing')).not.toBeChecked()
+    unmount()
+    renderWithProviders(<SettingsForm project={{ ...project, slug: '_shared', kind: 'shared' }} />)
+    expect(screen.queryByLabelText('Agents report what they are doing')).not.toBeInTheDocument()
+    expect(screen.getByLabelText("Spoor is the agents' only memory")).toBeInTheDocument()
   })
 
   it('renders related_min_cos with its bounds, saves it, and shows the bounds error', async () => {

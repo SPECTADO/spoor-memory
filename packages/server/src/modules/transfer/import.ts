@@ -8,12 +8,14 @@
  */
 import {
   extractWikilinks,
+  isHumanOnlySpace,
   isReservedSlugShape,
   isValidProjectSlug,
   itemSlug,
   parseHandle,
   projectSettingsPatch,
   refHandle,
+  spaces,
   uniqueSlug,
 } from '@spoor/shared'
 import { and, eq, inArray, sql } from 'drizzle-orm'
@@ -116,8 +118,8 @@ function mapDbError(err: unknown): unknown {
     return new ApiError('slug_taken', { message: 'That project slug is taken.' })
   }
   const pg = pgError(err)
-  // SPL01 / SPL02: the library guards of migration 0004 (the importer drops such edges first; a hit here is
-  // still the archive's content, never a server fault)
+  // SPL01 / SPL02: the library and skill guards of migrations 0004 and 0012 (the importer drops such edges
+  // first; a hit here is still the archive's content, never a server fault)
   if (
     pg &&
     (pg.code.startsWith('22') ||
@@ -344,12 +346,13 @@ const supersederNote = (n: number) =>
  * library page. Wikilinks and refines / supports / depends_on out of or into a library page are kept.
  * `dstSpace` null (an unresolved target) is refused only for `supersedes` and `conflicts_with` out of a library
  * page, so a crafted archive cannot leave those dangling. Layering: this importer drops every supersedes of or by
- * a library page, while the database trigger still accepts a library-to-library supersedes.
+ * a library page, while the database trigger still accepts a library-to-library supersedes. Skills count as
+ * library pages here (ADR-0044: the human-only spaces are one side of the boundary).
  */
 export function refusedLibraryEdge(kind: string, srcSpace: Space, dstSpace: Space | null): boolean {
-  const srcLib = srcSpace === 'library'
+  const srcLib = isHumanOnlySpace(srcSpace)
   if (dstSpace === null) return srcLib && (kind === 'supersedes' || kind === 'conflicts_with')
-  const dstLib = dstSpace === 'library'
+  const dstLib = isHumanOnlySpace(dstSpace)
   if (kind === 'supersedes') return srcLib || dstLib
   if (srcLib === dstLib) return false
   if (kind === 'conflicts_with') return true
@@ -358,21 +361,45 @@ export function refusedLibraryEdge(kind: string, srcSpace: Space, dstSpace: Spac
 
 /**
  * A wikilink of a library page is never captured or taken over by another item (ADR-0014): it stays dangling
- * until a library page with that slug exists, and a resolved one keeps its target.
+ * until a library page with that slug exists, and a resolved one keeps its target. The same for a skill; a
+ * library page or a skill may fill the dangling link of either.
  */
 export function libraryClaimAllowed(
   srcSpace: Space,
   currentDstId: string | null,
   newDstSpace: Space,
 ): boolean {
-  if (srcSpace !== 'library') return true
-  return currentDstId === null && newDstSpace === 'library'
+  if (!isHumanOnlySpace(srcSpace)) return true
+  return currentDstId === null && isHumanOnlySpace(newDstSpace)
 }
 
 /** The space a `shared:<space>/<slug>` typed ref names, or null for any other ref. */
 function sharedRefSpace(dstRef: string): Space | null {
-  const m = /^shared:(memories|decisions|docs|library)\//.exec(dstRef)
-  return m ? (m[1] as Space) : null
+  const m = /^shared:([a-z]+)\//.exec(dstRef)
+  return m && (spaces as readonly string[]).includes(m[1] as string) ? (m[1] as Space) : null
+}
+
+/** `shared:<space>/<slug>`: a typed ref into `_shared`, in any space. */
+const SHARED_TYPED_REF = new RegExp(`^shared:(${spaces.join('|')})/([a-z0-9-]+)$`)
+
+/**
+ * One live (not archived) skill per name (ADR-0044, the index `items_skill_name_uq`): a second one in the
+ * archive, or one the target project already has, is the archive's fault and named, not a constraint error.
+ */
+function assertSkillNames(
+  rows: { path: string; space: Space; extras: Record<string, unknown>; archived: boolean }[],
+  taken: Set<string>,
+): void {
+  for (const r of rows) {
+    if (r.space !== 'skills' || r.archived) continue
+    const name = typeof r.extras.name === 'string' ? r.extras.name : ''
+    if (taken.has(name)) {
+      throw invalidArchive(`${r.path}: a skill named "${name}" already exists.`, [
+        { path: r.path, message: `duplicate skill name ${name}` },
+      ])
+    }
+    taken.add(name)
+  }
 }
 
 const emptyTaken = (): Record<Space, Set<string>> => ({
@@ -380,10 +407,11 @@ const emptyTaken = (): Record<Space, Set<string>> => ({
   decisions: new Set(),
   docs: new Set(),
   library: new Set(),
+  skills: new Set(),
 })
 
 /**
- * Slugs shaped like a handle (`m42`, `d7`, `l3`, `adr-7`, a uuid) would shadow one: they get the `x-` prefix
+ * Slugs shaped like a handle (`m42`, `d7`, `l3`, `k5`, `adr-7`, a uuid) would shadow one: they get the `x-` prefix
  * the API gives them (`itemSlug`), unique within the space, and each rename is a note.
  */
 function renameReservedSlugs(
@@ -461,6 +489,16 @@ async function importLossless(
   const renamedSlug = renameReservedSlugs(
     a.items.map((i) => ({ id: i.m.id, space: i.m.space, slug: i.m.slug, path: i.m.path })),
     notes,
+  )
+  // the target is empty (`requireEmpty`): skill names only have to be unique inside the archive
+  assertSkillNames(
+    a.items.map((i) => ({
+      path: i.m.path,
+      space: i.m.space,
+      extras: i.content.extras,
+      archived: i.m.lifecycle === 'archived',
+    })),
+    new Set(),
   )
 
   // counters: numbers a project once used are never reused
@@ -814,6 +852,23 @@ async function importFiles(
     takenSlugs[r.space].add(r.slug)
     if (r.adrNumber !== null) usedAdr.add(r.adrNumber)
   }
+  // every file becomes a live skill: its name must be free among the project's live skills and the files
+  if (a.files.some((f) => f.space === 'skills')) {
+    const live = await tx
+      .select({ name: sql<string>`${items.frontmatter}->>'name'` })
+      .from(items)
+      .where(
+        and(
+          eq(items.projectId, project.id),
+          eq(items.space, 'skills'),
+          sql`${items.lifecycle} <> 'archived'`,
+        ),
+      )
+    assertSkillNames(
+      a.files.map((f) => ({ path: f.path, space: f.space, extras: f.content.extras, archived: false })),
+      new Set(live.map((r) => r.name)),
+    )
+  }
 
   // ADR numbers: explicit and free first, the rest from the counter (renumbered ones remember the old number)
   const adrOf = new Map<FileItem, { n: number; renumberedFrom: number | null }>()
@@ -880,7 +935,7 @@ async function importFiles(
   ): { id: string | null; ref: string } | null => {
     const t = to.trim()
     const found = ((): { id: string | null; ref: string } | null => {
-      const sharedRef = /^shared:(memories|decisions|docs|library)\/([a-z0-9-]+)$/.exec(t)
+      const sharedRef = SHARED_TYPED_REF.exec(t)
       // `supersedes` / `drafted_from` resolve only inside the archive (review S2): listed as unresolved
       if (!allowShared && (sharedRef || parseHandle(t)?.shared)) return null
       if (sharedRef) {
@@ -902,7 +957,7 @@ async function importFiles(
         const id = byAdr.get(Number.parseInt(adr[1] as string, 10))
         return id ? { id, ref: id } : null
       }
-      if (/^[mdl]\d+$/i.test(t)) return null // numbers of files in a folder mean nothing
+      if (/^[mdlk]\d+$/i.test(t)) return null // numbers of files in a folder mean nothing
       const hits = bySlug.get(t)
       return hits?.length === 1 ? { id: hits[0] as string, ref: hits[0] as string } : null
     })()

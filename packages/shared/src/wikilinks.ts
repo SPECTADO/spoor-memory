@@ -59,30 +59,32 @@ export function extractWikilinks(body: string): Wikilink[] {
 
 /** What a canonical ref names: a handle form by number, or a slug. */
 export type RefTarget =
-  | { kind: 'memory' | 'doc' | 'decision' | 'library'; number: number }
+  | { kind: 'memory' | 'doc' | 'decision' | 'library' | 'skill'; number: number }
   | { kind: 'slug'; slug: string }
 
-const HANDLE_LETTER_KIND = { m: 'memory', d: 'doc', l: 'library' } as const
+const HANDLE_LETTER_KIND = { m: 'memory', d: 'doc', l: 'library', k: 'skill' } as const
 
 export function refTarget(ref: string): RefTarget {
   const adr = /^adr-(\d+)$/.exec(ref)
   if (adr) return { kind: 'decision', number: Number(adr[1]) }
-  const h = /^([mdl])(\d+)$/.exec(ref)
-  if (h) return { kind: HANDLE_LETTER_KIND[h[1] as 'm' | 'd' | 'l'], number: Number(h[2]) }
+  const h = /^([mdlk])(\d+)$/.exec(ref)
+  if (h) return { kind: HANDLE_LETTER_KIND[h[1] as 'm' | 'd' | 'l' | 'k'], number: Number(h[2]) }
   return { kind: 'slug', slug: ref }
 }
 
 const SPACE_ORDER: Space[] = ['docs', 'decisions', 'memories']
 
 /**
- * Slug precedence for a link from `srcSpace` (lower wins): a library page first for every source (0), then
- * the source's own space (1), then docs, decisions, memories (2 and up). The relative order of the three
- * older spaces is what it was before the library existed.
+ * Slug precedence for a link from `srcSpace` (lower wins): the human-only spaces first for every source, a
+ * library page (0) before a skill (1), so no agent-written item takes a slug link away from them; then the
+ * source's own space (2), then docs, decisions, memories (3 and up). The relative order of the three older
+ * spaces is what it was before the library existed.
  */
 export function spaceRank(srcSpace: Space, space: Space): number {
   if (space === 'library') return 0
-  if (space === srcSpace) return 1
-  return 2 + SPACE_ORDER.filter((s) => s !== srcSpace).indexOf(space)
+  if (space === 'skills') return 1
+  if (space === srcSpace) return 2
+  return 3 + SPACE_ORDER.filter((s) => s !== srcSpace).indexOf(space)
 }
 
 export interface RefCandidate {
@@ -95,8 +97,8 @@ export interface RefCandidate {
 /**
  * The target of a canonical ref among the candidates of ONE project: handle forms by number, else the slug
  * with the precedence of `spaceRank`. The caller scopes the candidates (own project, or `_shared`). A
- * library source resolves like any other (ADR-0014: its outgoing links are a human choice at save time);
- * only the rank differs.
+ * library or skill source resolves like any other (ADR-0014: its outgoing links are a human choice at save
+ * time); only the rank differs.
  */
 export function pickRefTarget<T extends RefCandidate>(
   cands: Iterable<T>,

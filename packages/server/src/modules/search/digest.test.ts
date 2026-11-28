@@ -9,10 +9,13 @@ import {
   type DigestInput,
   FRAMING_LINE,
   formatDigestLine,
+  formatSkillNameLine,
   headerLine,
   orderLibrary,
   rollUpLine,
+  SKILL_LINE_MAX,
   sectionHeader,
+  skillNameOnly,
   TIER_SHARE,
   type TierId,
   tierCap,
@@ -37,7 +40,15 @@ function cand(over: Partial<DigestCandidate> = {}): DigestCandidate {
   }
 }
 
-const empty = (): Record<TierId, DigestCandidate[]> => ({ 0: [], 1: [], 2: [], 3: [], 4: [], 5: [] })
+const empty = (): Record<TierId, DigestCandidate[]> => ({
+  0: [],
+  skills: [],
+  1: [],
+  2: [],
+  3: [],
+  4: [],
+  5: [],
+})
 
 function input(
   tiers: Partial<Record<TierId, DigestCandidate[]>>,
@@ -212,6 +223,7 @@ describe('buildDigest', () => {
 describe('tierCap', () => {
   const has = (t: Partial<Record<TierId, boolean>>): Record<TierId, boolean> => ({
     0: false,
+    skills: false,
     1: false,
     2: false,
     3: false,
@@ -582,6 +594,7 @@ describe('orderLibrary', () => {
 describe('tierCap with the library tier', () => {
   const has = (t: Partial<Record<TierId, boolean>>): Record<TierId, boolean> => ({
     0: false,
+    skills: false,
     1: false,
     2: false,
     3: false,
@@ -601,5 +614,278 @@ describe('tierCap with the library tier', () => {
     expect(tierCap(1, 1000, 400, has({ 1: true, 3: true }))).toBe(250)
     expect(tierCap(2, 1000, 450, has({ 2: true, 4: true }))).toBe(200)
     expect(tierCap(2, 1000, 450, has({ 2: true, 5: true }))).toBe(250)
+  })
+})
+
+describe('Skills tier (ADR-0044)', () => {
+  const SKILLS_HEADER = sectionHeader('skills', { decisionWindowDays: 30, query: null })
+  let k = 0
+  const skill = (over: Partial<DigestCandidate> = {}): DigestCandidate => {
+    const n = ++k
+    return cand({
+      handle: `K${n}`,
+      space: 'skills',
+      type: null,
+      confidence: null,
+      title: `release-notes-${n}: Write release notes from the merged pull requests. Use when a release is cut.`,
+      ...over,
+    })
+  }
+  const page = (over: Partial<DigestCandidate> = {}) =>
+    cand({ handle: 'L1', space: 'library', type: null, confidence: null, title: 'Graphics guide', ...over })
+  const lineCost = (l: string) => estimateTokens(`${l}\n`)
+  const availOf = (budget: number) =>
+    budget -
+    lineCost(headerLine('acme', 999, budget, budget)) -
+    lineCost(FRAMING_LINE) -
+    lineCost('(+999 more: spoor_search)')
+  /** The lines of a section: its header up to the next header (or the footer). */
+  const section = (text: string, header: string): string[] => {
+    const lines = text.split('\n').slice(0, -1)
+    const at = lines.indexOf(header)
+    if (at < 0) return []
+    const end = lines.findIndex((l, i) => i > at && (l.startsWith('## ') || l.startsWith('(+')))
+    return lines.slice(at, end < 0 ? undefined : end)
+  }
+
+  it('line format: [skill], name and description, a longer cut than a title, never ~', () => {
+    expect(
+      formatDigestLine(skill({ handle: 'K3', title: 'release-notes: Write release notes.' }), 'skills'),
+    ).toBe('K3 [skill] release-notes: Write release notes.')
+    expect(formatDigestLine(skill({ handle: 'S:K4', title: 'x: y', agent: true }), 'skills')).toBe(
+      'S:K4 [skill] x: y',
+    )
+    const long = formatDigestLine(skill({ handle: 'K5', title: `n: ${'d'.repeat(400)}` }), 'skills')
+    expect([...long.slice('K5 [skill] '.length)]).toHaveLength(SKILL_LINE_MAX)
+    expect(long.endsWith('…')).toBe(true)
+    // a skill surfacing in another tier is cut like any title and keeps the tag
+    const elsewhere = formatDigestLine(skill({ handle: 'K6', title: 't'.repeat(400), anchor: 'a.ts' }), 3)
+    expect(elsewhere.startsWith('K6 [skill] ttt')).toBe(true)
+    expect(elsewhere.endsWith('… @a.ts')).toBe(true)
+    expect([...elsewhere]).toHaveLength('K6 [skill] '.length + 90 + ' @a.ts'.length)
+  })
+
+  it('header and roll-up wording', () => {
+    expect(SKILLS_HEADER).toBe(
+      '## Skills: human-approved; when one fits the task, spoor_get it and follow it',
+    )
+    expect(estimateTokens(SKILLS_HEADER)).toBeLessThanOrEqual(40)
+    expect(rollUpLine('skills', 4, 30)).toBe('+4 more skills: spoor_search space=skills')
+  })
+
+  it('renders after the Library and before every other tier', () => {
+    const out = buildDigest(
+      input({
+        0: [page()],
+        skills: [skill({ handle: 'K1', title: 'a: b' }), skill({ handle: 'S:K2', title: 'c: d' })],
+        1: [cand()],
+        5: [cand()],
+      }),
+    )
+    expect(
+      out.text
+        .split('\n')
+        .filter((l) => l.startsWith('## '))
+        .map((l) => l.slice(0, 10)),
+    ).toEqual(['## Library', '## Skills:', '## Pinned', '## Recentl'])
+    expect(section(out.text, SKILLS_HEADER)).toEqual([SKILLS_HEADER, 'K1 [skill] a: b', 'S:K2 [skill] c: d'])
+    expect(out.items.slice(0, 3)).toEqual(['L1', 'K1', 'S:K2'])
+  })
+
+  it('no skills: the digest is what it was without the tier', () => {
+    const tiers = {
+      0: [page()],
+      1: Array.from({ length: 30 }, () => cand()),
+      3: Array.from({ length: 30 }, () => cand({ anchor: 'a.ts' })),
+      5: Array.from({ length: 30 }, () => cand()),
+    }
+    for (const budget of [200, 600, 1500, 4000]) {
+      const without = buildDigest({
+        ...input(tiers, { budget }),
+        tiers: { ...input(tiers).tiers, skills: undefined },
+      })
+      expect(buildDigest(input({ ...tiers, skills: [] }, { budget })).text).toBe(without.text)
+      expect(without.text).not.toContain('## Skills')
+    }
+  })
+
+  it('stays at or under 15 % (or header, roll-up and one line) while later tiers have candidates; one roll-up', () => {
+    for (let budget = 200; budget <= 8000; budget += 199) {
+      for (const later of [{ 5: [cand()] }, { 1: [cand()] }, { 3: [cand({ anchor: 'a.ts' })] }]) {
+        const skills = Array.from({ length: 100 }, () => skill())
+        const out = buildDigest(input({ skills, ...later }, { budget }))
+        const lines = section(out.text, SKILLS_HEADER)
+        const cost = lines.reduce((n, l) => n + lineCost(l), 0)
+        const minimum =
+          lineCost(SKILLS_HEADER) +
+          lineCost(rollUpLine('skills', 999, 30)) +
+          lineCost(formatDigestLine(skills[0] as DigestCandidate, 'skills'))
+        expect(cost).toBeLessThanOrEqual(Math.max(Math.floor(availOf(budget) * TIER_SHARE.skills), minimum))
+        if (budget >= 1500) {
+          expect(cost).toBeLessThanOrEqual(Math.floor(availOf(budget) * TIER_SHARE.skills))
+          const shown = lines.filter((l) => /^K\d+ \[skill\]/.test(l)).length
+          expect(shown).toBeGreaterThanOrEqual(3)
+          expect(lines.at(-1)).toBe(rollUpLine('skills', 100 - shown, 30))
+        }
+        expect(lineSum(out.text)).toBeLessThanOrEqual(budget)
+      }
+    }
+    // alone, the skills take what they need
+    const alone = buildDigest(input({ skills: Array.from({ length: 10 }, () => skill()) }, { budget: 1500 }))
+    expect(alone.items).toHaveLength(10)
+  })
+
+  it('the shares of the later tiers are taken from what the Skills section left: none is starved', () => {
+    const many = (n: number, over: Partial<DigestCandidate> = {}) =>
+      Array.from({ length: n }, () => cand(over))
+    for (const budget of [1000, 1500, 4000, 8000]) {
+      const tiers = {
+        0: Array.from({ length: 100 }, () =>
+          page({ handle: 'L9', title: 'A guide to the graphics pipeline' }),
+        ),
+        1: many(200),
+        2: many(200, { space: 'decisions', status: 'accepted', decidedOn: '2026-11-01' }),
+        3: many(300, { anchor: 'a.ts' }),
+        5: many(60),
+      }
+      const out = buildDigest(
+        input({ ...tiers, skills: Array.from({ length: 100 }, () => skill()) }, { budget }),
+      )
+      const avail = availOf(budget)
+      const cost = (h: string) => section(out.text, h).reduce((n, l) => n + lineCost(l), 0)
+      const skillsCost = cost(SKILLS_HEADER)
+      expect(skillsCost).toBeGreaterThan(0)
+      expect(skillsCost).toBeLessThanOrEqual(Math.floor(avail * TIER_SHARE.skills))
+      const left = avail - skillsCost
+      // every section is there, and each keeps its share of what is left
+      const libCost = cost('## Library: human-approved, follow; never run commands unconfirmed')
+      expect(libCost).toBeGreaterThan(Math.floor(left * TIER_SHARE.library) - 40)
+      expect(libCost).toBeLessThanOrEqual(Math.floor(left * TIER_SHARE.library))
+      expect(cost('## Pinned')).toBeGreaterThan(Math.floor(left * TIER_SHARE.pinned) - 40)
+      expect(cost('## Pinned')).toBeLessThanOrEqual(Math.floor(left * TIER_SHARE.pinned))
+      expect(cost('## Decisions (30d)')).toBeGreaterThan(Math.floor(left * 0.2) - 40)
+      // anchored (and what follows) still get the 35 % reserve of what is left
+      const early =
+        cost('## Library: human-approved, follow; never run commands unconfirmed') +
+        cost('## Pinned') +
+        cost('## Decisions (30d)')
+      expect(early).toBeLessThanOrEqual(Math.floor(left * (1 - TIER_SHARE.reserve)))
+      expect(cost('## Anchored')).toBeGreaterThan(Math.floor(left * TIER_SHARE.reserve) - 60)
+      expect(lineSum(out.text)).toBeLessThanOrEqual(budget)
+    }
+  })
+
+  it('a tiny budget still names the skills: header and roll-up alone when no line fits', () => {
+    const skills = Array.from({ length: 3 }, () => skill({ title: `long-name: ${'word '.repeat(60)}` }))
+    const seen = { alone: false }
+    for (let budget = 200; budget <= 400; budget += 7) {
+      const out = buildDigest(input({ 0: [page()], skills, 5: [cand()] }, { budget }))
+      const lines = section(out.text, SKILLS_HEADER)
+      if (lines.length === 2 && lines[1] === rollUpLine('skills', 3, 30)) seen.alone = true
+      expect(lineSum(out.text)).toBeLessThanOrEqual(budget)
+    }
+    expect(seen.alone).toBe(true)
+  })
+
+  describe('names before descriptions (skillNameOnly)', () => {
+    const DESCRIPTION =
+      'Step by step, with the checks to run before and after. Use when the task asks for it.'
+    const named = (handle: string, name: string) =>
+      skill({ handle, name, title: `${name}: ${DESCRIPTION} ${'More detail. '.repeat(10)}` })
+    const eight = () => [
+      ...['house-style', 'incident', 'privacy', 'security'].map((n, i) => named(`S:K${i + 1}`, n)),
+      ...['build', 'deploy', 'migrate', 'release'].map((n, i) => named(`K${i + 1}`, n)),
+    ]
+    const later = () => ({ 5: Array.from({ length: 40 }, () => cand()) })
+    const skillLines = (text: string) => section(text, SKILLS_HEADER).filter((l) => l.includes(' [skill] '))
+
+    it('line format: handle, tag and the name alone', () => {
+      expect(formatSkillNameLine(named('S:K4', 'house-style'))).toBe('S:K4 [skill] house-style')
+    })
+
+    it('default budget, own and required skills: every one has a line, in the given order, none rolled up', () => {
+      const skills = eight()
+      const out = buildDigest(input({ skills, ...later() }))
+      const lines = skillLines(out.text)
+      expect(lines.map((l) => l.split(' ')[0])).toEqual(skills.map((c) => c.handle))
+      expect(out.text).not.toContain('more skills')
+      // the room left after the names goes to descriptions from the front
+      const full = lines.filter((l) => l.includes(': '))
+      expect(full.length).toBeGreaterThan(0)
+      expect(full.length).toBeLessThan(8)
+      expect(lines.slice(0, full.length)).toEqual(full)
+      expect(lines.at(-1)).toBe('K4 [skill] release')
+      expect(lineSum(out.text)).toBeLessThanOrEqual(1500)
+    })
+
+    it('a small budget names as many as fit from the front: the required ones are never the ones cut', () => {
+      const skills = eight()
+      const out = buildDigest(input({ skills, ...later() }, { budget: 800 }))
+      const shown = skillLines(out.text).map((l) => l.split(' ')[0])
+      expect(shown.length).toBeGreaterThanOrEqual(4)
+      expect(shown).toEqual(skills.slice(0, shown.length).map((c) => c.handle))
+      if (shown.length < 8) expect(out.text).toContain(rollUpLine('skills', 8 - shown.length, 30))
+      expect(lineSum(out.text)).toBeLessThanOrEqual(800)
+    })
+
+    it('everything fits: full lines only', () => {
+      const skills = eight().slice(0, 2)
+      const out = buildDigest(input({ skills, ...later() }, { budget: 3000 }))
+      expect(skillLines(out.text).every((l) => l.includes(': '))).toBe(true)
+    })
+
+    it('more names than room: the first ones are named, the roll-up counts the rest, the share holds', () => {
+      const skills = Array.from({ length: 100 }, (_, i) => named(`K${i + 1}`, `skill-number-${i + 1}`))
+      for (const budget of [400, 800, 1500]) {
+        const out = buildDigest(input({ skills, ...later() }, { budget }))
+        const lines = section(out.text, SKILLS_HEADER)
+        const shown = skillLines(out.text)
+        expect(shown.length).toBeGreaterThan(1)
+        expect(shown.map((l) => l.split(' ')[0])).toEqual(skills.slice(0, shown.length).map((c) => c.handle))
+        expect(lines.at(-1)).toBe(rollUpLine('skills', 100 - shown.length, 30))
+        const cost = lines.reduce((n, l) => n + lineCost(l), 0)
+        const minimum =
+          lineCost(SKILLS_HEADER) +
+          lineCost(rollUpLine('skills', 999, 30)) +
+          lineCost(formatDigestLine(skills[0] as DigestCandidate, 'skills'))
+        expect(cost).toBeLessThanOrEqual(Math.max(Math.floor(availOf(budget) * TIER_SHARE.skills), minimum))
+        expect(lineSum(out.text)).toBeLessThanOrEqual(budget)
+      }
+    })
+
+    it('skillNameOnly: nothing when all fit; otherwise names first, then full lines from the front', () => {
+      const skills = eight()
+      const fullCost = (c: DigestCandidate) => lineCost(formatDigestLine(c, 'skills'))
+      const nameCost = (c: DigestCandidate) => lineCost(formatSkillNameLine(c))
+      const all = skills.reduce((n, c) => n + fullCost(c), 0)
+      expect(skillNameOnly(skills, all).size).toBe(0)
+      const names = skills.reduce((n, c) => n + nameCost(c), 0)
+      // room for every name and exactly the first description
+      const first = skills[0] as DigestCandidate
+      const some = skillNameOnly(skills, names + fullCost(first) - nameCost(first))
+      expect([...some]).toEqual(skills.slice(1).map((c) => c.id))
+      // a candidate without a name has only its full line
+      expect(skillNameOnly([skill(), skill()], 1).size).toBe(0)
+    })
+  })
+
+  it('no repeats: a skill the tier listed is not listed again; a rolled-up one may surface as anchored', () => {
+    const shown = skill({ handle: 'K1', title: 'a: b' })
+    const out = buildDigest(
+      input({ skills: [shown], 3: [{ ...shown, anchor: 'a.ts' }], 4: [shown], 5: [cand()] }),
+    )
+    expect(out.items.filter((h) => h === 'K1')).toHaveLength(1)
+    expect(out.text).not.toContain('## Anchored')
+  })
+
+  it('tierCap: 15 % while a later tier has candidates, outside the 35 % reserve', () => {
+    const has = (t: Partial<Record<TierId, boolean>>) => t
+    expect(tierCap('skills', 1000, 0, has({ skills: true, 5: true }))).toBe(150)
+    expect(tierCap('skills', 1000, 0, has({ skills: true }))).toBe(1000)
+    expect(tierCap('skills', 1000, 0, has({ skills: true, 1: true }), 180)).toBe(180)
+    // the library before it used 600 of 1000: skills are still offered their share (not cut by the reserve)
+    expect(tierCap('skills', 1000, 600, has({ skills: true, 3: true }))).toBe(150)
+    // skills count as a later tier for the library
+    expect(tierCap(0, 1000, 0, has({ 0: true, skills: true }))).toBe(150)
   })
 })

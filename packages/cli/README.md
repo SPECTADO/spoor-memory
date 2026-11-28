@@ -22,7 +22,7 @@ spoor login --server https://spoor.example.com --project acme --no-browser
    keys kept) and refuses to run if that file or `.spoor/` is tracked by git (`--untrack` runs `git rm --cached` for you);
 2. adds `.claude/settings.local.json` and `.spoor/` to `.gitignore`;
 3. runs `spoor init`: writes `spoor.config.json` (server and project; the marker of a project set up for Spoor), merges the project's `.mcp.json` (the MCP server `spoor`, token only as `${SPOOR_TOKEN}`) and
-   `.claude/settings.json` (the three hooks and the `mcp__spoor` permission). It renders these blocks itself from
+   `.claude/settings.json` (the hooks and the `mcp__spoor` permission). It renders these blocks itself from
    `SPOOR_URL`, the slug and the server version of `<server>/p/<slug>/install.json`; nothing else from the server ends up
    in a committed file. Init also writes a managed Spoor block to `AGENTS.md`, adds an `@AGENTS.md` import to `CLAUDE.md` and,
    when the project's memory is exclusive (the default, ADR-0015), sets `autoMemoryEnabled: false` in an untracked
@@ -116,6 +116,7 @@ in_ci}`, `context.{max_tokens, max_files}`, `recall.{enabled, max_items, min_cha
 | `spoor memory sync [--take-server \| --take-local]` | human | two-way sync of the local memory files (`local_memory.mode: sync`); the flags resolve a file changed on both sides |
 | `spoor adr draft [--since ISO] [--max N] [--dry-run] [--session ID]` | agent | drafts proposed ADRs from undrafted decision memories |
 | `spoor hook session-start\|stop\|post-tool-use\|user-prompt-submit` | hook | always exit 0 within 7 / 6 / 8 / 3 s; nothing at all outside a project set up for Spoor |
+| `spoor hook report` | hook | the live-session reporter: one short event per prompt, tool call, subagent stop, wait for the user and session end for the project's Live page; prints nothing, exits 0 within 1.5 s, pauses itself after a failure |
 
 Exit codes (human mode): 0 ok, 1 usage or config, 2 conflict or partial failure, 3 server unreachable or token rejected.
 Agent-facing commands print one notice on stderr and exit 0 for server down / token rejected / not configured

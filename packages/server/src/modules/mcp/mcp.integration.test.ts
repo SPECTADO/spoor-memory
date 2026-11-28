@@ -1,10 +1,11 @@
 /**
  * The MCP endpoint end to end (docs/design/mcp.md): the module's Hono routes in-process on the test database,
  * the real items and search services (SearchService behind SearchPort, fake bag-of-words embeddings, so the
- * near-duplicate check is real), driven by the SDK's own Client over Streamable HTTP.
+ * near-duplicate check is real), driven by the SDK's own Client over Streamable HTTP. The tool suites run a
+ * 2025-era client (initialize + session); the last suite drives revision 2026-07-28 (stateless) with the same
+ * client pinned to it, and with raw requests where the client cannot send what is tested.
  */
-import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
 import { MEMORY_RULE } from '@spoor/shared'
 import { sql } from 'drizzle-orm'
 import { Hono } from 'hono'
@@ -20,8 +21,11 @@ import { createRuntime } from '../../runtime.js'
 import type { AppEnv } from '../../types.js'
 import type { Caller } from '../items/index.js'
 import { LIBRARY_LINE } from './format.js'
-import { createMcpModule, type McpModule } from './index.js'
+import { createMcpModule, instructionsFor, type McpModule } from './index.js'
 import type { SessionStoreOptions } from './sessions.js'
+
+/** The stateless protocol revision (the 2025-era ones need `initialize` and a session). */
+const MODERN = '2026-07-28'
 
 /** U+202E RIGHT-TO-LEFT OVERRIDE, built at runtime so the source holds no bidi control. */
 const RLO = String.fromCharCode(0x202e)
@@ -92,18 +96,26 @@ async function setup(sessions: SessionStoreOptions = {}) {
 
   const fetchVia = async (url: string | URL, init?: RequestInit) => app.request(String(url), init)
 
+  /** `era`: the default is the 2025 handshake; `modern` pins revision 2026-07-28, `auto` probes for it first. */
   async function connect(
     token: string,
-    opts: { slug?: string; name?: string; version?: string } = {},
+    opts: { slug?: string; name?: string; version?: string; era?: 'modern' | 'auto'; ua?: string } = {},
   ): Promise<{ client: Client; transport: StreamableHTTPClientTransport }> {
     const transport = new StreamableHTTPClientTransport(
       new URL(`${TEST_ORIGIN}/p/${opts.slug ?? 'acme'}/mcp`),
       {
         fetch: fetchVia,
-        requestInit: { headers: { authorization: `Bearer ${token}` } },
+        requestInit: {
+          headers: { authorization: `Bearer ${token}`, ...(opts.ua ? { 'user-agent': opts.ua } : {}) },
+        },
       },
     )
-    const client = new Client({ name: opts.name ?? 'claude-code', version: opts.version ?? '2.1.303' })
+    const client = new Client(
+      { name: opts.name ?? 'claude-code', version: opts.version ?? '2.1.303' },
+      opts.era
+        ? { versionNegotiation: { mode: opts.era === 'modern' ? { pin: MODERN } : 'auto' } }
+        : undefined,
+    )
     await client.connect(transport)
     open.push(client)
     return { client, transport }
@@ -328,8 +340,10 @@ describe('role-aware tool list (mcp.md section 6)', () => {
   it('a viewer cannot call a write tool; a writer demoted mid-session gets forbidden_role', async () => {
     const s = await setup()
     const { client: viewer } = await s.connect(s.tokens.viewer.secret)
-    const denied = await call(viewer, 'spoor_remember', { title: 'Viewer tries to write', type: 'fact' })
-    expect(denied.isError).toBe(true)
+    // the tool is not in a viewer's list: SDK 2.x answers an unknown tool with a protocol error (-32602)
+    await expect(
+      call(viewer, 'spoor_remember', { title: 'Viewer tries to write', type: 'fact' }),
+    ).rejects.toMatchObject({ code: -32602, message: expect.stringContaining('spoor_remember') })
     expect(await db().execute(sql`SELECT 1 FROM items WHERE title = 'Viewer tries to write'`)).toMatchObject({
       rows: [],
     })
@@ -1018,7 +1032,7 @@ describe('read tools', () => {
     const { client } = await s.connect(s.tokens.viewer.secret)
     const r = await call(client, 'spoor_get', { ids: [] })
     expect(r.isError).toBe(true)
-    expect(r.text).toContain('-32602')
+    expect(r.text).toMatch(/^Input validation error: Invalid arguments for tool spoor_get: ids: /)
     const extra = await call(client, 'spoor_search', { query: 'x', bogus: true })
     expect(extra.isError).toBe(true)
   })
@@ -1502,5 +1516,416 @@ describe('library pages', () => {
     const after = await wikilinks(page.id)
     expect(after['deploy-runbook']).toBeNull()
     expect(after[memSlug]).toBe((await itemRow(s.project.id, m.handle)).id)
+  })
+})
+
+// ---- revision 2026-07-28 (stateless) ---------------------------------------------------------------------
+
+describe('revision 2026-07-28: stateless serving (mcp.md section 3)', () => {
+  const envelope = (clientInfo?: Record<string, unknown>, version = MODERN) => ({
+    'io.modelcontextprotocol/protocolVersion': version,
+    'io.modelcontextprotocol/clientCapabilities': {},
+    ...(clientInfo ? { 'io.modelcontextprotocol/clientInfo': clientInfo } : {}),
+  })
+
+  /** One raw 2026-07-28 request: the envelope in `_meta`, mirrored into the required headers. */
+  const modern = (
+    s: Awaited<ReturnType<typeof setup>>,
+    token: string | null,
+    method: string,
+    o: {
+      params?: Record<string, unknown>
+      clientInfo?: Record<string, unknown>
+      headers?: Record<string, string>
+      slug?: string
+    } = {},
+  ) =>
+    s.raw(
+      'POST',
+      {
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        'mcp-protocol-version': MODERN,
+        'mcp-method': method,
+        ...(typeof o.params?.name === 'string' ? { 'mcp-name': o.params.name } : {}),
+        ...o.headers,
+      },
+      rpc(method, 1, { ...o.params, _meta: envelope(o.clientInfo) }),
+      o.slug,
+    )
+
+  interface RpcBody {
+    result?: Record<string, unknown>
+    error?: { code: number; message: string; data?: Record<string, unknown> }
+  }
+  const body = async (res: Response) => (await res.json()) as RpcBody
+
+  it('server/discover returns the instructions, capabilities and supported versions, without a session', async () => {
+    const s = await setup()
+    const res = await modern(s, s.tokens.editor.secret, 'server/discover')
+    expect(res.status).toBe(200)
+    expect(res.headers.get('content-type')).toContain('application/json')
+    expect(res.headers.get('mcp-session-id')).toBeNull()
+    const { result } = await body(res)
+    expect(result?.supportedVersions).toEqual([MODERN])
+    expect(result?.capabilities).toMatchObject({ tools: {} })
+    expect(result?.instructions).toBe(instructionsFor(true, true))
+    expect(result).toMatchObject({ ttlMs: 0, cacheScope: 'private' })
+    expect(result?._meta).toMatchObject({ 'io.modelcontextprotocol/serverInfo': { name: 'spoor' } })
+    // a read-only caller is told so
+    const viewer = await body(await modern(s, s.tokens.viewer.secret, 'server/discover'))
+    expect(viewer.result?.instructions).toBe(instructionsFor(false, true))
+    expect(s.mcp.sessions.size).toBe(0)
+  })
+
+  it('the SDK client pinned to 2026-07-28 connects, lists and calls without initialize or a session', async () => {
+    const s = await setup()
+    const { client, transport } = await s.connect(s.tokens.editor.secret, { era: 'modern' })
+    expect(client.getProtocolEra()).toBe('modern')
+    expect(client.getServerVersion()).toMatchObject({ name: 'spoor' })
+    expect(client.getInstructions()).toContain('Spoor is this project')
+    expect((await client.listTools()).tools).toHaveLength(9)
+    created(await call(client, 'spoor_remember', { title: 'Stateless requests carry their own identity' }))
+    expect((await call(client, 'spoor_search', { query: 'stateless identity' })).text).toContain('m1')
+    expect(transport.sessionId).toBeUndefined()
+    expect(s.mcp.sessions.size).toBe(0)
+  })
+
+  it('a negotiating client gets the modern era; a 2025 client on the same endpoint still gets a session', async () => {
+    const s = await setup()
+    const auto = await s.connect(s.tokens.editor.secret, { era: 'auto' })
+    expect(auto.client.getProtocolEra()).toBe('modern')
+    expect(s.mcp.sessions.size).toBe(0)
+    const legacy = await s.connect(s.tokens.editor.secret)
+    expect(legacy.client.getProtocolEra()).toBe('legacy')
+    expect(legacy.transport.sessionId).toMatch(/^[0-9a-f-]{36}$/)
+    expect(s.mcp.sessions.size).toBe(1)
+    // both see the same tools
+    const names = async (c: Client) => (await c.listTools()).tools.map((t) => t.name)
+    expect(await names(auto.client)).toEqual(await names(legacy.client))
+  })
+
+  it('reads memory.exclusive on every discover (ADR-0015)', async () => {
+    const s = await setup()
+    const on = await s.connect(s.tokens.editor.secret, { era: 'modern' })
+    expect(on.client.getInstructions()).toContain(MEMORY_RULE)
+    await db().execute(
+      sql`UPDATE projects SET settings = '{"memory":{"exclusive":false}}'::jsonb WHERE id = ${s.project.id}`,
+    )
+    const off = await s.connect(s.tokens.editor.secret, { era: 'modern' })
+    expect(off.client.getInstructions()).not.toContain(MEMORY_RULE)
+    expect(off.client.getInstructions()).toContain('Spoor is this project')
+  })
+
+  it('tools/list follows the role of each request: nine for writers, three for viewers', async () => {
+    const s = await setup()
+    const names = async (token: string) =>
+      (await (await s.connect(token, { era: 'modern' })).client.listTools()).tools.map((t) => t.name).sort()
+    expect(await names(s.tokens.editor.secret)).toHaveLength(9)
+    expect(await names(s.tokens.serviceEditor.secret)).toHaveLength(9)
+    const reads = ['spoor_context', 'spoor_get', 'spoor_search']
+    expect(await names(s.tokens.viewer.secret)).toEqual(reads)
+    expect(await names(s.tokens.readOnly.secret)).toEqual(reads)
+    expect(await names(s.tokens.serviceViewer.secret)).toEqual(reads)
+
+    // no session holds the old list: a demoted writer's next tools/list is the viewer's
+    const { client } = await s.connect(s.tokens.editor.secret, { era: 'modern' })
+    await db().execute(
+      sql`UPDATE memberships SET role = 'viewer' WHERE user_id = ${s.editor.id} AND project_id = ${s.project.id}`,
+    )
+    const list = await modern(s, s.tokens.editor.secret, 'tools/list')
+    const tools = (await body(list)).result?.tools as { name: string }[]
+    expect(tools.map((t) => t.name).sort()).toEqual(reads)
+    // and the write tool is gone for the client that connected as a writer; reads keep working
+    await expect(call(client, 'spoor_remember', { title: 'Demoted editor writes' })).rejects.toMatchObject({
+      code: -32602,
+    })
+    expect((await call(client, 'spoor_search', { query: 'anything' })).isError).toBe(false)
+    expect(await db().execute(sql`SELECT 1 FROM items WHERE title = 'Demoted editor writes'`)).toMatchObject({
+      rows: [],
+    })
+  })
+
+  it('a viewer cannot write: the write tools do not exist for it', async () => {
+    const s = await setup()
+    for (const token of [s.tokens.viewer.secret, s.tokens.readOnly.secret, s.tokens.serviceViewer.secret]) {
+      const res = await modern(s, token, 'tools/call', {
+        params: { name: 'spoor_remember', arguments: { title: 'Viewer tries to write', type: 'fact' } },
+      })
+      expect((await body(res)).error).toMatchObject({ code: -32602 })
+      const { client } = await s.connect(token, { era: 'modern' })
+      await expect(call(client, 'spoor_decide', { title: 'Viewer tries to decide' })).rejects.toMatchObject({
+        code: -32602,
+      })
+      expect((await call(client, 'spoor_search', { query: 'anything' })).isError).toBe(false)
+    }
+    expect(await db().execute(sql`SELECT 1 FROM items WHERE title LIKE 'Viewer tries%'`)).toMatchObject({
+      rows: [],
+    })
+  })
+
+  it('a write records the clientInfo of its own request on item, revision, audit and the request log', async () => {
+    const s = await setup()
+    const { client } = await s.connect(s.tokens.editor.secret, {
+      era: 'modern',
+      name: 'codex',
+      version: '7.1',
+    })
+    const { handle } = created(
+      await call(client, 'spoor_remember', {
+        title: 'Deploys go through the release workflow',
+        type: 'fact',
+      }),
+    )
+    const row = await itemRow(s.project.id, handle)
+    expect(row).toMatchObject({
+      client_name: 'codex/7.1',
+      provenance: 'agent',
+      created_by_label: 'dev@example.com',
+    })
+    const rev = await db().execute<{ via: string; client_name: string }>(
+      sql`SELECT via, client_name FROM item_revisions WHERE item_id = ${row.id as string}`,
+    )
+    expect(rev.rows).toEqual([{ via: 'mcp', client_name: 'codex/7.1' }])
+    const audit = await db().execute<{ via: string; client_name: string; token_id: string }>(
+      sql`SELECT via, client_name, token_id FROM audit_log WHERE item_id = ${row.id as string} AND action = 'item.create'`,
+    )
+    expect(audit.rows).toEqual([{ via: 'mcp', client_name: 'codex/7.1', token_id: s.tokens.editor.id }])
+    const logged = await db().execute<{ operation: string; client_name: string; outcome: string }>(
+      sql`SELECT operation, client_name, outcome FROM request_log WHERE project_id = ${s.project.id}`,
+    )
+    expect(logged.rows).toEqual([{ operation: 'spoor_remember', client_name: 'codex/7.1', outcome: 'ok' }])
+  })
+
+  it('labels each request by its own envelope: cleaned and capped, the User-Agent when there is none', async () => {
+    const s = await setup()
+    const write = async (title: string, clientInfo: Record<string, unknown> | undefined, ua?: string) => {
+      const res = await modern(s, s.tokens.editor.secret, 'tools/call', {
+        params: { name: 'spoor_remember', arguments: { title, type: 'fact' } },
+        clientInfo,
+        headers: ua ? { 'user-agent': ua } : {},
+      })
+      expect(res.status, title).toBe(200)
+      const content = ((await body(res)).result?.content ?? []) as { text: string }[]
+      const handle = /^OK created (\S+)/.exec(content[0]?.text ?? '')?.[1] as string
+      return (await itemRow(s.project.id, handle)).client_name
+    }
+    // the same token, two clients: nothing carries over from one request to the next
+    expect(await write('Cursor writes the first note', { name: 'cursor', version: '3.2' })).toBe('cursor/3.2')
+    expect(await write('Zed writes the second note', { name: `zed${RLO}`, version: '1' })).toBe('zed/1')
+    expect(await write('A long name is capped', { name: 'n'.repeat(200), version: '1' })).toBe('n'.repeat(64))
+    expect(await write('No client info falls back', undefined, 'curl/8.9.1')).toBe('ua:curl/8.9.1')
+    expect(await write('Neither is known', undefined)).toBeNull()
+    // a clientInfo that is not an Implementation never reaches a tool: the SDK refuses the envelope
+    const malformed = await modern(s, s.tokens.editor.secret, 'tools/call', {
+      params: { name: 'spoor_remember', arguments: { title: 'A malformed client info', type: 'fact' } },
+      clientInfo: { name: 42 },
+    })
+    expect(malformed.status).toBe(400)
+    expect((await body(malformed)).error?.code).toBe(-32602)
+    expect(
+      await db().execute(sql`SELECT 1 FROM items WHERE title = 'A malformed client info'`),
+    ).toMatchObject({
+      rows: [],
+    })
+  })
+
+  it('401 and 403 come before the protocol: no token, a bad one, another project', async () => {
+    const s = await setup()
+    for (const token of [null, 'spr_nope']) {
+      const res = await modern(s, token, 'server/discover')
+      expect(res.status).toBe(401)
+      expect(res.headers.get('www-authenticate')).toBe('Bearer realm="spoor"')
+      expect(((await res.json()) as { error: string }).error).toBe('invalid_token')
+    }
+    const foreign = await modern(s, s.tokens.other.secret, 'tools/list')
+    expect(foreign.status).toBe(403)
+    expect(((await foreign.json()) as { error: string }).error).toBe('token_project_mismatch')
+    expect((await modern(s, null, 'server/discover', { slug: 'nope' })).status).toBe(401)
+    await expect(s.connect('spr_nope', { era: 'modern' })).rejects.toThrow()
+    // the token's own project is the only one it reaches
+    const own = await modern(s, s.tokens.other.secret, 'tools/list', { slug: 'other' })
+    expect(own.status).toBe(200)
+  })
+
+  it('rejects requests whose headers and envelope disagree, unknown versions and unknown methods', async () => {
+    const s = await setup()
+    const t = s.tokens.editor.secret
+    const auth = { authorization: `Bearer ${t}` }
+    const listBody = rpc('tools/list', 1, { _meta: envelope() })
+
+    const noVersion = await s.raw('POST', { ...auth, 'mcp-method': 'tools/list' }, listBody)
+    expect(noVersion.status).toBe(400)
+    expect((await body(noVersion)).error?.code).toBe(-32020)
+
+    const noMethod = await s.raw('POST', { ...auth, 'mcp-protocol-version': MODERN }, listBody)
+    expect(noMethod.status).toBe(400)
+    expect((await body(noMethod)).error?.code).toBe(-32020)
+
+    const mismatch = await modern(s, t, 'tools/list', { headers: { 'mcp-method': 'tools/call' } })
+    expect(mismatch.status).toBe(400)
+    expect((await body(mismatch)).error?.code).toBe(-32020)
+
+    const wrongName = await modern(s, t, 'tools/call', {
+      params: { name: 'spoor_search', arguments: { query: 'x' } },
+      headers: { 'mcp-name': 'spoor_get' },
+    })
+    expect(wrongName.status).toBe(400)
+    expect((await body(wrongName)).error?.code).toBe(-32020)
+
+    const future = await s.raw(
+      'POST',
+      { ...auth, 'mcp-protocol-version': '2099-01-01', 'mcp-method': 'tools/list' },
+      rpc('tools/list', 1, { _meta: envelope(undefined, '2099-01-01') }),
+    )
+    expect(future.status).toBe(400)
+    expect((await body(future)).error).toMatchObject({
+      code: -32022,
+      data: { supported: [MODERN], requested: '2099-01-01' },
+    })
+
+    const unknown = await modern(s, t, 'nope/nothing')
+    expect(unknown.status).toBe(404)
+    expect((await body(unknown)).error?.code).toBe(-32601)
+    // resources are declared since skills are served as resources (ADR-0044): an empty list without skills
+    const resources = await modern(s, t, 'resources/list')
+    expect(resources.status).toBe(200)
+    expect((await body(resources)).result?.resources).toEqual([])
+    // not declared: no prompts
+    expect((await modern(s, t, 'prompts/list')).status).toBe(404)
+  })
+
+  it('opens no subscriptions/listen stream and advertises no list-change notices', async () => {
+    const s = await setup()
+    const discover = await body(await modern(s, s.tokens.viewer.secret, 'server/discover'))
+    expect(discover.result?.capabilities).toMatchObject({
+      tools: { listChanged: false },
+      resources: { listChanged: false },
+    })
+    // any number of them: each is answered at once with plain JSON, so no token can hold the instance's streams
+    for (let i = 0; i < 3; i++) {
+      const res = await modern(s, s.tokens.viewer.secret, 'subscriptions/listen', {
+        params: { notifications: { toolsListChanged: true, resourcesListChanged: true } },
+      })
+      expect(res.status).toBe(404)
+      expect(res.headers.get('content-type')).toContain('application/json')
+      expect(await res.json()).toMatchObject({ jsonrpc: '2.0', id: 1, error: { code: -32601 } })
+    }
+    // a 2025-era session is told the same
+    const legacy = await s.connect(s.tokens.viewer.secret)
+    expect(legacy.client.getServerCapabilities()).toMatchObject({
+      tools: { listChanged: false },
+      resources: { listChanged: false },
+    })
+  })
+
+  it('keeps the HTTP rules of the endpoint: 405, 415, 413, parse errors, and no session ids', async () => {
+    const s = await setup()
+    const auth = { authorization: `Bearer ${s.tokens.editor.secret}` }
+    const modernHeaders = { ...auth, 'mcp-protocol-version': MODERN, 'mcp-method': 'tools/list' }
+    const get = await s.raw('GET', modernHeaders)
+    expect(get.status).toBe(405)
+    expect(get.headers.get('allow')).toBe('POST, DELETE')
+    // DELETE ends a 2025 session; without one there is nothing to end
+    expect((await s.raw('DELETE', modernHeaders)).status).toBe(400)
+
+    const listBody = rpc('tools/list', 1, { _meta: envelope() })
+    const text = await s.raw('POST', { ...modernHeaders, 'content-type': 'text/plain' }, listBody)
+    expect(text.status).toBe(415)
+    const big = await s.raw(
+      'POST',
+      modernHeaders,
+      rpc('tools/list', 1, { _meta: envelope(), pad: 'x'.repeat(1024 * 1024 + 10) }),
+    )
+    expect(big.status).toBe(413)
+    expect(((await big.json()) as { error: string }).error).toBe('payload_too_large')
+    const bad = await s.raw('POST', modernHeaders, '{not json')
+    expect(bad.status).toBe(400)
+    expect((await body(bad)).error?.code).toBe(-32700)
+
+    // a session id on a stateless request is ignored: neither checked nor echoed
+    const withSession = await s.raw(
+      'POST',
+      { ...modernHeaders, 'mcp-session-id': 'no-such-session' },
+      listBody,
+    )
+    expect(withSession.status).toBe(200)
+    expect(withSession.headers.get('mcp-session-id')).toBeNull()
+    expect(s.mcp.sessions.size).toBe(0)
+  })
+
+  it('SDK input validation failures are isError results', async () => {
+    const s = await setup()
+    const { client } = await s.connect(s.tokens.viewer.secret, { era: 'modern' })
+    const r = await call(client, 'spoor_get', { ids: [] })
+    expect(r.isError).toBe(true)
+    expect(r.text).toMatch(/^Input validation error: Invalid arguments for tool spoor_get: ids: /)
+    expect((await call(client, 'spoor_search', { query: 'x', bogus: true })).isError).toBe(true)
+  })
+})
+
+describe('Origin and Host validation (both eras)', () => {
+  const listHeaders = (token: string) => ({
+    authorization: `Bearer ${token}`,
+    'mcp-protocol-version': MODERN,
+    'mcp-method': 'tools/list',
+  })
+  const listBody = rpc('tools/list', 1, {
+    _meta: {
+      'io.modelcontextprotocol/protocolVersion': MODERN,
+      'io.modelcontextprotocol/clientCapabilities': {},
+    },
+  })
+
+  it('403 for a browser request from a foreign origin, before the token is looked at', async () => {
+    const s = await setup()
+    const t = s.tokens.editor.secret
+    for (const origin of [
+      'https://evil.example',
+      'http://localhost.evil.example:3000',
+      'null',
+      'not a url',
+    ]) {
+      const res = await s.raw('POST', { ...listHeaders(t), origin }, listBody)
+      expect(res.status, origin).toBe(403)
+      expect(((await res.json()) as { error: { message: string } }).error.message).toContain('Origin')
+      // the 2025 handshake is behind the same check
+      const init = await s.raw('POST', { authorization: `Bearer ${t}`, origin }, initBody)
+      expect(init.status, origin).toBe(403)
+    }
+    // no token is needed to be turned away, and none is revealed as valid or not
+    expect((await s.raw('POST', { origin: 'https://evil.example' }, listBody)).status).toBe(403)
+    expect((await s.raw('GET', { origin: 'https://evil.example' })).status).toBe(403)
+    expect(s.mcp.sessions.size).toBe(0)
+  })
+
+  it('lets the public origin and loopback origins through, and every request without an Origin', async () => {
+    const s = await setup()
+    const t = s.tokens.editor.secret
+    for (const origin of [
+      TEST_ORIGIN,
+      'http://localhost:6274',
+      'http://127.0.0.1:5173',
+      'http://[::1]:8080',
+    ]) {
+      const res = await s.raw('POST', { ...listHeaders(t), origin }, listBody)
+      expect(res.status, origin).toBe(200)
+    }
+    const init = await s.raw('POST', { authorization: `Bearer ${t}`, origin: TEST_ORIGIN }, initBody)
+    expect(init.status).toBe(200)
+    // agents send no Origin and reach the server under any name (a proxy, a container network)
+    const internal = await s.raw('POST', { ...listHeaders(t), host: 'spoor:3000' }, listBody)
+    expect(internal.status).toBe(200)
+  })
+
+  it('403 when a browser addressed a host that is not ours, whatever origin it names (DNS rebinding)', async () => {
+    const s = await setup()
+    const t = s.tokens.editor.secret
+    const res = await s.raw(
+      'POST',
+      { ...listHeaders(t), origin: 'http://localhost:6274', host: 'rebind.evil.example:3000' },
+      listBody,
+    )
+    expect(res.status).toBe(403)
+    expect(((await res.json()) as { error: { message: string } }).error.message).toContain('Host')
   })
 })

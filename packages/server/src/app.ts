@@ -12,7 +12,7 @@ import type { ServerDeps } from './lib/deps.js'
 import { ApiError, apiErrorResponse, errorResponse, loggableError } from './lib/errors.js'
 import { createAuditModule } from './modules/audit/index.js'
 import { createAuthModule, securityHeaders } from './modules/auth/index.js'
-import { type BackupServiceOptions, createBackupModule } from './modules/backup/index.js'
+import { type BackupServiceOptions, createBackupModule, type RestoreHost } from './modules/backup/index.js'
 import { createDeviceModule, type DeviceServiceOptions } from './modules/device/index.js'
 import { createInstallModule } from './modules/install/index.js'
 import { createItemsModule } from './modules/items/index.js'
@@ -23,6 +23,7 @@ import {
   resourceSampleJob,
   type Scheduler,
 } from './modules/jobs/index.js'
+import { createLiveModule, type LiveServiceOptions } from './modules/live/index.js'
 import { createMcpModule } from './modules/mcp/index.js'
 import { createMirrorModule } from './modules/mirror/index.js'
 import { createProjectsModule } from './modules/projects/index.js'
@@ -31,6 +32,7 @@ import { createSearchModule, type SearchModule } from './modules/search/index.js
 import { createStatusModule } from './modules/status/index.js'
 import { createTokensModule } from './modules/tokens/index.js'
 import { createTransferModule, type ExportTaskOptions } from './modules/transfer/index.js'
+import { createUpdateModule, type UpdateServiceOptions } from './modules/update/index.js'
 import type { Ports } from './ports.js'
 import { startupStepsAfterRestore } from './runtime.js'
 import type { AppEnv, ReadyState } from './types.js'
@@ -90,12 +92,21 @@ export function createAppModules(
     backup?: BackupServiceOptions
     /** Export task overrides (tests: an exports dir, short heartbeats and retries, no auto-run). */
     exports?: ExportTaskOptions
+    /** Live-session overrides (tests: a clock, a lower event budget). */
+    live?: LiveServiceOptions
+    /** One-click update overrides (tests: this server's version, short polls and timeouts). */
+    update?: UpdateServiceOptions
   } = {},
 ) {
   const items = createItemsModule(deps)
   const search = shared.search ?? createSearchModule(deps)
   const requests = createRequestsModule(deps)
-  const jobs = createJobsModule(deps, { scheduler: shared.scheduler, requests: requests.service })
+  const live = createLiveModule(deps, shared.live)
+  const jobs = createJobsModule(deps, {
+    scheduler: shared.scheduler,
+    requests: requests.service,
+    live: live.service,
+  })
   const mcp = createMcpModule(deps, {
     items: items.items,
     search: search.search,
@@ -117,10 +128,11 @@ export function createAppModules(
   jobs.scheduler.register(backupJob(backup.jobHandler))
   jobs.scheduler.register(exportsJob(transfer.exportsJobHandler))
   // full restore (ADR-0039): what it stops while it replaces the database, and the startup steps it runs again
-  // (the same migration call as src/index.ts; the readiness state stays ready, /healthz stays green)
+  // (the same migration call as src/index.ts; the readiness state stays ready, /healthz stays green). A
+  // one-click update stops and starts the same background work; the heavy lock keeps the two apart.
   const { config, logger } = deps
   let schedulerWasActive = false
-  backup.restore.setHost({
+  const host: RestoreHost = {
     stopBackground: async () => {
       schedulerWasActive = jobs.scheduler.active
       await Promise.all([schedulerWasActive ? jobs.scheduler.stop() : null, transfer.exportTasks.stop()])
@@ -146,7 +158,14 @@ export function createAppModules(
       if (schedulerWasActive) await jobs.scheduler.resume()
       transfer.exportTasks.resume()
     },
-  })
+  }
+  backup.restore.setHost(host)
+  // one-click update (0.9): the pre-update backup, the restore's maintenance gate, the same background host
+  const update = createUpdateModule(
+    deps,
+    { backup: backup.service, gate: backup.restore.gate, host },
+    shared.update,
+  )
   return {
     auth: createAuthModule(deps),
     projects: createProjectsModule(deps),
@@ -155,6 +174,7 @@ export function createAppModules(
     items,
     search,
     requests,
+    live,
     jobs,
     transfer,
     device: createDeviceModule(deps, shared.device),
@@ -163,10 +183,38 @@ export function createAppModules(
     mcp,
     status,
     backup,
+    update,
   }
 }
 
 export type AppModules = ReturnType<typeof createAppModules>
+
+/**
+ * The whole answer of a server in the schema-newer mode: static, no script, no style, no link to the SPA
+ * (which could not load its data). The two ways out are spelled out in the operations guide, section 7.
+ */
+export function schemaNewerPage(version: string): string {
+  return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Spoor: the database is newer than this server</title></head>
+<body>
+<h1>The database is newer than this server</h1>
+<p>This is Spoor ${version}. The database was migrated by a newer Spoor version, most likely by an update
+that did not finish and was rolled back. To keep the data safe, this server changed nothing and serves
+nothing but this page.</p>
+<p>There are two ways out. Both are described in the operations guide, section 7.</p>
+<ol>
+<li><strong>Start the newer version again.</strong> Pull the newer image and start it
+(<code>docker compose pull app</code>, then <code>docker compose up -d</code>). Nothing is lost.</li>
+<li><strong>Go back to the backup made before the update.</strong> Stop the app, empty the database and
+load <code>database.dump</code> of the <code>pre-update</code> backup with <code>pg_restore</code>. Everything
+written after that backup is lost. The restore built into Spoor is not available in this state.</li>
+</ol>
+<p>The logs say more: <code>docker compose logs app updater</code>.</p>
+</body>
+</html>
+`
+}
 
 export const HEALTH_PING_TIMEOUT_MS = 2000
 const HEALTH_CACHE_MS = 5000
@@ -220,6 +268,9 @@ export function createApp({ config, logger, state, ports, pingDb, modules: m }: 
   app.get('/healthz', async (c) => {
     c.header('Cache-Control', 'no-store')
     const checks = { db: state.db, migrations: state.migrations, embedding: state.embedding }
+    // never `starting`: the updater reads that as a migration still running and would keep waiting
+    if (state.schemaNewer)
+      return c.json({ status: 'unhealthy', version: VERSION, checks: { ...checks, schema: 'newer' } }, 503)
     if (!state.ready) return c.json({ status: 'starting', version: VERSION, checks }, 503)
     if (pingDb && Date.now() - lastPing.at > HEALTH_CACHE_MS) lastPing = { at: Date.now(), ok: await ping() }
     if (!lastPing.ok)
@@ -227,8 +278,23 @@ export function createApp({ config, logger, state, ports, pingDb, modules: m }: 
     return c.json({ status: 'ok', version: VERSION, checks })
   })
 
-  // a full restore's maintenance gate: every route below (all but /healthz) answers 503 `maintenance`, except
-  // GET /api/v1/backups/restore-status; requests in flight are counted for the restore's drain (ADR-0039)
+  // the schema-newer mode (operations.md section 7): the database was migrated by a newer Spoor, so this
+  // server wrote nothing at startup and answers nothing but /healthz and this explanation
+  app.use('*', async (c, next) => {
+    if (!state.schemaNewer) return next()
+    c.header('Cache-Control', 'no-store')
+    if (c.req.path.startsWith('/api/') || c.req.path.startsWith('/p/')) {
+      return errorResponse(c, 'schema_newer', {
+        message: `The database was migrated by a newer Spoor than this server (${VERSION}).`,
+        hint: 'Start the newer version again, or restore the backup made before the update (operations guide, section 7).',
+      })
+    }
+    return c.html(schemaNewerPage(VERSION), 503)
+  })
+
+  // the maintenance gate of a full restore or a one-click update: every route below (all but /healthz) answers
+  // 503 `maintenance`, except GET /api/v1/backups/restore-status and, during an update, GET
+  // /api/v1/status/update/run; requests in flight are counted for the drain (ADR-0039)
   app.use('*', m.backup.maintenance)
 
   // every other route answers 503 `starting` until ready (JSON on API routes, text elsewhere)
@@ -265,9 +331,11 @@ export function createApp({ config, logger, state, ports, pingDb, modules: m }: 
   api.route('/', m.items.routes)
   api.route('/', m.search.routes)
   api.route('/', m.jobs.routes)
+  api.route('/', m.live.routes)
   api.route('/', m.transfer.routes)
   api.route('/', m.device.routes)
   api.route('/', m.status.routes)
+  api.route('/', m.update.routes)
   api.route('/', m.backup.routes)
   // every api.md section 12 route is built (deviations.md G16); anything else falls through to the JSON 404
   app.route('/api/v1', api)
@@ -279,6 +347,7 @@ export function createApp({ config, logger, state, ports, pingDb, modules: m }: 
   bearerApi.route('/', m.items.bearerRoutes)
   bearerApi.route('/', m.search.bearerRoutes)
   bearerApi.route('/', m.jobs.bearerRoutes)
+  bearerApi.route('/', m.live.bearerRoutes)
   bearerApi.route('/', m.mirror.bearerRoutes) // activity, adr/push, docs/push; other paths are 404
   app.route('/p/:slug/api', bearerApi)
   // public device flow (RFC 8628 code + poll), the MCP endpoint (own bearer auth, 1 MB cap, errors) and the

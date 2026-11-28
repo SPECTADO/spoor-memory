@@ -14,10 +14,12 @@ import * as P from './pages'
  */
 export const projectRoutes: RouteObject[] = [
   { index: true, lazy: page(() => import('./pages/DashboardPage'), 'DashboardPage') },
+  { path: 'live', lazy: page(() => import('./pages/LivePage'), 'LivePage') },
   { path: 'memories', lazy: page(() => import('./pages/SpaceListPage'), 'SpaceListPage') },
   { path: 'decisions', lazy: page(() => import('./pages/SpaceListPage'), 'SpaceListPage') },
   { path: 'docs', lazy: page(() => import('./pages/SpaceListPage'), 'SpaceListPage') },
   { path: 'library', lazy: page(() => import('./pages/SpaceListPage'), 'SpaceListPage') },
+  { path: 'skills', lazy: page(() => import('./pages/SpaceListPage'), 'SpaceListPage') },
   { path: ':space/new', element: <P.EditorNewPage /> },
   { path: 'i/:ref', element: <P.ItemPage /> },
   { path: 'i/:ref/edit', element: <P.ItemEditPage /> },

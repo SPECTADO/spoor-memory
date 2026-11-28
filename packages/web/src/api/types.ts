@@ -23,6 +23,10 @@ import type {
   InviteCreateRequest,
   ItemSummary,
   LastRequestJson,
+  LiveAgentJson,
+  LiveResponse,
+  LiveSessionJson,
+  LiveStatus,
   LoginRequest,
   MemberJson,
   MeResponse,
@@ -41,6 +45,8 @@ import type {
   ReviewCounts,
   ReviewSection,
   relationKinds,
+  SkillCatalogEntry,
+  SkillsResponse,
   Space,
   StaleReviewRow,
   TokenCreateRequest,
@@ -48,6 +54,9 @@ import type {
   TokenJson,
   UndraftedDecision,
   UndraftedDecisionsResponse,
+  UpdateInfoJson,
+  UpdateRunJson,
+  UpdaterStatusJson,
   UserJson,
   UserPatchRequest,
 } from '@spoor/shared'
@@ -77,6 +86,10 @@ export type {
   DeviceApproveResponse,
   ItemSummary,
   LastRequestJson,
+  LiveAgentJson,
+  LiveResponse,
+  LiveSessionJson,
+  LiveStatus,
   MemberJson,
   MeResponse,
   ProjectCreateRequest,
@@ -89,6 +102,8 @@ export type {
   RequestSurface,
   ReviewCounts,
   ReviewSection,
+  SkillCatalogEntry,
+  SkillsResponse,
   Space,
   TokenCreateRequest,
   TokenCreateResponse,
@@ -494,13 +509,33 @@ export interface InstanceStatusJson {
     overdue: boolean
   } | null
 }
-/** `GET /api/v1/status/update` and `update` of the status page (operations.md "Update check"). */
-export interface UpdateInfoJson {
-  latest: string
-  /** `latest` is newer than the server. */
-  available: boolean
-  /** Its release notes on GitHub. */
-  url: string
+// ---- update check and one-click update (api.md §10.4, shared/src/api/update.ts) -------------------------
+export type {
+  UpdateInfoJson,
+  UpdatePhase,
+  UpdateRunJson,
+  UpdateRunResponse,
+  UpdaterStatusJson,
+  UpdateStartedResponse,
+} from '@spoor/shared'
+
+/**
+ * `GET /api/v1/status/update` as the SPA reads it: `updater` and `run` are missing in the answer of a server
+ * older than 0.9 (a browser tab can outlive the server it was loaded from).
+ */
+export interface UpdateStatusJson {
+  update: UpdateInfoJson | null
+  updater?: UpdaterStatusJson
+  run?: UpdateRunJson | null
+}
+
+/** `GET /healthz` as the update dialog reads it; the server answers it with 200 or 503, both with this body. */
+export interface HealthJson {
+  /** `ok`, `starting` (startup or a migration still running) or `unhealthy`. */
+  status: string
+  version: string | null
+  /** `checks.schema == 'newer'`: the database was migrated by a newer Spoor than the server now running. */
+  schemaNewer: boolean
 }
 export interface InstanceJobsJson {
   scheduler: { enabled: boolean }

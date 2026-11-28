@@ -1,5 +1,6 @@
 /**
- * The project settings forms (web-ui.md §8): General, Cleanup, Digest, Duplicates and Memory, each with its own Save
+ * The project settings forms (web-ui.md §8): General, Cleanup, Digest, Duplicates, Memory and (not on the shared
+ * space) Live sessions, each with its own Save
  * that sends only the changed keys. Values are validated in the browser with the shared patch schema and the
  * server's `invalid_input` issues (`settings.cleanup.stale_days`) are mapped back to the same fields.
  */
@@ -114,6 +115,7 @@ export function SettingsForm({ project }: { project: ProjectJson }) {
         />
       ))}
       <MemoryForm project={project} />
+      {project.kind !== 'shared' && <LiveForm project={project} />}
     </div>
   )
 }
@@ -322,6 +324,53 @@ function MemoryForm({ project }: { project: ProjectJson }) {
         <p id={hintId} className="text-xs text-muted">
           Agents are told not to use other memory stores (Claude Code auto-memory, other memory servers).
           Repos pick up a change at the next spoor init.
+        </p>
+      </div>
+    </FormSection>
+  )
+}
+
+/** `live.enabled`: whether agents report what they do to the Live page. Not offered on the shared space. */
+function LiveForm({ project }: { project: ProjectJson }) {
+  const patch = usePatchProject(project.slug)
+  const toast = useToast()
+  const current = project.settings.live?.enabled ?? true
+  const [enabled, setEnabled] = useState(current)
+  const id = useId()
+  const hintId = `${id}-hint`
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault()
+    patch.mutate(
+      { settings: { live: { enabled } } },
+      { onSuccess: () => toast.success('Live sessions settings saved.') },
+    )
+  }
+  const { banner } = serverErrors(patch.error)
+  return (
+    <FormSection
+      title="Live sessions"
+      onSubmit={submit}
+      dirty={enabled !== current}
+      saving={patch.isPending}
+      error={banner}
+    >
+      <div className="space-y-1">
+        <label htmlFor={id} className="flex items-center gap-2 text-sm font-medium">
+          <input
+            id={id}
+            type="checkbox"
+            checked={enabled}
+            onChange={(e) => setEnabled(e.target.checked)}
+            aria-describedby={hintId}
+            className="size-4"
+          />
+          Agents report what they are doing
+        </label>
+        <p id={hintId} className="text-xs text-muted">
+          The Live page shows each running session: the start of the last prompt, the tool in use, the model
+          and the skills used. Switching this off deletes the stored sessions; agents stop reporting within an
+          hour.
         </p>
       </div>
     </FormSection>

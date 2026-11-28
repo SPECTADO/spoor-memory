@@ -33,6 +33,7 @@ const title = z
 const body = z.string().max(ITEM_LIMITS.body * 2)
 const tags = z.array(z.string().max(80)).max(ITEM_LIMITS.tags)
 const anchors = z.array(z.string().max(ITEM_LIMITS.anchorLength * 2)).max(ITEM_LIMITS.anchors)
+// a skill's `name`, `description` and (in `_shared`) `required` travel here (ADR-0044; `cleanSkillExtras`)
 const extra = z.record(z.string().min(1).max(100), z.unknown())
 const isoDay = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'YYYY-MM-DD')
 const relation = z.strictObject({ kind: z.enum(relationKinds), to: ref })

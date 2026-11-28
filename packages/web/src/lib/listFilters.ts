@@ -3,8 +3,10 @@
  * back button works; this module is the only place that maps between the URL, the form state and the
  * `GET …/spaces/:space/items` query. Unknown or invalid URL values are dropped, never sent to the server.
  */
+
 import { TAG_RE } from '@spoor/shared'
 import type { ItemListFilters, MemoryType, Space } from '../api/types'
+import { humanOnly } from './spaces'
 
 export const MEMORY_TYPES: readonly MemoryType[] = ['decision', 'fact', 'procedure', 'observation']
 export const LIFECYCLES = ['active', 'stale', 'archived', 'all'] as const
@@ -18,6 +20,7 @@ export const STATUSES: Record<Space, readonly string[]> = {
   decisions: ['proposed', 'accepted', 'superseded', 'deprecated'],
   docs: [],
   library: [],
+  skills: [],
 }
 
 export interface ListFilters {
@@ -70,11 +73,11 @@ export function parseFilters(space: Space, params: URLSearchParams): ListFilters
     status: STATUSES[space].includes(status) ? status : '',
     lifecycle:
       (LIFECYCLES as readonly string[]).includes(lifecycle ?? '') &&
-      !(space === 'library' && (lifecycle === 'stale' || lifecycle === 'all'))
+      !(humanOnly(space) && (lifecycle === 'stale' || lifecycle === 'all'))
         ? (lifecycle as LifecycleFilter)
         : 'default',
     tags,
-    pinned: space !== 'library' && params.get('pinned') === '1',
+    pinned: !humanOnly(space) && params.get('pinned') === '1',
     anchor: (params.get('anchor') ?? '').trim(),
     // `number` only makes sense for decisions (ADR numbers) and memories/docs have item numbers too
     sort: (SORTS as readonly string[]).includes(sort ?? '') ? (sort as Sort) : DEFAULT_FILTERS.sort,

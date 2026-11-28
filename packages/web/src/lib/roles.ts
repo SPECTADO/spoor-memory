@@ -7,7 +7,10 @@ import type { MeResponse, ProjectRole } from '@spoor/shared'
 
 const RANK: Record<ProjectRole, number> = { viewer: 0, editor: 1, admin: 2 }
 
-/** `library` is the library right (`ProjectJson.can_edit_library`), never derived from the role here. */
+/**
+ * `library` is the library right (`ProjectJson.can_edit_library`), never derived from the role here. It
+ * guards both human-only spaces: library pages and skills.
+ */
 export type Gate = 'member' | 'editor' | 'admin' | 'ia' | 'library'
 
 export function hasRole(role: ProjectRole | null | undefined, min: ProjectRole): boolean {

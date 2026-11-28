@@ -37,7 +37,7 @@ const METRICS: { key: ResourceMetric; label: string; fmt: (n: number) => string 
   { key: 'db_connections', label: 'Database connections', fmt: num },
   { key: 'pool_total', label: 'App pool connections', fmt: num },
   { key: 'pool_waiting', label: 'Pool waiting', fmt: num },
-  { key: 'mcp_sessions', label: 'Open MCP sessions', fmt: num },
+  { key: 'mcp_sessions', label: 'Open MCP sessions (2025 clients)', fmt: num },
   { key: 'embeddings_pending', label: 'Pending embeddings', fmt: num },
 ]
 

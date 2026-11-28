@@ -352,7 +352,7 @@ export class BackupService {
 
   /**
    * Write one bundle while holding the heavy lock (`held`, taken by the caller for `backup_id = id`). The
-   * restore code calls it for the pre-restore backup.
+   * restore code calls it for the pre-restore backup, a one-click update for the pre-update backup.
    */
   async runBackup(
     kind: BackupKind,
@@ -384,7 +384,10 @@ export class BackupService {
   }
 
   /** Pick the next id of `kind` and take the heavy lock for it (503 `busy` when another operation runs). */
-  async acquireFor(kind: BackupKind, operation: 'backup' | 'restore' = 'backup'): Promise<HeldLock> {
+  async acquireFor(
+    kind: BackupKind,
+    operation: 'backup' | 'restore' | 'update' = 'backup',
+  ): Promise<HeldLock> {
     const root = await this.requireAvailable()
     const { id, at } = await pickBackupId(root, kind, this.now())
     return this.lock.acquire({ operation, backup_id: id, kind, started_at: at.toISOString() })

@@ -9,11 +9,11 @@ import { projectSlugSchema } from './projects.js'
 
 // ---- backup ids and kinds ------------------------------------------------------------------------------
 
-export const BACKUP_KINDS = ['auto', 'manual', 'pre-restore'] as const
+export const BACKUP_KINDS = ['auto', 'manual', 'pre-restore', 'pre-update'] as const
 export type BackupKind = (typeof BACKUP_KINDS)[number]
 
 /** `20261120T030000Z-auto`: the UTC start time and the kind. Checked on every route (no path traversal). */
-export const BACKUP_ID_RE = /^\d{8}T\d{6}Z-(auto|manual|pre-restore)$/
+export const BACKUP_ID_RE = /^\d{8}T\d{6}Z-(auto|manual|pre-restore|pre-update)$/
 
 export function isBackupId(id: string): boolean {
   return BACKUP_ID_RE.test(id)
@@ -59,7 +59,7 @@ export const BACKUP_TIERS_MAX = 3
 
 /** The schedule job looks every 15 minutes whether a backup is due (a design constant). */
 export const BACKUP_JOB_EVERY_S = 900
-/** A pre-restore backup is kept at least this long; older ones are pruned like auto backups. */
+/** A pre-restore or pre-update backup is kept at least this long; older ones are pruned like auto backups. */
 export const PRE_RESTORE_KEEP_DAYS = 14
 /** The safety archive written before a project overwrite is kept this long. */
 export const SAFETY_ARCHIVE_KEEP_DAYS = 14
@@ -216,13 +216,14 @@ export const BACKUP_UNAVAILABLE_REASONS = [
 ] as const
 export type BackupUnavailableReason = (typeof BACKUP_UNAVAILABLE_REASONS)[number]
 
-export const BACKUP_OPERATIONS = ['backup', 'restore', 'verify'] as const
+/** `update` = a one-click update (0.9): it holds the lock from its start until the process is replaced. */
+export const BACKUP_OPERATIONS = ['backup', 'restore', 'verify', 'update'] as const
 export type BackupOperation = (typeof BACKUP_OPERATIONS)[number]
 
 /** The heavy operation running anywhere on the instance (advisory lock), or null. */
 export interface BackupRunningJson {
   operation: BackupOperation
-  /** The backup being written, restored or verified. */
+  /** The backup being written, restored or verified (an update: its pre-update backup). */
   backup_id: string
   kind: BackupKind | null
   started_at: string

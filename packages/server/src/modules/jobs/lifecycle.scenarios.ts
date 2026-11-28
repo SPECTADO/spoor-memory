@@ -77,6 +77,7 @@ export const SCENARIOS: Scenario[] = [
     expect: null,
   },
   { name: 'library never goes stale, archives or expires', item: { ...old, space: 'library' }, expect: null },
+  { name: 'skills never go stale, archive or expire', item: { ...old, space: 'skills' }, expect: null },
   { name: 'docs never auto-expire', item: { ...old, space: 'docs' }, expect: null },
   {
     name: 'per-project stale_days (7) applies',

@@ -1,6 +1,6 @@
 /**
  * Items routes. Cookie surface (mounted at /api/v1, api.md section 5): spaces, items, revisions, edges,
- * graph, related, operational actions, resolve, and the review queue's bulk verify / archive (api.md section 8). Bearer
+ * graph, related, operational actions, resolve, the skill catalog (`GET …/skills`), and the review queue's bulk verify / archive (api.md section 8). Bearer
  * surface (mounted at /p/:slug/api, api.md sections 7.2 and 7.3): push, adr/import (`decisions/undrafted` is
  * the jobs module's, next to the review lists). Parsing, permission checks and status codes only; the rules
  * are in the services.
@@ -34,8 +34,9 @@ import {
   supersedeRequest,
 } from './schemas.js'
 import type { Caller, ItemService } from './service.js'
+import { skillCatalog } from './skills.js'
 
-/** A cookie caller carries its rights; the services refuse a library write without `library.write`. */
+/** A cookie caller carries its rights; the services refuse a library or skill write without `library.write`. */
 const webCaller = (a: ProjectAccess): Caller => ({
   ctx: a.ctx,
   via: 'web',
@@ -83,6 +84,13 @@ export function itemRoutes(deps: ServerDeps, items: ItemService) {
         const body = await readJson(c, itemCreateRequest)
         const r = await items.create(caller, space, body, { dedupe: 'warn' })
         return c.json({ item: r.item, warnings: r.warnings }, 201)
+      })
+
+      // the skills a project sees: its own and `_shared`'s, with what makes each active here (ADR-0044)
+      .get('/projects/:slug/skills', async (c) => {
+        const a = await access(c)
+        a.assert('project.read')
+        return c.json(await skillCatalog(deps.db, a.project.id, a.can('settings.manage')))
       })
 
       // ---- 5.2 one item ----
