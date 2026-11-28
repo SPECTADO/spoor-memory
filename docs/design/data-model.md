@@ -19,11 +19,12 @@ Deviations from BRIEF.md are listed in [deviations.md](deviations.md).
   | docs | `d<number>` | `d7` | `S:d2` |
   | decisions | `ADR-<adr_number 4-digit>` | `ADR-0012` | `S:ADR-0003` |
   | library | `L<number>` | `L3` | `S:L1` |
+  | skills | `K<number>` | `K5` | `S:K2` |
 
-  `number` comes from one per-project counter shared by all spaces, so `m`/`d`/`L` numbers never collide (and are sparse: there is no counter per space). The letter of a handle is case-insensitive for `L` (`L3` and `l3` both parse); `m` and `d` stay lower-case only.
+  `number` comes from one per-project counter shared by all spaces, so `m`/`d`/`L`/`K` numbers never collide (and are sparse: there is no counter per space). The letter of a handle is case-insensitive for `L` and `K` (`L3` and `l3`, `K5` and `k5` all parse); `m` and `d` stay lower-case only.
   Resolution order for an id argument: `S:` prefix selects the shared project, then
-  `^[mdl]\d+$` → number, `^ADR-\d+$` (case-insensitive) → adr_number, uuid → id, otherwise slug
-  (searched memories, decisions, docs, library; >1 hit → `ambiguous_id` error listing the handles). A read of a slug that names exactly one own non-library item while `_shared` holds a library page with that slug also answers `ambiguous_id` (listing for example `d4, S:L3`), so an agent-written slug twin cannot silently replace a shared library page.
+  `^[mdlk]\d+$` → number, `^ADR-\d+$` (case-insensitive) → adr_number, uuid → id, otherwise slug
+  (searched memories, decisions, docs, library, skills; >1 hit → `ambiguous_id` error listing the handles). A read of a slug that names exactly one own agent-writable item (not a library page or skill) while `_shared` holds a library page or skill with that slug also answers `ambiguous_id` (listing for example `d4, S:L3`), so an agent-written slug twin cannot silently replace a shared library page or skill.
 - **Every resolution is project-scoped.** One resolver (`packages/server/src/modules/items/resolve.ts`) serves MCP,
   REST, repo push, `adr/import`, frontmatter `relations` / `supersedes` / `drafted_from`, wikilinks and zip
   import edges, and every lookup it runs carries `AND project_id = ANY($allowed)`:
@@ -202,7 +203,9 @@ CREATE INDEX device_codes_pending_idx ON device_codes (created_at) WHERE status 
   "digest":    { "default_budget": 1500, "decision_window_days": 30 },
   "dedupe":    { "threshold": 0.87, "related_min_cos": 0.7, "refuse_threshold": null },
   "embedding": { "provider": "local" },
-  "memory":    { "exclusive": true }
+  "memory":    { "exclusive": true },
+  "skills":    { "optional": [] },
+  "live":      { "enabled": true }
 }
 ```
 Ranges: `stale_days` 1–3650, `archive_days` 1–3650, `observation_days` 1–365,
@@ -210,6 +213,15 @@ Ranges: `stale_days` 1–3650, `archive_days` 1–3650, `observation_days` 1–3
 `embedding.provider` ∈ providers enabled by env (`local` always). `memory.exclusive` is a boolean, default true (ADR-0015): when on, the
 MCP instructions, the `AGENTS.md` block and the SessionStart hook tell agents to use no other memory store. Changing the provider sets
 `embedding_target` (see search-and-digest.md §3); choosing the active model's provider again clears it.
+`live.enabled` is a boolean, default true (0.9): agent sessions report what they do right now (§4 `live_sessions`,
+api.md §7.4). Switching it off deletes the project's stored sessions in the same transaction, makes the live endpoint answer
+403 `live_disabled`, and tells the CLI's reporter to pause through the `Spoor-Live` header of the digest.
+`skills.optional` (ADR-0044; the required/optional rule is Spoor decision m73, ADR pending) is the list of optional `_shared` skills this project switched on, by skill `name`
+(each a valid skill name, at most 200, default `[]`). A project admin changes it with `PATCH /api/v1/projects/:slug`; the whole list is
+replaced and stored sorted without repeats. A name is not checked against the shared skills: one that no live shared skill carries is
+inert, so archiving or deleting a shared skill needs no cleanup, and a required shared skill needs no entry. Renaming a live shared
+skill rewrites its name in every project's list in the same transaction (`renameOptionalSkill`); renaming an archived one does not
+(an archived skill holds no name). On `_shared` itself the key is refused (`invalid_input`).
 `dedupe.related_min_cos` (ADR-0023) is the cosine floor of related-item suggestions (search-and-digest.md §5a, api.md §5.7). It is read
 only through `relatedMinCos(settings)` = `min(related_min_cos, threshold − 0.01)` (rounded to 2 decimals), so the floor always stays
 below the duplicate threshold; a stored value at or above the threshold is accepted on write and clamped on read (threshold 0.85 and
@@ -230,7 +242,7 @@ that provider's tag as `embedding_model`; `_shared` is created at startup with `
 CREATE TABLE items (
   id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   project_id       uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  space            text NOT NULL CHECK (space IN ('memories','decisions','docs','library')),
+  space            text NOT NULL CHECK (space IN ('memories','decisions','docs','library','skills')),
   number           integer NOT NULL,           -- per-project counter (handles m42 / d7 / L3)
   adr_number       integer CHECK (adr_number BETWEEN 1 AND 99999),
   slug             text NOT NULL CHECK (slug ~ '^[a-z0-9]+(?:-[a-z0-9]+)*$' AND length(slug) <= 80),
@@ -280,8 +292,20 @@ CREATE TABLE items (
   -- library pages are active or archived, never stale, expiring, pinned, mirrored or agent-written
   CONSTRAINT items_library_shape_check CHECK (space <> 'library' OR (source_path IS NULL AND push_conflict_at IS NULL
     AND pinned = false AND expires_at IS NULL AND stale_since IS NULL AND lifecycle IN ('active','archived')
-    AND provenance = 'human' AND status = 'active'))
+    AND provenance = 'human' AND status = 'active')),
+  -- skills (migration 0011): the library shape, plus the skill keys in frontmatter
+  CONSTRAINT items_skills_shape_check CHECK (space <> 'skills' OR (source_path IS NULL AND push_conflict_at IS NULL
+    AND pinned = false AND expires_at IS NULL AND stale_since IS NULL AND lifecycle IN ('active','archived')
+    AND provenance = 'human' AND status = 'active'
+    AND coalesce(jsonb_typeof(frontmatter->'name'), '') = 'string'
+    AND frontmatter->>'name' ~ '^[a-z0-9]+(-[a-z0-9]+)*$' AND length(frontmatter->>'name') <= 64
+    AND coalesce(jsonb_typeof(frontmatter->'description'), '') = 'string'
+    AND length(frontmatter->>'description') <= 1024 AND btrim(frontmatter->>'description') <> ''
+    AND coalesce(jsonb_typeof(frontmatter->'required'), 'boolean') = 'boolean'))
 );
+-- one live skill per name in a project (migration 0011); archiving frees the name
+CREATE UNIQUE INDEX items_skill_name_uq ON items (project_id, (frontmatter->>'name'))
+  WHERE space = 'skills' AND lifecycle <> 'archived';
 CREATE UNIQUE INDEX items_adr_uq ON items (project_id, adr_number) WHERE adr_number IS NOT NULL;
 CREATE UNIQUE INDEX items_source_uq ON items (project_id, source_path) WHERE source_path IS NOT NULL;
 CREATE INDEX items_browse_idx ON items (project_id, space, lifecycle, status);
@@ -442,6 +466,11 @@ in `_shared`: they are a human choice at save time. The trigger does not restric
 re-resolves wikilinks with an upsert of `dst_id`; capture and takeover are refused in the services instead (claim filters
 below). The same migration adds `spoor_library_revision_guard()` as a `BEFORE INSERT` trigger on `item_revisions`: a revision of
 a library page whose `via` is `mcp` or `cli` raises **`SPL02`** (mapped to `read_only_space`), a backstop for every content write.
+Migration `0012_skills_guards.sql` (ADR-0044) widens both functions from `library` to the human-only spaces, `library` and `skills`:
+they are one side of the rule, so (a) and (b) read "library page or skill", an edge between a library page and a skill (a
+`conflicts_with` included) is a human choice like any edge inside the library, and a revision of a skill made through MCP or the CLI
+raises `SPL02`. Everything this section and the claim rules below say about a library page holds for a skill as well; a library page
+or a skill may fill the dangling link of either.
 Edge kinds: agent-settable `refines | supports | depends_on | conflicts_with` (src → dst;
 `conflicts_with` is symmetric, stored once, queried both ways; the reverse-direction check and the insert
 run under a transaction advisory lock on the unordered pair, so concurrent `a→b` and `b→a` store one edge);
@@ -455,8 +484,8 @@ also never END in another project: no write path (including both import kinds) r
 `packages/shared`, fenced and inline code stripped first):
 `\[\[(?:(shared):)?([^\[\]|#\n]+)(?:#[^\]|\n]*)?(?:\|[^\]\n]*)?\]\]`. Target text is canonicalised
 (§0: `ADR-0007` → `adr-7`, `m42` stays `m42`, else slugify). Resolution order inside the source
-project: handle forms by number (`m`, `d`, `l` and `adr-` refs), then slug in the source's own space, then docs, decisions, memories, with library pages ranking first for every source (rank 0, the source's own space 1, then docs, decisions, memories). A library source resolves handles and slugs in any space: its links are a human choice at save time, a link that resolves to nothing is stored dangling; `shared:` prefix →
-shared project only. A newly created item has `refs_of_new = {slug, 'm<n>' | 'd<n>' | 'l<n>' | 'adr-<n>'}` (prefixed
+project: handle forms by number (`m`, `d`, `l`, `k` and `adr-` refs), then slug in the source's own space, then docs, decisions, memories, with the human-only spaces ranking first for every source (library pages rank 0, skills 1, the source's own space 2, then docs, decisions, memories). A library source resolves handles and slugs in any space: its links are a human choice at save time, a link that resolves to nothing is stored dangling; `shared:` prefix →
+shared project only. A newly created item has `refs_of_new = {slug, 'm<n>' | 'd<n>' | 'l<n>' | 'k<n>' | 'adr-<n>'}` (prefixed
 `shared:` for a shared item) and, in its create transaction:
 1. resolves dangling edges:
    `UPDATE edges SET dst_id=$new WHERE dst_id IS NULL AND kind='wikilink' AND project_id=ANY($scope) AND dst_ref=ANY($refs_of_new)`,
@@ -616,6 +645,58 @@ CREATE INDEX resource_samples_at_idx ON resource_samples (at);
 The `resource-sample` job writes one row every 5 minutes (cleanup-and-jobs.md §4) and `purge-ephemeral` deletes
 rows older than 14 days. Rows are not append-only and have no project.
 ```sql
+CREATE TABLE live_sessions (            -- what agent sessions report right now (0.9, migration 0013); not append-only
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id    uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  owner         text NOT NULL,          -- 'u:<user id>', or 't:<token id>' for a service token
+  session_key   text NOT NULL,          -- the client's session id
+  user_id       uuid REFERENCES users(id) ON DELETE SET NULL,
+  token_id      uuid,                   -- the token of the last event (no FK: a revoked token leaves the row)
+  token_name    text,
+  client        text,                   -- 'claude-code'
+  model         text,
+  effort        text,
+  title         text,
+  prompt        text,                   -- excerpt, at most 160 characters
+  state         text NOT NULL DEFAULT 'idle' CHECK (state IN ('working','idle')),  -- the main session
+  state_ts      bigint NOT NULL DEFAULT 0,       -- client clock (ms) of the event that set state, tool or prompt
+  detail        boolean NOT NULL DEFAULT false,  -- the full hook block reports, not only start and turn end
+  tool_name     text,
+  tool_target   text,
+  agents        jsonb NOT NULL DEFAULT '{}',     -- {<agent id>: {type, tool, target, at}}, or {at, stopped: true}
+                                                 -- after the subagent's stop; at most 16
+  turns         integer NOT NULL DEFAULT 0,
+  spoor_calls   integer NOT NULL DEFAULT 0,
+  skills_spoor  integer NOT NULL DEFAULT 0,
+  skills_other  integer NOT NULL DEFAULT 0,
+  skill_names   jsonb NOT NULL DEFAULT '[]',     -- the first 10 distinct names
+  last_skill    text,
+  last_skill_ts bigint,                          -- with last_skill: the same name within 5 s is one use
+  started_at    timestamptz NOT NULL DEFAULT now(),
+  last_seen_at  timestamptz NOT NULL DEFAULT now(),
+  ended_at      timestamptz,
+  ended_ts      bigint,                          -- client clock (ms) of the end: only a later start or prompt reopens
+  CONSTRAINT live_sessions_owner_key UNIQUE (project_id, owner, session_key)
+);
+CREATE INDEX live_sessions_project_idx ON live_sessions (project_id, last_seen_at DESC);
+```
+Every event of the reporter is one statement on this table (`INSERT … ON CONFLICT DO UPDATE`; `session_end` and
+`agent_stop` are plain updates), so counters are atomic and the state survives a restart. The statement reads
+`live.enabled` under a share lock on the project row, and the settings change deletes the rows under that row's update
+lock, so no event writes a row after the switch. The only state outside the
+table is the per-token event budget, in memory. Status is computed when the table is read (api.md §7.4): a row is live
+while `ended_at IS NULL` and `last_seen_at` is younger than 1800 s.
+
+Retention, per project: every live row stays; of the finished ones (ended, or lost: not ended and silent for 1800 s) the
+newest `max(1, 5 − live)` are shown and kept, however old they are, so a project always has its last finished session.
+An ended row outside that rank is deleted. A lost row outside it stays until 24 hours after its last event, so a
+session that reports again finds its counters, and is deleted then. The delete runs after the first event of each new
+session and in `purge-ephemeral`; it tests each row again as it is at the moment of the delete, so a session that is
+being reopened just then is kept. Switching `live.enabled` off deletes the project's rows, and the delete also removes
+any row of a project that has the setting off. The table's data is left out of backups (`--exclude-table-data`) and is
+never part of a project export; a full restore therefore starts with no live sessions. Sessions of MCP clients without
+hooks are not stored here: their cards are derived from `request_log` at read time.
+```sql
 CREATE TABLE instance_settings (        -- instance-wide settings edited in the web UI (ADR-0040, migration 0010)
   key        text PRIMARY KEY,          -- 'backup': BackupSettings of packages/shared/src/api/backups.ts
   value      jsonb NOT NULL,
@@ -705,6 +786,22 @@ push and `adr/import`; the manifest-less folder import of §8 does not apply it 
 lifecycle is `active` or `archived`, and export writes no `status`, `expires` or `last_verified` for it. Library pages are never
 repo-mirrored: `source_path` is always NULL.
 
+`skills` (ADR-0044): the library rules above, plus three keys that are validated (`skillMetaShape` in `@spoor/shared`) but stored with
+the extras in `items.frontmatter`, so revisions, export and import carry them with no column of their own (Spoor decision m78):
+
+| key | type | req | rule |
+|---|---|---|---|
+| `name` | string | yes | 1–64 chars of `a-z`, `0-9` and `-`; no leading, trailing or double hyphen (the agentskills.io rule); unique among the project's skills that are not archived (`items_skill_name_uq`, 409 `already_exists`) |
+| `description` | string | yes | 1–1024 code points, not blank: what the skill does and when to use it |
+| `required` | boolean | no | `_shared` only, default false: true = active in every project, false = optional, active where a project names it in `skills.optional` (§2.1). On a project's own skill `true` is refused (`invalid_input`) and `false` is dropped; an import keeps the key as written and it is ignored outside `_shared` |
+
+The body is the `SKILL.md` body; a skill is one document with no bundled files (ADR-0020). Over REST the three keys travel in `extra`,
+and a PATCH of `extra` replaces the whole set, so `name` and `description` are sent together. A new skill's slug is derived from its
+`name`. Archiving a skill frees its name; restoring one whose name a live skill has taken is 409 `already_exists`.
+Which skills a project's agents are given (its **active skills**): its own live skills, the required shared ones and the optional
+shared ones named in `skills.optional`; a project skill hides a shared skill of the same name (`activeSkills` in
+`modules/items/skills.ts`, with one SQL copy of the rule, `inactiveSharedSkill`, for search; a test holds the two together).
+
 `docs`: only the common keys, plus `status` (`active|superseded`) as an output-only key like the memories'
 one: export writes it when not `active`; it is never stored as an extra (one known-key table in
 `@spoor/shared`). Push ignores it (output only); the manifest-less folder import reads it for memories and
@@ -714,7 +811,7 @@ docs alike, so an export → folder-import round trip keeps a superseded item su
 
 `slugify(title)`: NFKD, drop combining marks, lower-case, every run of chars outside `[a-z0-9]` → `-`,
 trim `-`, cut to 80 chars at the last `-` boundary ≤80. Empty → `item`. Reserved shapes (would shadow
-handles): `^[mdl]\d+$`, `^adr-\d+$`, uuid shape → prefixed `x-`. Migration 0004 renames existing slugs shaped `l<n>` to `x-l<n>` and rewrites the `dst_ref` of wikilinks that resolved to them (item bodies are not rewritten, because revisions are append-only, so a body link `[[l<n>]]` must be re-saved as `[[x-l<n>]]`; the migration raises a NOTICE with the counts). Import renames every item whose slug has a reserved shape, in any space, to `x-<slug>` with the usual collision rule, and lists the rename in the result notes. Collision inside (project, space) →
+handles): `^[mdlk]\d+$`, `^adr-\d+$`, uuid shape → prefixed `x-`. Migration 0012 does for `k<n>` what 0004 did for `l<n>` (same caveat for body links `[[k<n>]]`, same NOTICE, prefixed `skills_guards:`). Migration 0004 renames existing slugs shaped `l<n>` to `x-l<n>` and rewrites the `dst_ref` of wikilinks that resolved to them (item bodies are not rewritten, because revisions are append-only, so a body link `[[l<n>]]` must be re-saved as `[[x-l<n>]]`; the migration raises a NOTICE with the counts). Import renames every item whose slug has a reserved shape, in any space, to `x-<slug>` with the usual collision rule, and lists the rename in the result notes. Collision inside (project, space) →
 append `-2`, `-3`, … (same 80-char cap). Slugs are immutable after creation (wikilinks and repo
 files reference them); the title can change freely. Items created by a repo push or `adr/import` take
 their slug from the file name instead (`docs/intro.md` → `intro`; ADRs without the number prefix,
@@ -817,11 +914,12 @@ memories/<slug>.md
 decisions/<NNNN>-<slug>.md
 docs/<slug>.md
 library/<slug>.md
+skills/<slug>.md
 revisions/<item-uuid>.jsonl     -- one JSON object per revision, ascending
 audit.jsonl                     -- project audit_log rows, ascending id
 ```
 Entry-name allowlist (import): `^manifest\.json$`, `^README\.md$`, `^audit\.jsonl$`,
-`^(memories|docs|library)/[a-z0-9-]{1,80}\.md$`, `^decisions/\d{4,5}-[a-z0-9-]{1,80}\.md$`,
+`^(memories|docs|library|skills)/[a-z0-9-]{1,80}\.md$`, `^decisions/\d{4,5}-[a-z0-9-]{1,80}\.md$`,
 `^revisions/[0-9a-f-]{36}\.jsonl$`. Markdown files = canonical frontmatter (§5, plus `spoor_id`) +
 body of the current revision; they are for humans and for manifest-less imports. A root `README.md` (the index of
 a Markdown zip, ADR-0041) is accepted and skipped by both the lossless and the manifest-less import.
@@ -905,6 +1003,11 @@ export per instance at a time (auth-and-security.md §9):
    `shared:` edges of every project, but not `supersedes` and `drafted_from`: those stay dangling there too.
    An archive that contains `library/` entries needs the library right on the target (`library.write`); a server still on 0.1.0
    rejects it with `invalid_archive`. The format stays `spoor-export/1`.
+   Skills (`skills/` entries, 0.9) are treated as library rows in all of the above: the same normalisation, the same edge rule
+   (library and skills are one side) and the same right on the target. Their `name` and `description` are validated as the API
+   validates them, and two live skills with one name (inside the archive, or a file against a live skill of the target) are
+   `invalid_archive` naming the file. `required` is kept as written. An import never touches any project's `skills.optional`.
+   An archive without `skills/` imports as before; a server older than 0.9 rejects one that has them.
 7. `audit.jsonl` appended with original timestamps (marked as in step 3), plus the `project.import` row.
 8. All in one transaction, including the chunk rows: every imported item gets its chunks for every model
    of the project's locked set with `embedding = NULL` (FTS works at once, nothing depends on a background

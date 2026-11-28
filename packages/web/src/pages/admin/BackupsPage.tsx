@@ -34,6 +34,7 @@ const KIND_TONE: Record<BackupKind, BadgeTone> = {
   auto: 'neutral',
   manual: 'accent',
   'pre-restore': 'warning',
+  'pre-update': 'warning',
 }
 
 const UNAVAILABLE: Record<string, string> = {

@@ -4,7 +4,7 @@
  * `NoopSearchPort`. The real ones are bound in src/runtime.ts.
  */
 import type { EmbeddingProvider, EmbeddingRegistry, JobName, JobsPort, Ports } from '../src/ports.js'
-import { NO_UPDATES, NoopSearchPort } from '../src/ports.js'
+import { NO_UPDATER, NO_UPDATES, NoopSearchPort } from '../src/ports.js'
 
 function l2normalize(v: Float32Array): Float32Array {
   let sum = 0
@@ -114,6 +114,7 @@ export function stubPorts(overrides: Partial<Ports> = {}): Ports {
     search: new NoopSearchPort(),
     jobs: new MemoryJobsPort(),
     updates: NO_UPDATES,
+    updater: NO_UPDATER,
     ...overrides,
   }
 }

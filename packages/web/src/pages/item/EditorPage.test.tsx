@@ -234,3 +234,185 @@ describe('library editor gate', () => {
     expect(await screen.findByRole('heading', { name: 'No access' })).toBeInTheDocument()
   })
 })
+
+describe('skill editor', () => {
+  const skill = (over = {}) =>
+    itemFixture({
+      id: 'id-k3',
+      handle: 'K3',
+      space: 'skills',
+      number: 3,
+      type: null,
+      confidence: null,
+      slug: 'review-pr',
+      title: 'Review a PR',
+      body: 'Read the diff.\n',
+      extra: { name: 'review-pr', description: 'Review a pull request.', license: 'MIT' },
+      ...over,
+    })
+
+  it('shows Forbidden on /skills/new to an editor without the library right', async () => {
+    mockApi(baseRoutes('editor', 'acme', { can_edit_library: false }))
+    renderApp('/projects/acme/skills/new')
+    expect(await screen.findByRole('heading', { name: 'No access' })).toBeInTheDocument()
+  })
+
+  it('does not let the editor role alone edit a skill', async () => {
+    mockApi({
+      ...baseRoutes('editor', 'acme', { can_edit_library: false }),
+      'GET /api/v1/projects/acme/items/K3': [200, skill()],
+    })
+    renderApp('/projects/acme/i/K3/edit')
+    expect(await screen.findByRole('heading', { name: 'No access' })).toBeInTheDocument()
+  })
+
+  it('says why Save is disabled: a missing description shows as soon as the form is edited', async () => {
+    mockApi({ ...baseRoutes('viewer', 'acme', { can_edit_library: true }) })
+    renderApp('/projects/acme/skills/new')
+    const user = userEvent.setup()
+    expect(await screen.findByRole('heading', { name: 'New skill' })).toBeInTheDocument()
+    // untouched: no errors yet
+    expect(screen.queryByText('A description is required.')).not.toBeInTheDocument()
+    await user.type(screen.getByLabelText(/^Title/), 'Review a PR')
+    // the name filled itself in, the description is what is missing, and the form says so
+    expect(screen.getByLabelText(/^Name/)).toHaveValue('review-a-pr')
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+    expect(screen.getByText('A description is required.')).toBeInTheDocument()
+    expect(screen.getByLabelText(/^Description/)).toBeInvalid()
+    await user.type(screen.getByLabelText(/^Description/), 'Review a pull request. Use when asked to review.')
+    expect(screen.queryByText('A description is required.')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
+  })
+
+  it('creates a skill: the name follows the title, is checked as typed, and travels in extra', async () => {
+    const m = mockApi({
+      ...baseRoutes('viewer', 'acme', { can_edit_library: true }),
+      'POST /api/v1/projects/acme/spaces/skills/items': [
+        201,
+        {
+          item: skill({ handle: 'K4', extra: { name: 'review-prs', description: 'Review.' } }),
+          warnings: [],
+        },
+      ],
+      'GET /api/v1/projects/acme/items/K4': [200, skill({ handle: 'K4' })],
+      'GET /api/v1/projects/acme/items/K4/edges': [200, { outgoing: [], incoming: [] }],
+    })
+    const { router } = renderApp('/projects/acme/skills/new')
+    const user = userEvent.setup()
+    expect(await screen.findByRole('heading', { name: 'New skill' })).toBeInTheDocument()
+    const name = screen.getByLabelText(/^Name/)
+    const description = screen.getByLabelText(/^Description/)
+    const save = screen.getByRole('button', { name: 'Save' })
+    // a project's own skill is always active: no Required switch, and no duplicate check or memory fields
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Skip the duplicate check')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Type')).not.toBeInTheDocument()
+    expect(screen.getByText(/Say what the skill does and when to use it/)).toBeInTheDocument()
+
+    await user.type(screen.getByLabelText(/^Title/), 'Review a PR')
+    expect(name).toHaveValue('review-a-pr')
+    expect(screen.getByText(/Defaults to review-a-pr\./)).toBeInTheDocument()
+
+    // live validation by the agentskills.io rules
+    await user.clear(name)
+    await user.type(name, 'Review PRs')
+    expect(screen.getByText('Only lower-case letters, digits and hyphens.')).toBeInTheDocument()
+    expect(name).toHaveAttribute('aria-invalid', 'true')
+    await user.clear(name)
+    await user.type(name, 'review--prs')
+    expect(screen.getByText('No two hyphens in a row.')).toBeInTheDocument()
+    await user.clear(name)
+    await user.type(name, 'review-prs-')
+    expect(screen.getByText('It cannot start or end with a hyphen.')).toBeInTheDocument()
+    await user.clear(name)
+    await user.type(name, 'review-prs')
+    expect(name).not.toHaveAttribute('aria-invalid')
+    // a typed name no longer follows the title
+    await user.type(screen.getByLabelText(/^Title/), 's')
+    expect(name).toHaveValue('review-prs')
+
+    // the description is required: Save stays off without one
+    expect(save).toBeDisabled()
+    await user.type(description, 'x')
+    await user.clear(description)
+    expect(screen.getByText('A description is required.')).toBeInTheDocument()
+    expect(save).toBeDisabled()
+    await user.type(description, 'Review a pull request. Use when asked to review one.')
+    expect(screen.getByText(/52 \/ 1,024 characters/)).toBeInTheDocument()
+    await user.type(screen.getByLabelText('Editor'), 'Read the diff.')
+    await user.click(save)
+
+    await waitFor(() => expect(router.state.location.pathname).toBe('/projects/acme/i/K4'))
+    expect(m.find('POST', '/api/v1/projects/acme/spaces/skills/items')[0]?.body).toEqual({
+      title: 'Review a PRs',
+      body: 'Read the diff.',
+      extra: {
+        name: 'review-prs',
+        description: 'Review a pull request. Use when asked to review one.',
+      },
+    })
+  })
+
+  it('in /shared has the "Required in every project" switch and sends it', async () => {
+    const m = mockApi({
+      ...baseRoutes('admin', '_shared'),
+      'POST /api/v1/projects/_shared/spaces/skills/items': [
+        201,
+        { item: skill({ handle: 'K1' }), warnings: [] },
+      ],
+      'GET /api/v1/projects/_shared/items/K1': [200, skill({ handle: 'K1' })],
+      'GET /api/v1/projects/_shared/items/K1/edges': [200, { outgoing: [], incoming: [] }],
+    })
+    const { router } = renderApp('/shared/skills/new')
+    const user = userEvent.setup()
+    const required = await screen.findByRole('switch', { name: 'Required in every project' })
+    expect(required).not.toBeChecked()
+    await user.type(screen.getByLabelText(/^Title/), 'House style')
+    await user.type(screen.getByLabelText(/^Description/), 'How we write.')
+    await user.click(required)
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(router.state.location.pathname).toBe('/shared/i/K1'))
+    expect(m.find('POST', '/api/v1/projects/_shared/spaces/skills/items')[0]?.body).toEqual({
+      title: 'House style',
+      body: '',
+      extra: { name: 'house-style', description: 'How we write.', required: true },
+    })
+  })
+
+  it('edits the keys through extra, keeps the other extras, and puts a taken name on the field', async () => {
+    const m = mockApi({
+      ...baseRoutes('admin', '_shared'),
+      'GET /api/v1/projects/_shared/items/K3': [200, skill({ extra: { ...skill().extra, required: true } })],
+      'GET /api/v1/projects/_shared/items/K3/edges': [200, { outgoing: [], incoming: [] }],
+      'PATCH /api/v1/projects/_shared/items/K3': [
+        apiError(409, 'already_exists', { message: 'A skill named "house-style" already exists here.' }),
+        [200, { item: skill({ revision: 4 }), warnings: [] }],
+      ] as never,
+    })
+    const { router } = renderApp('/shared/i/K3/edit')
+    const user = userEvent.setup()
+    const name = await screen.findByLabelText(/^Name/)
+    expect(name).toHaveValue('review-pr')
+    expect(screen.getByLabelText(/^Description/)).toHaveValue('Review a pull request.')
+    const required = screen.getByRole('switch', { name: 'Required in every project' })
+    expect(required).toBeChecked()
+    // the skill's own keys are fields, only the rest is "extra metadata"
+    expect(screen.getByText('Extra metadata (1)')).toBeInTheDocument()
+
+    await user.clear(name)
+    await user.type(name, 'house-style')
+    await user.click(required)
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    expect(await screen.findByText('A skill named "house-style" already exists here.')).toBeInTheDocument()
+    expect(name).toHaveAttribute('aria-invalid', 'true')
+
+    await user.clear(name)
+    await user.type(name, 'house-rules')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(router.state.location.pathname).toBe('/shared/i/K3'))
+    expect(m.find('PATCH', '/api/v1/projects/_shared/items/K3')[1]?.body).toEqual({
+      revision: 3,
+      extra: { name: 'house-rules', description: 'Review a pull request.', license: 'MIT', required: false },
+    })
+  })
+})

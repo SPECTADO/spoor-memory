@@ -1,7 +1,7 @@
 /**
  * The editor's form model (web-ui.md §5): values, client-side validation with the shared rules (title
- * length, tag pattern, anchor normaliser, slug shape, body limit), and the request bodies. Pure functions,
- * so the rules are tested without rendering.
+ * length, tag pattern, anchor normaliser, slug shape, body limit, the skill name and description rules), and
+ * the request bodies. Pure functions, so the rules are tested without rendering.
  */
 import {
   adrStatuses,
@@ -10,8 +10,12 @@ import {
   ITEM_LIMITS,
   itemSlug,
   memoryTypes,
+  SKILL_LIMITS,
+  SKILL_META_KEYS,
   SLUG_MAX,
   SLUG_RE,
+  skillDescriptionSchema,
+  skillNameSchema,
   TAG_RE,
   validateAnchor,
 } from '@spoor/shared'
@@ -48,6 +52,12 @@ export interface EditorValues {
   slug: string
   /** create only (memories and docs): skip the near-duplicate check */
   allow_duplicate: boolean
+  /** skills: the machine name agents load the skill by */
+  name: string
+  /** skills: what the skill does and when to use it */
+  description: string
+  /** skills of `_shared`: active in every project (true) or only where a project switched it on */
+  required: boolean
 }
 
 export type FieldName = keyof EditorValues
@@ -69,6 +79,9 @@ export function emptyValues(over: Partial<EditorValues> = {}): EditorValues {
     anchors: '',
     slug: '',
     allow_duplicate: false,
+    name: '',
+    description: '',
+    required: false,
     ...over,
   }
 }
@@ -90,8 +103,44 @@ export function valuesFromItem(item: ItemJson): EditorValues {
     anchors: item.anchors.join('\n'),
     slug: item.slug,
     allow_duplicate: false,
+    name: typeof item.extra.name === 'string' ? item.extra.name : '',
+    description: typeof item.extra.description === 'string' ? item.extra.description : '',
+    required: item.extra.required === true,
   }
 }
+
+export const SKILL_NAME_HINT = `Lower-case letters, digits and single hyphens, at most ${SKILL_LIMITS.name} characters. Agents load the skill by this name.`
+export const SKILL_DESCRIPTION_HINT =
+  'Say what the skill does and when to use it. Agents read this line to decide whether to load the skill.'
+
+/**
+ * Why `name` is not a skill name (the agentskills.io rules), or null. The shared `skillNameSchema` decides;
+ * the text only says which rule broke.
+ */
+export function skillNameProblem(name: string): string | null {
+  if (skillNameSchema.safeParse(name).success) return null
+  if (name === '') return 'A name is required.'
+  if (name.length > SKILL_LIMITS.name) return `At most ${SKILL_LIMITS.name} characters.`
+  if (/[^a-z0-9-]/.test(name)) return 'Only lower-case letters, digits and hyphens.'
+  if (name.startsWith('-') || name.endsWith('-')) return 'It cannot start or end with a hyphen.'
+  if (name.includes('--')) return 'No two hyphens in a row.'
+  return 'Lower-case letters, digits and single hyphens.'
+}
+
+/** Why `description` is not a skill description (1 to 1024 characters), or null. */
+export function skillDescriptionProblem(description: string): string | null {
+  if (skillDescriptionSchema.safeParse(description).success) return null
+  return description.trim() === ''
+    ? 'A description is required.'
+    : `At most ${SKILL_LIMITS.description.toLocaleString('en')} characters.`
+}
+
+/** The name a new skill's form proposes for a title: its slug, cut to the name limit. */
+export const skillNameFromTitle = (title: string): string =>
+  title.trim() === '' ? '' : itemSlug(title.trim()).slice(0, SKILL_LIMITS.name).replace(/-+$/, '')
+
+/** The skill keys among the extras; the rest are shown as "Extra metadata". */
+export const isSkillKey = (key: string): boolean => (SKILL_META_KEYS as readonly string[]).includes(key)
 
 /** A typed tag → the stored form, or null when it breaks the shared tag pattern. */
 export function normalizeTag(raw: string): string | null {
@@ -144,6 +193,12 @@ export function validate(v: EditorValues, space: Space, mode: 'create' | 'edit')
     if (s.length > SLUG_MAX || !SLUG_RE.test(s))
       e.slug = 'Lower-case letters and digits separated by single "-", at most 80 characters.'
   }
+  if (space === 'skills') {
+    const name = skillNameProblem(v.name)
+    if (name) e.name = name
+    const description = skillDescriptionProblem(v.description)
+    if (description) e.description = description
+  }
   if (space === 'decisions') {
     if (v.decided_on && !validDay(v.decided_on)) e.decided_on = 'A date like 2026-10-19.'
     if (mode === 'create' && v.adr_number.trim()) {
@@ -175,11 +230,22 @@ export function isChanged(v: EditorValues, base: EditorValues): boolean {
     !sameList(v.tags, base.tags) ||
     v.anchors !== base.anchors ||
     v.slug !== base.slug ||
-    v.allow_duplicate !== base.allow_duplicate
+    v.allow_duplicate !== base.allow_duplicate ||
+    v.name !== base.name ||
+    v.description !== base.description ||
+    v.required !== base.required
   )
 }
 
-export function createBody(v: EditorValues, space: Space): ItemCreateBody {
+/** What a skill write needs beyond the form: whether the project is `_shared`, and the stored extras. */
+export interface SkillWriteOptions {
+  /** `_shared`: the skill carries `required`. A project's own skill never does (it is always active). */
+  shared?: boolean
+  /** Edit: the item's current extras; the keys the form does not own are sent back unchanged. */
+  extra?: Record<string, unknown>
+}
+
+export function createBody(v: EditorValues, space: Space, opts: SkillWriteOptions = {}): ItemCreateBody {
   const body: ItemCreateBody = { title: v.title.trim(), body: v.body }
   if (v.tags.length) body.tags = v.tags
   const anchors = parseAnchors(v.anchors).anchors
@@ -194,20 +260,30 @@ export function createBody(v: EditorValues, space: Space): ItemCreateBody {
     if (v.decided_on) body.decided_on = v.decided_on
     if (v.adr_number.trim()) body.adr_number = Number(v.adr_number)
   }
-  if (space !== 'decisions' && v.allow_duplicate) body.allow_duplicate = true
+  if (space === 'skills') {
+    body.extra = {
+      name: v.name,
+      description: v.description,
+      ...(opts.shared ? { required: v.required } : {}),
+    }
+  }
+  if (space !== 'decisions' && space !== 'skills' && v.allow_duplicate) body.allow_duplicate = true
   return body
 }
 
 /**
  * PATCH body: only the fields that differ from `base` (the values the form was loaded with), based on
  * `revision`. Used both for a normal save and for "Save my version over rN" (the user's changes on top of
- * the newer revision; fields they did not touch keep the newer values).
+ * the newer revision; fields they did not touch keep the newer values). A skill's `name`, `description` and
+ * `required` travel in `extra`, which the server replaces as a whole: the changed keys are laid over
+ * `opts.extra` (the stored extras of the revision the PATCH is based on).
  */
 export function patchBody(
   v: EditorValues,
   base: EditorValues,
   revision: number,
   space: Space,
+  opts: SkillWriteOptions = {},
 ): ItemPatchBody {
   const p: ItemPatchBody = { revision }
   if (v.title.trim() !== base.title.trim()) p.title = v.title.trim()
@@ -223,12 +299,27 @@ export function patchBody(
     if (v.status !== base.status) p.status = v.status
     if (v.decided_on !== base.decided_on) p.decided_on = v.decided_on || null
   }
+  if (space === 'skills') {
+    const required = !!opts.shared && v.required !== base.required
+    if (v.name !== base.name || v.description !== base.description || required) {
+      const extra: Record<string, unknown> = { ...(opts.extra ?? {}) }
+      // the server refuses `required` on a project's own skill (an imported one may still carry the key)
+      if (!opts.shared) delete extra.required
+      if (v.name !== base.name || typeof extra.name !== 'string') extra.name = v.name
+      if (v.description !== base.description || typeof extra.description !== 'string')
+        extra.description = v.description
+      if (required) extra.required = v.required
+      p.extra = extra
+    }
+  }
   return p
 }
 
-/** Fields a server `invalid_input` issue path points at (`tags.2` → tags). */
+/** Fields a server `invalid_input` issue path points at (`tags.2` → tags, `extra.name` → name). */
 export function fieldOfIssue(path: string): FieldName | null {
-  const head = path.split('.')[0] ?? ''
+  const parts = path.split('.')
+  if (parts[0] === 'extra') return isSkillKey(parts[1] ?? '') ? (parts[1] as FieldName) : null
+  const head = parts[0] ?? ''
   const known: FieldName[] = [
     'title',
     'body',

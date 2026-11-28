@@ -153,6 +153,14 @@ describe('GET /api/v1/projects', () => {
       .update(items)
       .set({ lifecycle: 'archived', archivedAt: sql`now()`, archiveReason: 'manual' })
       .where(eq(items.id, libArchived.id))
+    // skills too (ADR-0044)
+    await createItem(db(), { projectId: a.id, space: 'skills' })
+    await createItem(db(), { projectId: a.id, space: 'skills' })
+    const skillArchived = await createItem(db(), { projectId: a.id, space: 'skills' })
+    await db()
+      .update(items)
+      .set({ lifecycle: 'archived', archivedAt: sql`now()`, archiveReason: 'manual' })
+      .where(eq(items.id, skillArchived.id))
     await createItem(db(), { projectId: a.id, type: 'observation' }) // expires in 7 days: not "expiring"
 
     const mine = await json<{
@@ -164,7 +172,7 @@ describe('GET /api/v1/projects', () => {
         name: 'Alpha',
         description: '',
         role: 'viewer',
-        counts: { memories: 3, decisions: 1, docs: 1, library: 1 },
+        counts: { memories: 3, decisions: 1, docs: 1, library: 1, skills: 2 },
         review_total: 2, // one stale + one recently archived
       },
     ])

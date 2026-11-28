@@ -13,6 +13,7 @@ import {
   withoutTag,
   withTag,
 } from '../../lib/listFilters'
+import { humanOnly } from '../../lib/spaces'
 import { Button, Checkbox, Input, Select } from '../../ui'
 
 const opt = (values: readonly string[]) => values.map((v) => ({ value: v, label: v }))
@@ -85,7 +86,7 @@ export function FilterBar({
           value={filters.lifecycle}
           onChange={(e) => set({ lifecycle: e.target.value as LifecycleFilter })}
           options={
-            space === 'library'
+            humanOnly(space)
               ? [
                   { value: 'default', label: LIFECYCLE_LABEL.active },
                   { value: 'archived', label: LIFECYCLE_LABEL.archived },
@@ -140,7 +141,7 @@ export function FilterBar({
             { value: 'asc', label: 'Oldest first' },
           ]}
         />
-        {space !== 'library' && (
+        {!humanOnly(space) && (
           <div className="flex items-end pb-2">
             <Checkbox
               label="Pinned only"

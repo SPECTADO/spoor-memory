@@ -3,7 +3,7 @@
  * `spoor:draft:<slug>:<id|new:space>`. Every access is wrapped: in a private window or with blocked storage
  * the editor simply works without drafts.
  */
-import type { EditorValues } from './editorModel'
+import { type EditorValues, emptyValues } from './editorModel'
 
 export interface Draft {
   values: EditorValues
@@ -23,7 +23,12 @@ export function readDraft(key: string): Draft | null {
     const v = d?.values as Partial<EditorValues> | undefined
     if (!v || typeof v.title !== 'string' || typeof v.body !== 'string' || !Array.isArray(v.tags)) return null
     if (typeof d.saved_at !== 'string') return null
-    return { values: d.values as EditorValues, revision: d.revision ?? null, saved_at: d.saved_at }
+    // a draft written before a field existed takes that field's empty value
+    return {
+      values: { ...emptyValues(), ...(d.values as EditorValues) },
+      revision: d.revision ?? null,
+      saved_at: d.saved_at,
+    }
   } catch {
     return null
   }

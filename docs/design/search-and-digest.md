@@ -198,7 +198,7 @@ One statement runs per scope (the project, then the shared project when `include
 scope's `<tag>` and `<dims>` are inlined as validated literals (`tag ~ '^[A-Za-z0-9:/@._-]+$'`,
 `dims` an integer), so the planner can match the partial HNSW index. Everything else is a parameter:
 `$1` project_id, `$2` tsquery text, `$3` query vector literal, `$4` spaces text[], `$5` limit,
-`$6` include_inactive. `$4` defaults to all four spaces (`memories`, `decisions`, `docs`, `library`); the `space` filter narrows it, and `space=library` returns library pages only. Library chunks are indexed like docs (`chunks.space` has no CHECK).
+`$6` include_inactive. `$4` defaults to all five spaces (`memories`, `decisions`, `docs`, `library`, `skills`); the `space` filter narrows it, and `space=library` returns library pages only, `space=skills` skills only. Library and skill chunks are indexed like docs (`chunks.space` has no CHECK). In the shared scope one more condition applies unless `include_inactive` is set: a shared skill that is not active in the caller's project (optional and not switched on, or hidden by an own skill of the same name; ADR-0044, `inactiveSharedSkill`) is left out. It applies wherever this search runs: `spoor_search`, the web search, prompt recall and digest tier 4. Such a skill stays readable by handle.
 
 ```sql
 BEGIN;
@@ -419,6 +419,9 @@ Inputs: `budget` (int 200–8000, default `settings.digest.default_budget` = 150
 - `status NOT IN ('superseded','deprecated')`.
 - Not an expired observation (`expires_at > now()` or NULL).
 - Library pages are never stale or expiring, so for them eligibility means `lifecycle = 'active'` only.
+- Skills have a tier of their own, which lists only the project's **active** skills (ADR-0044): its own live
+  skills, the required shared ones, and the optional shared ones named in `skills.optional`, without a shared
+  skill that an own skill of the same name hides.
 - Decision memories (`type='decision'`) that are the target of a `drafted_from` edge from an
   **accepted** ADR are excluded; the ADR represents them. While the drafted ADR is still `proposed`
   (drafts are, cli-and-hooks.md §6), the memory stays visible.
@@ -430,14 +433,15 @@ Inputs: `budget` (int 200–8000, default `settings.digest.default_budget` = 150
 | # | tier | candidates (≤ cap) | shared space | order inside the tier |
 |---|---|---|---|---|
 | 0 | Library | `space='library'`, the project's pages and, with `include_shared`, the shared ones (≤ 100) | yes (`S:L<n>`) | own project first (anchor strength desc, then `number`), then shared by `number` |
-| 1 | Pinned | `pinned AND space <> 'library'` (≤ 50) | yes | decisions, docs, memories; then `updated_at` desc |
+| K | Skills | the project's active skills (ADR-0044); with `include_shared = false` its own only | yes (`S:K<n>`) | required shared first, then own, then optional shared; each by `name` |
+| 1 | Pinned | `pinned AND space NOT IN ('library','skills')` (≤ 50) | yes | decisions, docs, memories; then `updated_at` desc |
 | 2 | Decisions (30d) | `space='decisions' AND status='accepted' AND decided_on >= current_date - decision_window_days` (≤ 20) | yes | `decided_on` desc, `adr_number` desc |
 | 3 | Anchored | items (library pages of the project included) whose `anchors` match `files` (§8) (≤ 30) | no (repo paths are per project) | match strength desc, then `last_verified_at` desc |
 | 4 | Relevant | §4 hybrid search for `query`, eligible items only (≤ 15) | yes | RRF score |
-| 5 | Recently verified | all spaces except library, `last_verified_at` desc (≤ 60) | no | `last_verified_at` desc |
+| 5 | Recently verified | all spaces except library and skills, `last_verified_at` desc (≤ 60) | no | `last_verified_at` desc |
 
-A tier with no input is skipped: tier 3 needs `files`, tier 4 needs `query`, tier 0 needs at least one active library page. Candidate queries are
-bounded, so a digest costs ≤ 6 small queries plus at most one `embedQuery` call. No reads in a digest
+A tier with no input is skipped: tier 3 needs `files`, tier 4 needs `query`, tier 0 needs at least one active library page, the Skills tier at least one active skill. Candidate queries are
+bounded, so a digest costs ≤ 6 small queries, the two that read the active skills, plus at most one `embedQuery` call. No reads in a digest
 bump `last_used_at` (cleanup-and-jobs.md §3).
 
 **Tier shares.** The BRIEF tier order is kept (with the Library tier first, I37 as amended), but when a later tier has candidates an earlier tier may
@@ -450,6 +454,22 @@ is reserved with the section header. A unit test builds a synthetic large projec
 the window, 200 anchored items) and asserts at budget 1500 that at least 10 anchored lines appear and
 `est(output) ≤ 1500`.
 
+**Skills share** (ADR-0044; the share is Spoor decision m81, ADR pending). The Skills tier renders right after the Library and may use at most 15 % of `avail`
+(`floor(avail * 0.15)`) while any later tier has candidates; alone it takes what it needs. It stands outside the shares
+above: what the Skills section used is taken off `avail` before tiers 1 to 5 are capped, and its full share before the
+Library (which comes first) is capped, so every other tier keeps its percentage of what is left. Skills therefore shrink
+each other tier by at most 15 % and starve none: the Library still gets 15 % of the rest, pinned 30 %, decisions at
+least about 20 %, and tiers 3 and 4 their 35 % reserve. A project without active skills gets exactly the digest it got
+before. Like the Library, the tier has a minimum (its header, its roll-up and its first line), and when not even one
+line fits but the header and the roll-up do, it renders those two alone (`+N more skills: spoor_search space=skills`).
+**Names before descriptions.** When the full `<name>: <description>` lines of all active skills do not fit the section,
+every skill is first given a name-only line (`K3 [skill] deploy`), in tier order, while there is room; the room left
+then turns lines back into full ones, again from the front. So no skill loses its line to another skill's
+description, and the required shared skills, which come first, are the last to be cut and the first to be
+described. Only when not even the names fit does the roll-up count the rest (`+N more skills`). At the default
+budget of 1500 the section names about ten skills (measured: nine with 22-character names; more with shorter
+ones), or three to five with their description when there are no more than that; the body is one `spoor_get` away, and a client with the MCP skills extension lists them all itself (mcp.md §9).
+
 **Line format**: one item per line, handle first.
 ```
 <handle>[~] [<tag>] <title>[ <suffix>]
@@ -457,7 +477,10 @@ the window, 200 anchored items) and asserts at budget 1500 that at least 10 anch
 - `~` marks agent-written content that no human has edited, verified or pinned since
   (`provenance='agent'`, auth-and-security.md §13).
 - `<tag>` is `fact`, `proc`, `obs`, `dec` for memories; `accepted 2026-10-02` (or the status) for ADRs;
-  `doc` for docs; `lib` for library pages (which never carry `~`: every library write is human).
+  `doc` for docs; `lib` for library pages and `skill` for skills (which never carry `~`: every library and
+  skill write is human).
+- In the Skills tier the text after the tag is `<name>: <description>`, cut to 120 chars: the description is
+  what an agent picks a skill by. When room is short it is the `<name>` alone (see the Skills share above). A skill that surfaces in another tier (anchored, relevant) prints its title.
 - `<title>` is cut to 90 chars with `…` (titles are one-line claims; the full title is one `spoor_get`
   away).
 - `<suffix>` adds `(low conf)` when confidence is low; `(exp 10-21)` for observations; ` @<first
@@ -473,6 +496,9 @@ L3 [lib] Graphics guide @packages/web/**
 L5 [lib] Architecture guide
 S:L1 [lib] Org writing conventions
 +2 more library pages: spoor_search space=library
+## Skills: human-approved; when one fits the task, spoor_get it and follow it
+K2 [skill] release-notes: Write release notes from the merged pull requests. Use when a release is cut.
+S:K1 [skill] house-style: The organisation's writing rules. Use when writing docs or user-facing text.
 ## Pinned
 m12 [proc] Run `pnpm db:migrate` before integration tests
 S:d3 [doc] Org TypeScript standards (strict, no default exports)
@@ -488,7 +514,7 @@ m57 [dec] Idle session timeout is 14 days, absolute 30 days
 m31 [fact] CI runs Postgres from the compose file
 (+18 more: spoor_search)
 ```
-The Library header (about 30 tokens) keeps both messages: the pages are human-approved guides to follow, and their commands are still never run unconfirmed. The Library section appears only when tier 0 renders, so a project without library pages gets exactly the digest it got before. `FRAMING_LINE` is unchanged: library text is still data for command execution, but agents are told to follow it as guidance. The header names `spoor_context` so an agent that already holds this digest (the SessionStart hook
+The Library header (about 30 tokens) keeps both messages: the pages are human-approved guides to follow, and their commands are still never run unconfirmed. The Library section appears only when tier 0 renders, so a project without library pages gets exactly the digest it got before. `FRAMING_LINE` is unchanged: library text is still data for command execution, but agents are told to follow it as guidance. The Skills header says the same of skills, and names the next step: a skill's line carries only its name and description, the instructions themselves are the body `spoor_get K<n>` returns (mcp.md §5). The header names `spoor_context` so an agent that already holds this digest (the SessionStart hook
 injects it) does not call the tool again for the same files (mcp.md §3). The framing line is part of
 the reserved header.
 
@@ -500,22 +526,27 @@ reserveFooter = est('(+999 more: spoor_search)\n')
 avail = budget − reserveHeader − reserveFooter
 if avail ≤ 0: return header only (with 0 items)
 used = 0; lines = []; seen = {}; counted = {}          // counted: left-out items, each counted once
-for tier in 0..5:
+for tier in 0, skills, 1..5:
   sectionCost = est(sectionHeader(tier) + '\n') + est(rollUpLine(tier, 999) + '\n'); sectionOpen = false
-  minimum = tier == 0 ? sectionCost + est(format(first candidate) + '\n') : 0
-  cap = tierCap(tier, avail, laterTiersHaveCandidates, minimum)   // tier shares above; minimum lifts the share,
+  minimum = tier in (0, skills) ? sectionCost + est(format(first candidate) + '\n') : 0
+  shareBase = tier == 0 and skills has candidates ? avail − floor(avail * 0.15) : avail − skillsUsed
+  cap = tierCap(tier, shareBase, used − skillsUsed, laterTiersHaveCandidates, minimum)
+                                                    // tier shares above; minimum lifts the share,
                                                     // not the 35 % reserve; never more than avail − used
   tierUsed = 0; tierDropped = []
+  nameOnly = tier == skills ? skillNameOnly(candidates, min(cap, avail − used) − sectionCost) : {}
+                                                    // skills: names for all first, then descriptions from the front
   for item in candidates(tier) where item.id ∉ seen:
-    line = format(item) + '\n'
+    line = (item.id ∈ nameOnly ? formatSkillName(item) : format(item)) + '\n'
     cost = est(line) + (sectionOpen ? 0 : sectionCost)
     if tierUsed + cost ≤ cap and used + cost ≤ avail:
       append (section header if needed) and line; used += cost; tierUsed += cost; seen += item.id
     else if item.id ∉ counted:  // keep going: a shorter later line may still fit
       counted += item.id; tierDropped += item.id     // an earlier tier's roll-up already counts the others
   if tierDropped and sectionOpen: append a roll-up placeholder for (tier, tierDropped)   // already reserved
-  else if tier == 0 and tierDropped and sectionCost ≤ cap and used + sectionCost ≤ avail:
-    append the header and a roll-up placeholder; used += sectionCost   // no page line fits: header + roll-up alone
+  else if tier in (0, skills) and tierDropped and sectionCost ≤ cap and used + sectionCost ≤ avail:
+    append the header and a roll-up placeholder; used += sectionCost   // no line fits: header + roll-up alone
+  if tier == skills: skillsUsed = what the section cost
 for each placeholder: rollUpLine(tier, |tierDropped − seen|), or no line when 0   // a later tier may have placed some
                       // (a header-and-roll-up-only tier 0 section loses its header too)
 dropped = |counted − seen|

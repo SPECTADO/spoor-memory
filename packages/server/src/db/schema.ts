@@ -10,6 +10,9 @@
  *   0005_request_log.sql        generated: the agent request log (ADR-0018)
  *   0008_duplicate_pairs.sql    generated: possible duplicates for the review queue
  *   0010_backups.sql            generated: instance_settings, export_tasks, projects.restored_from (0.8)
+ *   0011_skills_space.sql       generated: the `skills` space, its shape check, one live skill per name (0.9)
+ *   0012_skills_guards.sql      the 0004 guards extended to skills (SPL01, SPL02), reserved `k<n>` slug backfill
+ *   0013_live_sessions.sql      generated: live agent sessions (0.9)
  * Enum-like columns are `text` + CHECK (as in the design), not Postgres enum types, so adding a value
  * is a one-line migration. The value lists are exported for the services and for zod schemas.
  */
@@ -43,7 +46,7 @@ export const TOKEN_KINDS = ['user', 'service'] as const
 export const TOKEN_ORIGINS = ['web', 'device'] as const
 export const DEVICE_STATUSES = ['pending', 'approved', 'denied', 'consumed'] as const
 /** Mirrors `spaces` of @spoor/shared (drizzle-kit loads this file without workspace packages); a test pins it. */
-export const SPACES = ['memories', 'decisions', 'docs', 'library'] as const
+export const SPACES = ['memories', 'decisions', 'docs', 'library', 'skills'] as const
 export const MEMORY_TYPES = ['decision', 'fact', 'procedure', 'observation'] as const
 export const CONFIDENCES = ['low', 'medium', 'high'] as const
 export const LIFECYCLES = ['active', 'stale', 'archived'] as const
@@ -306,7 +309,8 @@ export const items = pgTable(
     confidence: text({ enum: CONFIDENCES }), // memories only
     tags: text().array().notNull().default(emptyTextArray),
     anchors: text().array().notNull().default(emptyTextArray),
-    frontmatter: jsonb().$type<Record<string, unknown>>().notNull().default({}), // extra/unknown keys only
+    // extra/unknown keys only; a skill's `name`, `description` and `required` live here too (ADR-0044)
+    frontmatter: jsonb().$type<Record<string, unknown>>().notNull().default({}),
     body: text().notNull().default(''),
     revision: integer().notNull().default(1),
     pinned: boolean().notNull().default(false),
@@ -343,6 +347,10 @@ export const items = pgTable(
     index('items_anchored_idx').on(t.projectId).where(sql`cardinality(anchors) > 0`),
     index('items_cleanup_idx').on(t.projectId, t.lifecycle).where(sql`space = 'memories'`),
     index('items_created_idx').on(t.createdAt), // /admin/usage: items created per day
+    // one live (not archived) skill per name in a project (ADR-0044); an archived one frees its name
+    uniqueIndex('items_skill_name_uq')
+      .on(t.projectId, sql`(frontmatter->>'name')`)
+      .where(sql`space = 'skills' AND lifecycle <> 'archived'`),
     check('items_space_check', inList('space', SPACES)),
     check('items_adr_number_check', raw('adr_number BETWEEN 1 AND 99999')),
     check('items_slug_check', raw("slug ~ '^[a-z0-9]+(?:-[a-z0-9]+)*$' AND length(slug) <= 80")),
@@ -379,6 +387,12 @@ export const items = pgTable(
     check(
       'items_library_shape_check',
       sql`${t.space} <> 'library' OR (${t.sourcePath} IS NULL AND ${t.pushConflictAt} IS NULL AND ${t.pinned} = false AND ${t.expiresAt} IS NULL AND ${t.staleSince} IS NULL AND ${t.lifecycle} IN ('active','archived') AND ${t.provenance} = 'human' AND ${t.status} = 'active')`,
+    ),
+    // skills: the library shape, plus an agentskills.io `name` and `description` in the frontmatter (ADR-0044);
+    // the coalesce matters: a missing key would make the check NULL, which a CHECK accepts
+    check(
+      'items_skills_shape_check',
+      sql`${t.space} <> 'skills' OR (${t.sourcePath} IS NULL AND ${t.pushConflictAt} IS NULL AND ${t.pinned} = false AND ${t.expiresAt} IS NULL AND ${t.staleSince} IS NULL AND ${t.lifecycle} IN ('active','archived') AND ${t.provenance} = 'human' AND ${t.status} = 'active' AND coalesce(jsonb_typeof(${t.frontmatter}->'name'), '') = 'string' AND ${t.frontmatter}->>'name' ~ '^[a-z0-9]+(-[a-z0-9]+)*$' AND length(${t.frontmatter}->>'name') <= 64 AND coalesce(jsonb_typeof(${t.frontmatter}->'description'), '') = 'string' AND length(${t.frontmatter}->>'description') <= 1024 AND btrim(${t.frontmatter}->>'description') <> '' AND coalesce(jsonb_typeof(${t.frontmatter}->'required'), 'boolean') = 'boolean')`,
     ),
   ],
 )
@@ -678,6 +692,73 @@ export const exportTasks = pgTable(
   ],
 )
 
+// ---- 0.9 live agent sessions -----------------------------------------------------------------------
+
+export const LIVE_STATES = ['working', 'idle'] as const
+
+/**
+ * One subagent of a live session: its type, what it last did and when (ms since the epoch, the event's `ts`).
+ * After its stop only `{ at, stopped: true }` is left: a marker that keeps a late event of it from re-adding it.
+ */
+export interface LiveAgentEntry {
+  type?: string | null
+  tool?: string | null
+  target?: string | null
+  at: number
+  stopped?: boolean
+}
+
+/**
+ * Live agent sessions (data-model.md section 4): what an agent session reports about itself right now. One row
+ * per `(project, owner, session_key)`, where `owner` is `u:<user id>` or `t:<token id>` (a service token), so a
+ * token never touches another owner's session. Telemetry, not content: pruned to the running sessions and a few
+ * finished ones per project, deleted when `live.enabled` is switched off, never exported or backed up.
+ * `state_ts`, `ended_ts` and `last_skill_ts` are client clocks in ms (capped at the server's), used only to
+ * order events of one session.
+ */
+export const liveSessions = pgTable(
+  'live_sessions',
+  {
+    id: id(),
+    projectId: uuid()
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    owner: text().notNull(),
+    sessionKey: text().notNull(),
+    userId: uuid().references(() => users.id, { onDelete: 'set null' }),
+    tokenId: uuid(),
+    tokenName: text(),
+    client: text(),
+    model: text(),
+    effort: text(),
+    title: text(),
+    prompt: text(),
+    state: text({ enum: LIVE_STATES }).notNull().default('idle'),
+    stateTs: bigint({ mode: 'number' }).notNull().default(0),
+    /** The full hook block reports (tool calls and prompts), not only session start and turn end. */
+    detail: boolean().notNull().default(false),
+    toolName: text(),
+    toolTarget: text(),
+    agents: jsonb().$type<Record<string, LiveAgentEntry>>().notNull().default({}),
+    turns: integer().notNull().default(0),
+    spoorCalls: integer().notNull().default(0),
+    skillsSpoor: integer().notNull().default(0),
+    skillsOther: integer().notNull().default(0),
+    skillNames: jsonb().$type<string[]>().notNull().default([]),
+    lastSkill: text(),
+    lastSkillTs: bigint({ mode: 'number' }),
+    startedAt: tstz().notNull().defaultNow(),
+    lastSeenAt: tstz().notNull().defaultNow(),
+    endedAt: tstz(),
+    endedTs: bigint({ mode: 'number' }),
+  },
+  (t) => [
+    unique('live_sessions_owner_key').on(t.projectId, t.owner, t.sessionKey),
+    index('live_sessions_project_idx').on(t.projectId, t.lastSeenAt.desc()),
+    check('live_sessions_state_check', inList('state', LIVE_STATES)),
+  ],
+)
+
 export const TABLES = {
   users,
   sessions,
@@ -698,4 +779,5 @@ export const TABLES = {
   resourceSamples,
   instanceSettings,
   exportTasks,
+  liveSessions,
 } as const

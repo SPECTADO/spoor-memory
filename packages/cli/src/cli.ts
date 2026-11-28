@@ -1,6 +1,13 @@
 import { parseArgs } from 'node:util'
 import { cmdAdrDraft } from './cmd/draft.js'
 import { cmdContext, cmdStatus, cmdWhoami } from './cmd/info.js'
+import {
+  hookReport,
+  LIVE_SEND_TIMEOUT_MS,
+  livePausedUntil,
+  REPORT_DEADLINE_MS,
+  urgentHookInput,
+} from './cmd/live.js'
 import { cmdMemorySync } from './cmd/memory.js'
 import { cmdAdrImport, cmdDocsImport, cmdPush } from './cmd/mirror.js'
 import {
@@ -18,6 +25,7 @@ import {
 } from './cmd/session.js'
 import { cmdInit, cmdLogin } from './cmd/setup.js'
 import { type Command, commandHelp, findCommand, helpText } from './commands.js'
+import { findRepoRoot } from './config.js'
 import { type Ctx, makeCtx, notInitialized, VERSION } from './ctx.js'
 import { logRun } from './fsutil.js'
 import { runHook } from './hook-guard.js'
@@ -80,6 +88,7 @@ const HOOK_DEADLINES: Record<string, number> = {
   stop: STOP_DEADLINE_MS,
   'post-tool-use': POST_TOOL_USE_DEADLINE_MS,
   'user-prompt-submit': USER_PROMPT_SUBMIT_DEADLINE_MS,
+  report: REPORT_DEADLINE_MS,
 }
 
 type HookFn = (ctx: Ctx, input: HookInput, d: Deadline) => Promise<string>
@@ -88,6 +97,7 @@ const HOOKS: Record<string, HookFn> = {
   stop,
   'post-tool-use': postToolUse,
   'user-prompt-submit': userPromptSubmit,
+  report: hookReport,
 }
 
 /** Hook deadline in ms for `argv` (bin.ts arms a hard exit just after it), or undefined for other commands. */
@@ -115,6 +125,10 @@ async function runHookCommand(argv: string[], io: Io): Promise<number> {
       const deadline = new Deadline(rt.now, deadlineMs)
       const input = parseHookInput(await rt.readStdin())
       const cwd = typeof input.cwd === 'string' && input.cwd !== '' ? input.cwd : rt.cwd
+      // the reporter runs on every tool call: while it is paused it stops here, before any config is read
+      // (the end of a subagent or of the session is still sent during a short pause)
+      if (name === 'report' && livePausedUntil(findRepoRoot(cwd, rt.env), rt.now(), urgentHookInput(input)))
+        return
       const ctx = makeCtx(rt, {}, cwd)
       // not a project set up for Spoor (or the home directory): do nothing, write nothing
       if (!ctx.initialized) return
@@ -135,6 +149,18 @@ async function runHookCommand(argv: string[], io: Io): Promise<number> {
         } else if (out) io.out(out)
       } finally {
         clearTimeout(timer)
+      }
+      // the output is written: give the hook's own live-session event the rest of its second, no more
+      if (ctx.pending.length > 0) {
+        let hold: NodeJS.Timeout | undefined
+        await Promise.race([
+          Promise.allSettled(ctx.pending),
+          new Promise<void>((resolve) => {
+            hold = setTimeout(resolve, LIVE_SEND_TIMEOUT_MS)
+            hold.unref?.()
+          }),
+        ])
+        clearTimeout(hold)
       }
     },
     io.env,

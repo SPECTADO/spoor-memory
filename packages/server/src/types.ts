@@ -22,6 +22,11 @@ export interface ReadyState {
   embedding: 'loading' | 'ok' | 'failed'
   /** Set once every check has passed once; afterwards only the DB is re-checked. */
   ready: boolean
+  /**
+   * The database was migrated by a newer Spoor than this image (`SchemaNewerError`): startup stopped before
+   * any write, and only /healthz (503, `checks.schema: 'newer'`) and a help page answer. Never cleared.
+   */
+  schemaNewer: boolean
 }
 
 export const newReadyState = (): ReadyState => ({
@@ -29,4 +34,5 @@ export const newReadyState = (): ReadyState => ({
   migrations: 'loading',
   embedding: 'loading',
   ready: false,
+  schemaNewer: false,
 })

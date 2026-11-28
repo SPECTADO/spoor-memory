@@ -136,9 +136,11 @@ jobs:
   compose-smoke:
     # BRIEF DoD 1 as an operator runs it (deviations H13): a fresh .env from .env.example, `docker compose up --build`,
     # health, the bootstrap admin logs in. Catches what the in-process e2e tests cannot (image name, compose file, initdb).
+    # Then the one-click update on the image just built (deploy/update-smoke.sh): a real update and a real rollback
+    # through the server's start route, against a local registry.
     needs: [lint, unit, integration]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: .env from .env.example with generated secrets
@@ -159,6 +161,12 @@ jobs:
         run: docker compose logs --no-color
       - if: always()
         run: docker compose down -v
+      # its own compose project, ports and .env; prints the app and updater logs itself when it fails, and removes
+      # everything it created
+      - name: One-click update against a local registry (update, compose parity, rollback)
+        run: deploy/update-smoke.sh
+        env:
+          BASE_IMAGE: spoor-memory:local
 
   image:
     # a push to main publishes the image as `develop` and `sha-<short>` once every other job passed (ADR-0019);

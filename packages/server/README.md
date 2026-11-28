@@ -21,7 +21,15 @@ src/
   ports.ts            cross-module interfaces (see below), the job seam (SearchJobs, BatchContext, JobError,
                       LeaseLostError) and the NoopSearchPort placeholder
   types.ts            AppEnv (Hono context variables), ReadyState
-  db/                 drizzle schema, migrations, migrator, pool
+  updater.ts          entry of `dist/updater.js` (imports updater/main.ts): the optional `updater` compose service
+  updater/            one-click update, the Docker side (0.9; deployment.md section 3.1): a separate process, the only
+                      one that holds the Docker socket. It imports no server module (only version.ts and
+                      @spoor/shared): main.ts (the service and its one-shot worker, its three env vars), server.ts
+                      (the HTTP API on 8765, the pull, launching and supervising workers), checks.ts (the allowlist
+                      and preflight), recreate.ts (the create request of the replacement container, pure),
+                      worker.ts (swap, health wait, rollback, resume), engine.ts (Engine API 1.44 over the unix
+                      socket), state.ts (/state/update-state.json), fake-engine.ts (the fake Engine of the tests)
+  db/                 drizzle schema, migrations, migrator (with the schema-newer guard), pool
   lib/                small shared helpers, no business logic
     errors.ts         ApiError, the api.md error body, loggableError
     db.ts             Db / Tx / DbOrTx types, withTx, allowPurge (SET LOCAL spoor.allow_purge), lockProjectForWrite
@@ -50,6 +58,12 @@ src/
                       script + epilogue, restore-state.json) and maintenance.ts (the gate src/app.ts mounts after
                       /healthz); src/app.ts gives it its host (`backup.restore.setHost`: scheduler, export tasks, MCP
                       sessions, `startupStepsAfterRestore` of src/runtime.ts)
+    update/           one-click update, the server's side (0.9; api.md section 10.4): client.ts (the UpdaterPort over
+                      HTTP, bound in src/runtime.ts), service.ts (refusals, the background run: pull, quiet, the
+                      `pre-update` backup behind the maintenance gate, apply; update-state.json in the backup
+                      directory and what the next start resolves), index.ts (`GET /status/update`,
+                      `POST /status/update/start`, `GET /status/update/run`); needs the backup module's lock, gate
+                      and background host (backup/quiet.ts holds what it shares with the full restore)
     projects/         projects + settings, memberships, project visibility (access.ts: loadProjectAccess), the `_shared` seed
     tokens/           API tokens (create, list, revoke, mintToken) and `GET /p/:slug/api/whoami`
     audit/            reading the audit log (project and instance level)

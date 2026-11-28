@@ -21,9 +21,9 @@ export function MarkdownZipSection({ slug }: { slug: string }) {
     <section aria-label="Markdown zip">
       <h2 className="text-base font-semibold">Markdown zip</h2>
       <p className="mt-0.5 text-sm text-muted">
-        Every item as a Markdown file in a zip (memories, decisions, docs, library) with an index. It is built
-        in the background and the file stays for 24 hours. The zip can be imported again, but unlike the
-        export above it has no revisions or audit log.
+        Every item as a Markdown file in a zip (memories, decisions, docs, library, skills) with an index. It
+        is built in the background and the file stays for 24 hours. The zip can be imported again, but unlike
+        the export above it has no revisions or audit log.
       </p>
       <div className="mt-4 space-y-3">
         <Button

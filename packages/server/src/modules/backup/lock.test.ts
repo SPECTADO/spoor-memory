@@ -15,6 +15,16 @@ describe('parseRunningMark', () => {
     expect(parseRunningMark(mark(JSON.stringify(info)))).toEqual(info)
   })
 
+  it('reads the mark of a one-click update (its pre-update backup)', () => {
+    const info = {
+      operation: 'update',
+      backup_id: '20261128T100000Z-pre-update',
+      kind: 'pre-update',
+      started_at: '2026-11-28T10:00:00.000Z',
+    }
+    expect(parseRunningMark(mark(JSON.stringify(info)))).toEqual(info)
+  })
+
   it.each([
     ['no mark', 'SELECT 1'],
     ['bad json', mark('{nope}')],

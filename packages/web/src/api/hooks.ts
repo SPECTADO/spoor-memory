@@ -49,6 +49,7 @@ import type {
   ReviewSection,
   RevisionConflictDetails,
   SearchParams,
+  SkillsResponse,
   Space,
   SupersedeBody,
   TokenCreateRequest,
@@ -92,6 +93,8 @@ export function invalidateItemScope(qc: QueryClient, slug: string, opts: { count
     qk.dashboard(slug),
     qk.review(slug),
     qk.search(slug),
+    // a skill edit changes the catalog; a shared skill's edit changes it in every project
+    qk.skills(),
   ]) {
     void qc.invalidateQueries({ queryKey })
   }
@@ -288,6 +291,19 @@ export function useCreateProject() {
   })
 }
 
+/** A skills catalog as it reads once `skills.optional` is `optional`: the list, and each shared skill's state. */
+export function withOptionalSkills(catalog: SkillsResponse, optional: readonly string[]): SkillsResponse {
+  return {
+    ...catalog,
+    optional: [...optional],
+    skills: catalog.skills.map((s) => {
+      if (s.origin !== 'shared' || s.required) return s
+      const enabled = optional.includes(s.name)
+      return { ...s, enabled, active: enabled && s.hidden_by === null }
+    }),
+  }
+}
+
 export function usePatchProject(slug: string) {
   const qc = useQueryClient()
   return useMutation({
@@ -302,8 +318,22 @@ export function usePatchProject(slug: string) {
       })
       void qc.invalidateQueries({ queryKey: qk.project(slug) })
       void qc.invalidateQueries({ queryKey: qk.projects() })
+      if (body.settings?.skills?.optional !== undefined) {
+        // The opt-in list is sent whole, built from the cached catalog: write what the server stored into
+        // that cache before this mutation settles, so the next toggle starts from it and not from the list
+        // as it was before (the refetch below may be slow, or fail). An older answer still in flight is dropped.
+        const stored = project.settings?.skills?.optional ?? body.settings.skills.optional
+        void qc.cancelQueries({ queryKey: qk.skills(slug) })
+        qc.setQueryData<SkillsResponse>(qk.skills(slug), (prev) => prev && withOptionalSkills(prev, stored))
+        void qc.invalidateQueries({ queryKey: qk.skills(slug) })
+      }
       if (body.settings?.embedding?.provider !== undefined)
         void qc.invalidateQueries({ queryKey: qk.jobs(slug) })
+      if (body.settings?.live !== undefined) {
+        // switching live reporting off deletes the sessions: the Live page and the dashboard tile show it at once
+        void qc.invalidateQueries({ queryKey: qk.live(slug) })
+        void qc.invalidateQueries({ queryKey: qk.dashboard(slug) })
+      }
     },
   })
 }
@@ -345,6 +375,32 @@ export const useDashboard = (slug: string) =>
     staleTime: 30_000,
     refetchInterval: DASHBOARD_REFRESH_MS,
     refetchIntervalInBackground: false,
+  })
+
+/** How often the open Live page refetches. */
+export const LIVE_REFRESH_MS = 5_000
+
+/**
+ * The live agent sessions of a project, polled every 5 s while the tab is visible (paused in a hidden tab; the
+ * focus refetch catches up). Never cached as fresh: the page shows what happens now. A failed refetch keeps
+ * the last answer.
+ */
+export const useLive = (slug: string, enabled = true) =>
+  useQuery({
+    queryKey: qk.live(slug),
+    queryFn: ({ signal }) => E.getLive(slug, { signal }),
+    enabled,
+    staleTime: 0,
+    refetchInterval: LIVE_REFRESH_MS,
+    refetchIntervalInBackground: false,
+  })
+
+/** The skill catalog of a project (own and shared skills, and which of them its agents are given). */
+export const useSkills = (slug: string, enabled = true) =>
+  useQuery({
+    queryKey: qk.skills(slug),
+    queryFn: ({ signal }) => E.getSkills(slug, { signal }),
+    enabled,
   })
 
 /** Digest preview: runs only when `params` is set (the form was submitted). */
@@ -856,6 +912,66 @@ export const useUpdateInfo = (enabled: boolean) =>
     enabled,
     staleTime: 60 * 60_000,
     refetchInterval: 60 * 60_000,
+  })
+
+/**
+ * `/admin/status`: the same answer as the sidebar's notice (one cache entry), but fresh on every visit and
+ * every minute, because it also says whether the one-click update can start and how the last one ended.
+ */
+export const useUpdateStatus = () =>
+  useQuery({
+    queryKey: qk.adminUpdate(),
+    queryFn: ({ signal }) => E.getUpdateInfo({ signal }),
+    staleTime: 0,
+    refetchInterval: 60_000,
+  })
+
+/**
+ * The run alone, for a status page opened while an update's maintenance gate is on: `/status/update` answers
+ * 503 then, `/status/update/run` still answers. Asked only while the fuller answer fails.
+ */
+export const useOpenUpdateRun = (enabled: boolean) =>
+  useQuery({
+    queryKey: [...qk.updateRun(), 'on-load'],
+    queryFn: ({ signal }) => E.getUpdateRun({ signal }),
+    enabled,
+    retry: false,
+    staleTime: 0,
+    refetchInterval: 15_000,
+  })
+
+/** Start the one-click update (IA, cookie only); the caller opens the progress dialog with the run. */
+export const useStartUpdate = () => useMutation({ mutationFn: (version: string) => E.startUpdate(version) })
+
+/**
+ * Polls `GET /status/update/run` while an update runs. The server restarts in the middle of it, so a failed
+ * poll is expected: the dialog keeps the last answer and the poll goes on (no retry of its own).
+ */
+export const useUpdateRun = (enabled: boolean, intervalMs = 2_000) =>
+  useQuery({
+    queryKey: qk.updateRun(),
+    queryFn: ({ signal }) => E.getUpdateRun({ signal }),
+    enabled,
+    refetchInterval: intervalMs,
+    refetchIntervalInBackground: true,
+    refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 0,
+    gcTime: 0,
+  })
+
+/** Polls `/healthz` while the server is being replaced; `data` is null while nothing answers. */
+export const useHealth = (enabled: boolean, intervalMs = 2_000) =>
+  useQuery({
+    queryKey: qk.health(),
+    queryFn: ({ signal }) => E.getHealth({ signal }),
+    enabled,
+    refetchInterval: intervalMs,
+    refetchIntervalInBackground: true,
+    refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 0,
+    gcTime: 0,
   })
 
 export function useRunJob() {

@@ -1,0 +1,294 @@
+{
+  "Id": "b730c6bb59b930048f83ee23b68166c430c3d3198e2dc7b0a0da6e7f74549080",
+  "Created": "2026-11-28T18:36:09.517383419Z",
+  "Path": "docker-entrypoint.sh",
+  "Args": ["node", "dist/index.js"],
+  "State": {
+    "Status": "running",
+    "Running": true,
+    "Paused": false,
+    "Restarting": false,
+    "OOMKilled": false,
+    "Dead": false,
+    "Pid": 46232,
+    "ExitCode": 0,
+    "Error": "",
+    "StartedAt": "2026-11-28T18:36:15.287993505Z",
+    "FinishedAt": "0001-01-01T00:00:00Z",
+    "Health": {
+      "Status": "healthy",
+      "FailingStreak": 0,
+      "Log": [
+        {
+          "Start": "2026-11-28T18:36:20.354666799Z",
+          "End": "2026-11-28T18:36:20.465787007Z",
+          "ExitCode": 0,
+          "Output": ""
+        }
+      ]
+    }
+  },
+  "Image": "sha256:6496db0d53870c0ffcaeb7d6cc185466452e42cebd48d328d98200499f004ae1",
+  "ResolvConfPath": "/var/lib/docker/containers/b730c6bb59b930048f83ee23b68166c430c3d3198e2dc7b0a0da6e7f74549080/resolv.conf",
+  "HostnamePath": "/var/lib/docker/containers/b730c6bb59b930048f83ee23b68166c430c3d3198e2dc7b0a0da6e7f74549080/hostname",
+  "HostsPath": "/var/lib/docker/containers/b730c6bb59b930048f83ee23b68166c430c3d3198e2dc7b0a0da6e7f74549080/hosts",
+  "LogPath": "",
+  "Name": "/spoor-app-1",
+  "RestartCount": 0,
+  "Driver": "overlay2",
+  "Platform": "linux",
+  "MountLabel": "",
+  "ProcessLabel": "",
+  "AppArmorProfile": "",
+  "ExecIDs": null,
+  "HostConfig": {
+    "Binds": ["spoor_spoor-backups:/var/lib/spoor/backups:rw"],
+    "ContainerIDFile": "",
+    "LogConfig": {
+      "Type": "local",
+      "Config": {}
+    },
+    "NetworkMode": "spoor_default",
+    "PortBindings": {
+      "3000/tcp": [
+        {
+          "HostIp": "127.0.0.1",
+          "HostPort": "3000"
+        }
+      ]
+    },
+    "RestartPolicy": {
+      "Name": "unless-stopped",
+      "MaximumRetryCount": 0
+    },
+    "AutoRemove": false,
+    "VolumeDriver": "",
+    "VolumesFrom": null,
+    "ConsoleSize": [0, 0],
+    "CapAdd": null,
+    "CapDrop": null,
+    "CgroupnsMode": "private",
+    "Dns": null,
+    "DnsOptions": null,
+    "DnsSearch": null,
+    "ExtraHosts": [],
+    "GroupAdd": null,
+    "IpcMode": "private",
+    "Cgroup": "",
+    "Links": null,
+    "OomScoreAdj": 0,
+    "PidMode": "",
+    "Privileged": false,
+    "PublishAllPorts": false,
+    "ReadonlyRootfs": false,
+    "SecurityOpt": null,
+    "UTSMode": "",
+    "UsernsMode": "",
+    "ShmSize": 67108864,
+    "Runtime": "runc",
+    "Isolation": "",
+    "CpuShares": 0,
+    "Memory": 2147483648,
+    "NanoCpus": 0,
+    "CgroupParent": "",
+    "BlkioWeight": 0,
+    "BlkioWeightDevice": null,
+    "BlkioDeviceReadBps": null,
+    "BlkioDeviceWriteBps": null,
+    "BlkioDeviceReadIOps": null,
+    "BlkioDeviceWriteIOps": null,
+    "CpuPeriod": 0,
+    "CpuQuota": 0,
+    "CpuRealtimePeriod": 0,
+    "CpuRealtimeRuntime": 0,
+    "CpusetCpus": "",
+    "CpusetMems": "",
+    "Devices": null,
+    "DeviceCgroupRules": null,
+    "DeviceRequests": null,
+    "MemoryReservation": 0,
+    "MemorySwap": 4294967296,
+    "MemorySwappiness": null,
+    "OomKillDisable": null,
+    "PidsLimit": null,
+    "Ulimits": null,
+    "CpuCount": 0,
+    "CpuPercent": 0,
+    "IOMaximumIOps": 0,
+    "IOMaximumBandwidth": 0,
+    "MaskedPaths": [
+      "/proc/acpi",
+      "/proc/asound",
+      "/proc/interrupts",
+      "/proc/kcore",
+      "/proc/keys",
+      "/proc/latency_stats",
+      "/proc/sched_debug",
+      "/proc/scsi",
+      "/proc/timer_list",
+      "/proc/timer_stats",
+      "/sys/devices/virtual/powercap",
+      "/sys/firmware"
+    ],
+    "ReadonlyPaths": ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"],
+    "Init": true
+  },
+  "GraphDriver": {
+    "Data": {
+      "ID": "b730c6bb59b930048f83ee23b68166c430c3d3198e2dc7b0a0da6e7f74549080",
+      "LowerDir": "/var/lib/docker/overlay2/e76e644d8ccf59ff0c677ed6b9677047d116c7198d131dd11ee1f012c8e0893d-init/diff:/var/lib/docker/overlay2/37d462377211224a3780218af629364f4f9e4d4bf8df256e19003a66744f05f8/diff:/var/lib/docker/overlay2/5ea39d87df71065d4aa3406de919568ba018975798f5f09562b2f488305e7dd7/diff:/var/lib/docker/overlay2/1af96126983564493a88290e62a9f2afd1bf9882130acc3ea5ba1fbec1279649/diff:/var/lib/docker/overlay2/2d5c04b118f16876cd133d5443151aba2fca416a553510ca271b17018a21fcfa/diff:/var/lib/docker/overlay2/b3ceef8e65773b893ab03564f593138977a45084c15bb66cd1d6aeb2d96f9e56/diff:/var/lib/docker/overlay2/9bd703c915ced83203d51e86f465119fe6b9c3394a467f5868f5cdda272907e5/diff:/var/lib/docker/overlay2/58dfda2e1b362885fcc64d2ab840d6f2da2945a55e2eed881472f2be8c114be9/diff:/var/lib/docker/overlay2/feec1bbea4b65c482add39e518fb649cc9edaaef840b304cc786c4c220bf3e0b/diff:/var/lib/docker/overlay2/b7796bf70ed71a543a2ed8a37fa2047b765aecee47e877a831606fffb4daf9d0/diff",
+      "MergedDir": "/var/lib/docker/overlay2/e76e644d8ccf59ff0c677ed6b9677047d116c7198d131dd11ee1f012c8e0893d/merged",
+      "UpperDir": "/var/lib/docker/overlay2/e76e644d8ccf59ff0c677ed6b9677047d116c7198d131dd11ee1f012c8e0893d/diff",
+      "WorkDir": "/var/lib/docker/overlay2/e76e644d8ccf59ff0c677ed6b9677047d116c7198d131dd11ee1f012c8e0893d/work"
+    },
+    "Name": "overlay2"
+  },
+  "Mounts": [
+    {
+      "Type": "volume",
+      "Name": "spoor_spoor-backups",
+      "Source": "/var/lib/docker/volumes/spoor_spoor-backups/_data",
+      "Destination": "/var/lib/spoor/backups",
+      "Driver": "local",
+      "Mode": "rw",
+      "RW": true,
+      "Propagation": ""
+    }
+  ],
+  "Config": {
+    "Hostname": "b730c6bb59b9",
+    "Domainname": "",
+    "User": "node",
+    "AttachStdin": false,
+    "AttachStdout": true,
+    "AttachStderr": true,
+    "ExposedPorts": {
+      "3000/tcp": {}
+    },
+    "Tty": false,
+    "OpenStdin": false,
+    "StdinOnce": false,
+    "Env": [
+      "SPOOR_VOYAGE_API_KEY=",
+      "SPOOR_PG_BIN_DIR=/usr/lib/postgresql/17/bin",
+      "SPOOR_UPDATE_CHECK=",
+      "SPOOR_OLLAMA_EMBED_DIMS=",
+      "SPOOR_EMBED_THREADS=2",
+      "SPOOR_PUBLIC_URL=http://localhost:3000",
+      "SPOOR_TRUST_PROXY=",
+      "SPOOR_EMBEDDING_DEFAULT=local",
+      "DATABASE_URL=postgres://spoor_app:fixture-app-password@db:5432/spoor",
+      "SPOOR_PUSH_CONCURRENCY=",
+      "SPOOR_OPENAI_EMBED_DIMS=",
+      "SPOOR_OLLAMA_EMBED_MODEL=",
+      "DATABASE_MIGRATE_URL=postgres://spoor:fixture-pg-password@db:5432/spoor",
+      "SPOOR_OPENAI_API_KEY=",
+      "SPOOR_OPENAI_EMBED_MODEL=",
+      "SPOOR_UPDATE_URL=",
+      "LOG_LEVEL=info",
+      "SPOOR_OLLAMA_URL=",
+      "SPOOR_VOYAGE_EMBED_MODEL=",
+      "SPOOR_ADMIN_EMAIL=admin@example.com",
+      "SPOOR_UPDATER_SECRET=fixture-updater-secret-0123456789abcdef",
+      "SPOOR_VOYAGE_EMBED_DIMS=",
+      "SPOOR_ADMIN_NAME=Admin",
+      "SPOOR_BACKUP_DIR=/var/lib/spoor/backups",
+      "SPOOR_ADMIN_PASSWORD=fixture-admin-password",
+      "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      "NODE_VERSION=22.23.3",
+      "YARN_VERSION=1.22.22",
+      "NODE_ENV=production",
+      "SPOOR_PORT=3000",
+      "SPOOR_WEB_DIR=/app/web",
+      "SPOOR_MIGRATIONS_DIR=/app/drizzle",
+      "SPOOR_MODEL_DIR=/opt/spoor/models"
+    ],
+    "Cmd": ["node", "dist/index.js"],
+    "Healthcheck": {
+      "Test": [
+        "CMD",
+        "node",
+        "-e",
+        "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      ],
+      "Interval": 15000000000,
+      "Timeout": 5000000000,
+      "StartPeriod": 120000000000,
+      "Retries": 5
+    },
+    "Image": "ghcr.io/spectado/spoor-memory:latest",
+    "Volumes": null,
+    "WorkingDir": "/app",
+    "Entrypoint": ["docker-entrypoint.sh"],
+    "Labels": {
+      "com.docker.compose.config-hash": "e584ad172a0c86fde16445e12ae881330972b314d15a96f5aa7219046a4d8e52",
+      "com.docker.compose.container-number": "1",
+      "com.docker.compose.depends_on": "db:service_healthy:false",
+      "com.docker.compose.image": "sha256:6496db0d53870c0ffcaeb7d6cc185466452e42cebd48d328d98200499f004ae1",
+      "com.docker.compose.oneoff": "False",
+      "com.docker.compose.project": "spoor",
+      "com.docker.compose.project.config_files": "/srv/spoor/docker-compose.yml",
+      "com.docker.compose.project.environment_file": "/srv/spoor/.env",
+      "com.docker.compose.project.working_dir": "/srv/spoor",
+      "com.docker.compose.service": "app",
+      "com.docker.compose.version": "5.6.1",
+      "org.opencontainers.image.created": "2026-11-12T09:50:26.100Z",
+      "org.opencontainers.image.description": "Spoor memory: self-hosted team memory for coding agents (MCP) and humans (web UI)",
+      "org.opencontainers.image.licenses": "MIT",
+      "org.opencontainers.image.revision": "2e17eb0f85877dc8fba11c2da8cad597590faecd",
+      "org.opencontainers.image.source": "https://github.com/SPECTADO/spoor-memory",
+      "org.opencontainers.image.title": "spoor-memory",
+      "org.opencontainers.image.url": "https://github.com/SPECTADO/spoor-memory",
+      "org.opencontainers.image.version": "0.7.1"
+    },
+    "StopTimeout": 40
+  },
+  "NetworkSettings": {
+    "SandboxID": "89f53d9b3fb988220e0899c7b24ce9e61c3bd909eb219d00fe7ee76070859b12",
+    "SandboxKey": "/var/run/docker/netns/89f53d9b3fb9",
+    "Ports": {
+      "3000/tcp": [
+        {
+          "HostIp": "127.0.0.1",
+          "HostPort": "3000"
+        }
+      ]
+    },
+    "Networks": {
+      "spoor_default": {
+        "IPAMConfig": null,
+        "Links": null,
+        "Aliases": ["spoor-app-1", "app", "b730c6bb59b9"],
+        "DriverOpts": null,
+        "GwPriority": 0,
+        "NetworkID": "356ec7d0e314913d5d74e17791e611939bc18394c407d5201992a253a42e6f8b",
+        "EndpointID": "ba403ae70dcc33be4bfd6c63f167fc8e28f9e4efa40c4fe5ba029d206fcbace3",
+        "Gateway": "172.20.0.1",
+        "IPAddress": "172.20.0.3",
+        "MacAddress": "16:ba:1a:e9:c7:6c",
+        "IPPrefixLen": 16,
+        "IPv6Gateway": "",
+        "GlobalIPv6Address": "",
+        "GlobalIPv6PrefixLen": 0,
+        "DNSNames": ["spoor-app-1", "app", "b730c6bb59b9"]
+      },
+      "spoor_updater": {
+        "IPAMConfig": null,
+        "Links": null,
+        "Aliases": ["spoor-app-1", "app", "b730c6bb59b9"],
+        "DriverOpts": null,
+        "GwPriority": 0,
+        "NetworkID": "8e6ee9a54d088b82fed3bda6cbd17e32c62244d52aca9f1d6575d92bec6e3f6b",
+        "EndpointID": "905f173c2ee908fa9c54ad9dec2f27a46566da2ba016e4e0d8ea59dc6814057d",
+        "Gateway": "",
+        "IPAddress": "172.21.0.2",
+        "MacAddress": "16:7d:9a:c9:1b:89",
+        "IPPrefixLen": 16,
+        "IPv6Gateway": "",
+        "GlobalIPv6Address": "",
+        "GlobalIPv6PrefixLen": 0,
+        "DNSNames": ["spoor-app-1", "app", "b730c6bb59b9"]
+      }
+    }
+  }
+}

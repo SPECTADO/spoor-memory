@@ -66,7 +66,16 @@ describe('spoor init', () => {
     const settings = readJson(join(repo, '.claude/settings.json'))
     expect(settings.model).toBe('opus')
     expect(settings.permissions.allow).toEqual(['Bash(ls)', 'mcp__spoor'])
-    expect(Object.keys(settings.hooks)).toEqual(['SessionStart', 'PostToolUse', 'Stop'])
+    expect(Object.keys(settings.hooks)).toEqual([
+      'SessionStart',
+      'PostToolUse',
+      'Stop',
+      'UserPromptSubmit',
+      'PreToolUse',
+      'SubagentStop',
+      'Notification',
+      'SessionEnd',
+    ])
     expect(readFileSync(join(repo, '.gitignore'), 'utf8')).toBe(
       'node_modules\n.claude/settings.local.json\n.spoor/\n',
     )

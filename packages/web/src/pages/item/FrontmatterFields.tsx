@@ -1,8 +1,10 @@
 /**
  * The frontmatter part of the editor (web-ui.md §5.1): title; memories type and confidence; decisions status,
- * date and ADR number; tags, anchors; slug (create only, read-only afterwards); extra keys read-only.
+ * date and ADR number; skills name, description and (in `_shared`) the "Required" switch; tags, anchors; slug
+ * (create only, read-only afterwards); extra keys read-only.
  * `pinned`, verification and lifecycle are item actions, not fields.
  */
+import { codePointLength, SKILL_LIMITS } from '@spoor/shared'
 import type { Space } from '../../api/types'
 import { Checkbox, Input, Select, Textarea } from '../../ui'
 import {
@@ -11,7 +13,11 @@ import {
   defaultSlug,
   type EditorValues,
   type FieldErrors,
+  isSkillKey,
   MEMORY_TYPES,
+  SKILL_DESCRIPTION_HINT,
+  SKILL_NAME_HINT,
+  skillNameFromTitle,
 } from './editorModel'
 import { TagInput } from './TagInput'
 
@@ -20,6 +26,8 @@ const opts = (xs: readonly string[]) => xs.map((x) => ({ value: x, label: x }))
 export interface FrontmatterFieldsProps {
   space: Space
   mode: 'create' | 'edit'
+  /** The project is `_shared`: a skill there is required or optional. */
+  shared?: boolean
   values: EditorValues
   errors: FieldErrors
   onChange: (patch: Partial<EditorValues>) => void
@@ -31,13 +39,17 @@ export interface FrontmatterFieldsProps {
 export function FrontmatterFields({
   space,
   mode,
+  shared,
   values: v,
   errors,
   onChange,
   fixed,
   disabled,
 }: FrontmatterFieldsProps) {
-  const extraKeys = fixed ? Object.keys(fixed.extra) : []
+  // a skill's own keys are fields above, not "extra metadata"
+  const extraKeys = fixed ? Object.keys(fixed.extra).filter((k) => space !== 'skills' || !isSkillKey(k)) : []
+  // the slug a new item gets when the field is left empty: from a skill's name, else from the title
+  const slugDefault = space === 'skills' ? v.name.trim() : defaultSlug(v.title)
   return (
     <fieldset className="space-y-4" disabled={disabled}>
       <legend className="sr-only">Metadata</legend>
@@ -46,7 +58,12 @@ export function FrontmatterFields({
         required
         value={v.title}
         maxLength={400}
-        onChange={(e) => onChange({ title: e.target.value.replace(/[\r\n]+/g, ' ') })}
+        onChange={(e) => {
+          const title = e.target.value.replace(/[\r\n]+/g, ' ')
+          // a new skill's name follows the title until someone types a name of their own
+          const follows = space === 'skills' && mode === 'create' && v.name === skillNameFromTitle(v.title)
+          onChange(follows ? { title, name: skillNameFromTitle(title) } : { title })
+        }}
         error={errors.title}
         autoFocus={mode === 'create'}
       />
@@ -73,6 +90,42 @@ export function FrontmatterFields({
             error={errors.confidence}
           />
         </div>
+      )}
+
+      {space === 'skills' && (
+        <>
+          <Input
+            label="Name"
+            required
+            value={v.name}
+            maxLength={SKILL_LIMITS.name}
+            onChange={(e) => onChange({ name: e.target.value })}
+            error={errors.name}
+            hint={SKILL_NAME_HINT}
+            inputClassName="font-mono"
+            spellCheck={false}
+            autoComplete="off"
+            autoCapitalize="none"
+          />
+          <Textarea
+            label="Description"
+            required
+            rows={3}
+            value={v.description}
+            onChange={(e) => onChange({ description: e.target.value })}
+            error={errors.description}
+            hint={`${SKILL_DESCRIPTION_HINT} ${codePointLength(v.description).toLocaleString('en')} / ${SKILL_LIMITS.description.toLocaleString('en')} characters.`}
+          />
+          {shared && (
+            <Checkbox
+              role="switch"
+              label="Required in every project"
+              hint="On: agents of every project are given this skill. Off: only in projects whose admin switched it on."
+              checked={v.required}
+              onChange={(e) => onChange({ required: e.target.checked })}
+            />
+          )}
+        </>
       )}
 
       {space === 'decisions' && (
@@ -132,8 +185,8 @@ export function FrontmatterFields({
           value={v.slug}
           onChange={(e) => onChange({ slug: e.target.value })}
           error={errors.slug}
-          placeholder={defaultSlug(v.title) || undefined}
-          hint={`Defaults to ${defaultSlug(v.title) || 'the title'}. It cannot be changed later.`}
+          placeholder={slugDefault || undefined}
+          hint={`Defaults to ${slugDefault || (space === 'skills' ? 'the name' : 'the title')}. It cannot be changed later.`}
           inputClassName="font-mono"
           spellCheck={false}
           autoComplete="off"
@@ -148,7 +201,7 @@ export function FrontmatterFields({
         />
       )}
 
-      {mode === 'create' && space !== 'decisions' && (
+      {mode === 'create' && space !== 'decisions' && space !== 'skills' && (
         <Checkbox
           label="Skip the duplicate check"
           hint="By default a very similar existing item is reported after saving."

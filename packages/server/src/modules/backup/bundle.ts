@@ -60,6 +60,7 @@ export const DUMP_EXCLUDED_TABLE_DATA = [
   'device_codes',
   'request_log',
   'resource_samples',
+  'live_sessions',
 ] as const
 
 export const DUMP_ARGS: readonly string[] = [

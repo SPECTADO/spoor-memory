@@ -119,7 +119,9 @@ export async function createToken(db: Db, opts: TokenOpts) {
 
 export interface ItemOpts {
   projectId: string
-  space?: 'memories' | 'decisions' | 'docs' | 'library'
+  space?: 'memories' | 'decisions' | 'docs' | 'library' | 'skills'
+  /** `items.frontmatter`. A skill defaults to `{ name: 'skill-<n>', description: 'A test skill.' }`. */
+  extras?: Record<string, unknown>
   title?: string
   /** Default `item-<n>`. */
   slug?: string
@@ -156,6 +158,8 @@ export async function createItem(db: Db, opts: ItemOpts) {
     const status = opts.status ?? (space === 'decisions' ? 'proposed' : 'active')
     const title = opts.title ?? `Item ${n}`
     const label = opts.label ?? 'test'
+    const extras =
+      opts.extras ?? (space === 'skills' ? { name: `skill-${n}`, description: 'A test skill.' } : {})
     const [row] = await tx
       .insert(items)
       .values({
@@ -170,6 +174,7 @@ export async function createItem(db: Db, opts: ItemOpts) {
         confidence: space === 'memories' ? 'medium' : null,
         tags: opts.tags ?? [],
         anchors: opts.anchors ?? [],
+        frontmatter: extras,
         body: opts.body ?? '',
         pinned: opts.pinned ?? false,
         provenance: opts.provenance ?? 'human',
@@ -187,7 +192,7 @@ export async function createItem(db: Db, opts: ItemOpts) {
       title,
       body: item.body,
       status,
-      frontmatter: { title, ...(type ? { type } : {}), tags: item.tags },
+      frontmatter: { title, ...(type ? { type } : {}), tags: item.tags, ...extras },
       change: 'create',
       actorUserId: opts.createdBy ?? null,
       actorLabel: label,

@@ -17,7 +17,8 @@ export const ACTIONS = [
   /** Create / edit items, pin, verify, archive, restore, relate. Shared target: "write shared space". */
   'item.write',
   /**
-   * Create, edit, archive, restore and relate-from library pages (ADR-0014). Humans in the web UI only:
+   * Create, edit, archive, restore and relate-from library pages (ADR-0014) and skills (ADR-0044: the two
+   * human-only spaces share this one right). Humans in the web UI only:
    * project admins and instance admins, or a member holding the library flag (any role, viewer included).
    * Shared target: the shared-space writers. Never a token.
    */
@@ -52,6 +53,8 @@ export const ACTIONS = [
   'jobs.read',
   /** The agent request log of a project (ADR-0018). Never on `_shared`: tokens never target it. */
   'requests.read',
+  /** The live agent sessions of a project (0.9): every member. Never on `_shared`: no agent works there. */
+  'live.read',
   /**
    * Backups: status, schedule, run, pin, verify, delete, full restore, projects from a backup and their
    * Markdown zips (ADR-0038 to ADR-0041). Instance admins in the web UI only, never a token.
@@ -107,6 +110,7 @@ function canWeb(p: WebPrincipal, action: Action, t: Target): boolean {
       return shared ? sharedWriter : pa
     case 'token.create_own':
     case 'device.approve':
+    case 'live.read':
       return !shared && member
     case 'token.revoke':
       return !shared && (pa || (member && t.ownsToken === true))
@@ -148,7 +152,7 @@ export function can(p: Principal, action: Action, target: Target = {}): boolean 
 
 /**
  * `can` or throw: web 403 `forbidden`; bearer `read_only_space` for any write on the shared space or any
- * library write, otherwise 403 `forbidden_role` (a viewer or read-only token).
+ * library or skill write, otherwise 403 `forbidden_role` (a viewer or read-only token).
  */
 export function assertCan(p: Principal, action: Action, target: Target = {}): void {
   if (can(p, action, target)) return
@@ -161,8 +165,8 @@ export function assertCan(p: Principal, action: Action, target: Target = {}): vo
   }
   if (action === 'library.write') {
     throw new ApiError('read_only_space', {
-      message: 'Library pages are read-only for tokens.',
-      hint: 'Library pages are edited by humans with the library right in the web UI.',
+      message: 'Library pages and skills are read-only for tokens.',
+      hint: 'Library pages and skills are edited by humans with the library right in the web UI.',
     })
   }
   throw new ApiError('forbidden_role', {

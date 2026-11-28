@@ -10,7 +10,7 @@ import { loadConfig } from './config.js'
 import { createDb } from './db/client.js'
 import { ApiError } from './lib/errors.js'
 import { createEmbeddingRegistry, LOCAL_TAG } from './modules/search/index.js'
-import { type AppEnv, newReadyState } from './types.js'
+import { type AppEnv, newReadyState, type ReadyState } from './types.js'
 
 const logger = pino({ level: 'silent' })
 const body = async (r: Response) =>
@@ -20,6 +20,7 @@ function setup(
   ready: boolean,
   env: Record<string, string> = {},
   pingDb: () => Promise<boolean> = async () => true,
+  stateOver: Partial<ReadyState> = {},
 ) {
   const web = mkdtempSync(join(tmpdir(), 'spoor-web-'))
   mkdirSync(join(web, 'assets'))
@@ -28,6 +29,7 @@ function setup(
   const config = loadConfig({ DATABASE_URL: 'postgres://u:p@localhost/db', SPOOR_WEB_DIR: web, ...env })
   const state = newReadyState()
   if (ready) Object.assign(state, { db: 'ok', migrations: 'ok', embedding: 'ok', ready: true })
+  Object.assign(state, stateOver)
   // the pool is lazy and these tests never reach the database
   const { db } = createDb(config.DATABASE_URL, 1)
   // the providers the runtime would bind (no model is loaded: `ready()` is never called here)
@@ -73,6 +75,33 @@ describe('/healthz after startup (phase-2 review)', () => {
 })
 
 describe('app', () => {
+  it('schema-newer mode: /healthz is 503 unhealthy with checks.schema, everything else explains the ways out', async () => {
+    const app = setup(false, {}, async () => true, { db: 'ok', migrations: 'failed', schemaNewer: true })
+    const h = await app.request('/healthz')
+    expect(h.status).toBe(503)
+    // not `starting`: the updater would take that for a migration still running
+    expect(await h.json()).toMatchObject({
+      status: 'unhealthy',
+      checks: { db: 'ok', migrations: 'failed', embedding: 'loading', schema: 'newer' },
+    })
+    for (const path of ['/api/v1/instance', '/api/v1/auth/me', '/p/acme/api/context', '/p/acme/mcp']) {
+      const r = await app.request(path, { method: path.endsWith('mcp') ? 'POST' : 'GET' })
+      expect(r.status, path).toBe(503)
+      expect(r.headers.get('cache-control')).toBe('no-store')
+      expect((await body(r)).error).toBe('schema_newer')
+    }
+    for (const path of ['/', '/admin/status', '/assets/a.js']) {
+      const page = await app.request(path)
+      expect(page.status, path).toBe(503)
+      expect(page.headers.get('content-type')).toContain('text/html')
+      const html = await page.text()
+      expect(html).toContain('The database is newer than this server')
+      expect(html).toContain('Start the newer version again')
+      expect(html).toContain('pre-update')
+      expect(html).not.toContain('<script')
+    }
+  })
+
   it('answers 503 starting until ready', async () => {
     const app = setup(false)
     const h = await app.request('/healthz')

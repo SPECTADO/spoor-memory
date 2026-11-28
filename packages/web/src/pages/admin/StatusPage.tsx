@@ -1,13 +1,23 @@
 /**
  * `/admin/status` (instance admin): what this deployment runs and holds — version, embedding providers,
- * record counts, database size, runtime stats (api.md §10.4). Read-only; refreshes every 15 s. Usage over
- * time is on `/admin/usage` (UsagePage).
+ * record counts, database size, runtime stats (api.md §10.4). Refreshes every 15 s. Usage over time is on
+ * `/admin/usage` (UsagePage).
+ *
+ * The page is read-only except for the one-click update (0.9): when the `updater` service is set up and a
+ * newer release exists, the notice at the top starts it (UpdateDialog.tsx), or says why it cannot run. A run
+ * that is still open when the page loads opens the progress dialog again; the last run stays in the
+ * Installation card.
  */
-import type { ReactNode } from 'react'
+
+import { useQueryClient } from '@tanstack/react-query'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router'
-import { useBackups, useInstanceStatus } from '../../api/hooks'
-import type { InstanceStatusJson } from '../../api/types'
+import { isApiError } from '../../api/client'
+import { useBackups, useInstanceStatus, useOpenUpdateRun, useUpdateStatus } from '../../api/hooks'
+import { qk } from '../../api/keys'
+import type { InstanceStatusJson, UpdateRunJson, UpdateStatusJson } from '../../api/types'
 import { bytes, dateTime, duration } from '../../lib/format'
+import { ALL_SPACES } from '../../lib/spaces'
 import { versionUrl } from '../../lib/version'
 import {
   Alert,
@@ -26,6 +36,8 @@ import {
   Th,
   Tr,
 } from '../../ui'
+import { UpdateConfirmDialog, UpdateGuideLink, UpdateProgressDialog, type UpdateTarget } from './UpdateDialog'
+import { updateReasonText, updateWarningText } from './updateProgress'
 
 export { bytes }
 
@@ -59,7 +71,7 @@ function Fact({ label, mono, children }: { label: string; mono?: boolean; childr
   )
 }
 
-const SPACES = ['memories', 'decisions', 'docs', 'library']
+const SPACES: readonly string[] = ALL_SPACES
 
 function ItemsTable({ items }: { items: InstanceStatusJson['records']['items'] }) {
   const lifecycles = [...new Set(Object.values(items).flatMap((l) => Object.keys(l)))].sort()
@@ -114,8 +126,104 @@ function BackupsWarning() {
   )
 }
 
+/**
+ * The one-click update at the top of the page. Nothing when no updater is set up (the version line links the
+ * release, as before) or no newer release exists; the button when the updater can install it; otherwise why not.
+ */
+function UpdateNotice({ u, onUpdate }: { u: UpdateStatusJson | undefined; onUpdate: (to: string) => void }) {
+  const update = u?.update
+  const updater = u?.updater
+  if (!update?.available || !updater?.configured) return null
+  const notes = (
+    <ExternalLink href={update.url} className="text-accent underline">
+      Release notes
+    </ExternalLink>
+  )
+  if (updater.can_update) {
+    return (
+      <Alert tone="info" title={`Spoor ${update.latest} is available`} className="mb-4">
+        <p>This instance can update itself. A full backup is made first. {notes}.</p>
+        <div className="mt-2">
+          <Button variant="primary" size="sm" onClick={() => onUpdate(update.latest)}>
+            Update to {update.latest}
+          </Button>
+        </div>
+      </Alert>
+    )
+  }
+  // an open run has its own dialog; no reason = the updater was not asked (yet)
+  if (!updater.reason || updater.reason === 'update_running') return null
+  return (
+    <Alert
+      tone="warning"
+      title={`Spoor ${update.latest} is available, but it cannot be installed from here`}
+      className="mb-4"
+    >
+      <p>{updateReasonText(updater.reason)}</p>
+      <p className="mt-1">
+        {notes}. One-click update is described in the <UpdateGuideLink />.
+      </p>
+    </Alert>
+  )
+}
+
+/** The last one-click update, as update-state.json has it: it is still there after the restart. */
+function LastUpdate({ run }: { run: UpdateRunJson }) {
+  const versions = `${run.from} → ${run.to}`
+  if (run.state === 'running') return <>{versions}, running</>
+  const when = dateTime(run.finished_at ?? run.started_at)
+  if (run.state === 'succeeded') {
+    return (
+      <>
+        {versions} on {when}, by {run.by}
+        {run.warnings.map((w) => (
+          <span key={w} className="block text-muted">
+            {updateWarningText(w)}
+          </span>
+        ))}
+      </>
+    )
+  }
+  return (
+    <>
+      <Badge tone="danger">failed</Badge> {versions} on {when}, by {run.by}
+      <span className="block">{run.error ?? 'No details were recorded.'}</span>
+      {run.backup_id && (
+        <span className="block text-muted">
+          Backup made before it: <span className="font-mono break-all">{run.backup_id}</span>
+        </span>
+      )}
+      {run.warnings.map((w) => (
+        <span key={w} className="block text-warning">
+          {updateWarningText(w)}
+        </span>
+      ))}
+    </>
+  )
+}
+
 export function StatusPage() {
   const q = useInstanceStatus()
+  const upd = useUpdateStatus()
+  const qc = useQueryClient()
+  const [target, setTarget] = useState<UpdateTarget | null>(null)
+  const [active, setActive] = useState<UpdateRunJson | null>(null)
+
+  // a run that is open when the page loads (a reload in the middle of an update, or another admin's run):
+  // the progress dialog again, once per run. Under the update's maintenance gate only the run route answers.
+  const shown = useRef<string | null>(null)
+  const gated = isApiError(upd.error, 'maintenance')
+  const onLoad = useOpenUpdateRun(gated && !active)
+  const last = (gated ? onLoad.data?.run : undefined) ?? upd.data?.run ?? null
+  useEffect(() => {
+    if (last?.state !== 'running' || shown.current === last.id) return
+    shown.current = last.id
+    setTarget(null)
+    setActive(last)
+  }, [last])
+
+  const from = q.data?.instance.version
+  const url = upd.data?.update?.url
   return (
     <section>
       <PageHeader
@@ -130,19 +238,43 @@ export function StatusPage() {
           </>
         }
       />
+      {from && url && !active && (
+        <UpdateNotice u={upd.data} onUpdate={(to) => setTarget({ from, to, url })} />
+      )}
       <BackupsWarning />
       {q.isPending ? (
         <SkeletonRows rows={6} />
       ) : q.isError ? (
         <ErrorState error={q.error} onRetry={() => q.refetch()} />
       ) : (
-        <StatusView s={q.data} />
+        <StatusView s={q.data} lastRun={last} />
+      )}
+      <UpdateConfirmDialog
+        target={target}
+        onClose={() => setTarget(null)}
+        onStarted={(run) => {
+          shown.current = run.id
+          setTarget(null)
+          setActive(run)
+        }}
+      />
+      {active && (
+        <UpdateProgressDialog
+          run={active}
+          onClose={() => {
+            setActive(null)
+            // the run ended: the notice, the last update and the new pre-update backup
+            void qc.invalidateQueries({ queryKey: qk.adminUpdate() })
+            void qc.invalidateQueries({ queryKey: qk.adminStatus() })
+            void qc.invalidateQueries({ queryKey: qk.backups() })
+          }}
+        />
       )}
     </section>
   )
 }
 
-function StatusView({ s }: { s: InstanceStatusJson }) {
+function StatusView({ s, lastRun }: { s: InstanceStatusJson; lastRun: UpdateRunJson | null }) {
   const { instance: i, embedding: e, records: r, database: d, runtime: rt } = s
   const pending = r.chunks_pending
   const reembedding = e.projects_by_model.reduce((a, m) => a + m.reembedding, 0)
@@ -172,6 +304,11 @@ function StatusView({ s }: { s: InstanceStatusJson }) {
                 </span>
               )}
             </Fact>
+            {lastRun && (
+              <Fact label="Last update">
+                <LastUpdate run={lastRun} />
+              </Fact>
+            )}
             <Fact label="Public URL" mono>
               {i.public_url}
             </Fact>
@@ -267,7 +404,7 @@ function StatusView({ s }: { s: InstanceStatusJson }) {
             <Fact label="System memory">
               {`${bytes(rt.system_free_bytes)} free of ${bytes(rt.system_memory_bytes)}`}
             </Fact>
-            <Fact label="MCP sessions">{num(rt.mcp_sessions)}</Fact>
+            <Fact label="MCP sessions (2025 clients)">{num(rt.mcp_sessions)}</Fact>
           </Facts>
         </Card>
         <Card title="Items">

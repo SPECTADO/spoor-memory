@@ -2,7 +2,7 @@
  * Status module: the instance admin's "Status" page (api.md section 10.4), the "Usage" page
  * (`GET /status/usage`, usage.ts; ADR-0033) with the `resource-sample` job's sampler (sampler.ts; app.ts
  * registers it with the scheduler), and the update check behind the "newer release" notice
- * (`GET /status/update`, update-check.ts; bound as `ports.updates` in src/runtime.ts).
+ * (update-check.ts; bound as `ports.updates` in src/runtime.ts; `GET /status/update` is the update module's).
  * Mounted in app.ts with `api.route('/', status.routes)`; it reads the mcp module's session table and the scheduler through
  * `StatusSources`, never their internals.
  */
@@ -41,12 +41,6 @@ export function createStatusModule(deps: ServerDeps, sources: StatusSources) {
       const q = readQuery(c, usageQuery)
       c.header('Cache-Control', 'no-store')
       return c.json(await usage.get(q.range))
-    })
-    // the web shell's update notice: the cached update check only, none of the status queries
-    .get('/status/update', (c) => {
-      requireInstanceAdmin(c)
-      c.header('Cache-Control', 'no-store')
-      return c.json({ update: deps.ports.updates.current() })
     })
   return { name: 'status', service, usage, sampler, routes }
 }

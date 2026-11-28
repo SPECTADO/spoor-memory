@@ -3,6 +3,7 @@
  * drafted_from, wikilinks and backlinks). Dangling wikilinks are muted, with "create" for writers; typed edges
  * have a remove button; "Add relation" opens the picker dialog.
  */
+
 import { Plus, X } from 'lucide-react'
 import { useState } from 'react'
 import { Link } from 'react-router'
@@ -10,6 +11,7 @@ import { useAddEdge, useEdges, useRelated, useRemoveEdge } from '../../api/hooks
 import type { EdgeJson, EdgeKind, ItemJson, RelatedItem, RelationKind } from '../../api/types'
 import { ItemBadges } from '../../components/browse/ItemBadges'
 import { projectPath } from '../../lib/paths'
+import { danglingTarget, humanOnly, mayConflict } from '../../lib/spaces'
 import { Button, ErrorState, IconButton, Select, SkeletonRows, useToast } from '../../ui'
 import { ItemLink } from './common'
 import { RELATION_KINDS, RELATION_LABEL, RelationDialog } from './ItemDialogs'
@@ -54,9 +56,10 @@ function SuggestionRow({ slug, item, s }: { slug: string; item: ItemJson; s: Rel
   const [kind, setKind] = useState<RelationKind>('refines')
   // stays set after this row's own successful link, until the refetch drops the row (no duplicate edge)
   const [linked, setLinked] = useState(false)
-  // conflicts_with is refused between a library page and anything else (as in the relation dialog)
-  const involvesLibrary = item.space === 'library' || s.item.space === 'library'
-  const kinds = involvesLibrary ? RELATION_KINDS.filter((k) => k !== 'conflicts_with') : RELATION_KINDS
+  // conflicts_with is refused between a library page or skill and any other item (as in the relation dialog)
+  const kinds = mayConflict(item.space, s.item.space)
+    ? RELATION_KINDS
+    : RELATION_KINDS.filter((k) => k !== 'conflicts_with')
   const effective: RelationKind = kinds.includes(kind) ? kind : 'refines'
   return (
     <li className="flex flex-wrap items-center justify-between gap-2 py-1 text-sm">
@@ -164,8 +167,8 @@ export function LinksPanel({ slug, item, canWrite }: { slug: string; item: ItemJ
               <Link
                 to={projectPath(
                   slug,
-                  // only a library page resolves a library page's dangling link (ADR-0014)
-                  `${item.space === 'library' ? 'library' : 'docs'}/new?title=${encodeURIComponent(e.dst_ref)}`,
+                  // only a library page resolves a library page's or a skill's dangling link (ADR-0014)
+                  `${danglingTarget(item.space)}/new?title=${encodeURIComponent(e.dst_ref)}`,
                 )}
                 className="text-accent underline"
               >
@@ -226,7 +229,7 @@ export function LinksPanel({ slug, item, canWrite }: { slug: string; item: ItemJ
             icon={<Plus className="size-4" aria-hidden="true" />}
             onClick={() => setAdding(true)}
           >
-            {item.space === 'library' ? 'Add link' : 'Add relation'}
+            {humanOnly(item.space) ? 'Add link' : 'Add relation'}
           </Button>
         )}
       </div>

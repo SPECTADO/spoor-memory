@@ -5,15 +5,24 @@
  * - `read` scope (read ids, edge-target positions): the caller's project plus `_shared`.
  * A uuid or slug of another project is `not_found`, exactly like one that does not exist.
  *
- * Accepted forms, in order: `S:` prefix (selects `_shared`), `m<n>` / `d<n>` / `L<n>` (number in that
- * space; `L` in either case), `ADR-<n>` (case-insensitive, adr_number), uuid, otherwise a slug searched
+ * Accepted forms, in order: `S:` prefix (selects `_shared`), `m<n>` / `d<n>` / `L<n>` / `K<n>` (number in
+ * that space; `L` and `K` in either case), `ADR-<n>` (case-insensitive, adr_number), uuid, otherwise a slug searched
  * across the spaces (more than one hit is 409 `ambiguous_id` with `details.handles`). A read slug that
- * names one own item and also a `_shared` library page is `ambiguous_id` too, so a same-slug twin never
- * silently replaces a shared library page. Wikilink text resolution (`[[…]]`, `shared:` prefix, per-space
+ * names one own agent-writable item and also a `_shared` library page or skill is `ambiguous_id` too, so a
+ * same-slug twin never silently replaces a shared library page or skill (a project's own skill does hide a
+ * shared one: ADR-0044). Wikilink text resolution (`[[…]]`, `shared:` prefix, per-space
  * precedence) is the items module's, built on top of this.
  */
-import { formatHandle, HANDLE_KIND_SPACE, parseHandle, SLUG_RE, SPACE_HANDLE_KIND } from '@spoor/shared'
-import { and, eq, type SQL, sql } from 'drizzle-orm'
+import {
+  formatHandle,
+  HANDLE_KIND_SPACE,
+  HUMAN_ONLY_SPACES,
+  isHumanOnlySpace,
+  parseHandle,
+  SLUG_RE,
+  SPACE_HANDLE_KIND,
+} from '@spoor/shared'
+import { and, eq, inArray, type SQL, sql } from 'drizzle-orm'
 import { items, projects } from '../../db/schema.js'
 import type { DbOrTx } from '../../lib/db.js'
 import { ApiError } from '../../lib/errors.js'
@@ -47,7 +56,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const REF_MAX = 200
 
 /**
- * The handle of an item (`m42`, `d7`, `L3`, `ADR-0007`); `shared` adds the `S:` prefix (use it for shared
+ * The handle of an item (`m42`, `d7`, `L3`, `K5`, `ADR-0007`); `shared` adds the `S:` prefix (use it for shared
  * items outside `_shared`).
  */
 export function itemHandle(
@@ -174,11 +183,15 @@ export async function resolveItemRef(db: DbOrTx, scope: ResolveScope, ref: strin
     const rows = await find(db, and(inProjects(scope, which), eq(items.slug, slug)), 3)
     if (rows.length === 1) {
       const own = rows[0] as Row
-      // an own non-library item with the slug of a `_shared` library page: name both (ADR-0014)
-      if (which === 'own' && order.includes('shared') && own.space !== 'library') {
+      // an own agent-writable item with the slug of a `_shared` library page or skill: name both (ADR-0014)
+      if (which === 'own' && order.includes('shared') && !isHumanOnlySpace(own.space)) {
         const [lib] = await find(
           db,
-          and(inProjects(scope, 'shared'), eq(items.space, 'library'), eq(items.slug, slug)),
+          and(
+            inProjects(scope, 'shared'),
+            inArray(items.space, [...HUMAN_ONLY_SPACES]),
+            eq(items.slug, slug),
+          ),
           1,
         )
         if (lib) throw ambiguous(slug, [own, lib], scope)

@@ -1,7 +1,7 @@
 /**
  * The instance status page (`GET /api/v1/status`, IA; api.md section 10.4): what this deployment runs (version,
  * Node, embedding providers), how much it holds (records per table, chunk embeddings per model, database and
- * table sizes) and how the process is doing (uptime, memory, load, DB pool, open MCP sessions). Read-only,
+ * table sizes) and how the process is doing (uptime, memory, load, DB pool, open 2025-era MCP sessions). Read-only,
  * secret-free: no keys, no URLs with credentials, no item text.
  */
 import os from 'node:os'
@@ -10,7 +10,10 @@ import type { ServerDeps } from '../../lib/deps.js'
 import { VERSION } from '../../version.js'
 
 export interface StatusSources {
-  /** Open MCP sessions (the mcp module's session table). */
+  /**
+   * Open MCP sessions (the mcp module's session table): 2025-era clients only. A 2026-07-28 client is
+   * stateless and holds none, so this is not a count of connected agents.
+   */
   mcpSessions: () => number
   /** The scheduler runs jobs on this instance (`SPOOR_JOBS=on`). */
   jobsEnabled: () => boolean

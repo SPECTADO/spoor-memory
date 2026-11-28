@@ -5,7 +5,7 @@
  * the documented text. Role checks run on every call (roles can change mid-session). Every call is recorded
  * in the request log (ADR-0018); a handler notes what it read or wrote in its `RequestNote`.
  */
-import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
+import type { CallToolResult } from '@modelcontextprotocol/server'
 import { EDGE_KINDS, type RelatedItem, spaces } from '@spoor/shared'
 import type { Logger } from 'pino'
 import type { z } from 'zod'
@@ -14,6 +14,7 @@ import { ApiError, loggableError } from '../../lib/errors.js'
 import type { Space } from '../../ports.js'
 import { assertCan, bearerPrincipal } from '../auth/index.js'
 import {
+  type ActiveSkill,
   type Caller,
   handleOf,
   type ItemService,
@@ -63,6 +64,11 @@ export interface McpServices {
   logger: Logger
   /** The request log; absent in unit tests of a single handler. */
   requests?: RequestLog
+  /**
+   * The active skills of a project (ADR-0044), read per call: `spoor_get` frames a skill as instructions only
+   * when it is one of them. Absent in unit tests: every live skill then counts as active.
+   */
+  activeSkills?: (projectId: string) => Promise<ActiveSkill[]>
 }
 
 /** `authInfo.extra` of every MCP request (mcp.md section 2 step 6). Handlers read only this. */
@@ -73,17 +79,18 @@ export interface McpAuthExtra {
   sharedProjectId: string | null
   role: AuthContext['role']
   actorLabel: string
-  /** The request's AuthContext, with `clientName` = the session's client label. */
+  /** The request's AuthContext, with `clientName` = the client label (the session's, or the request's own). */
   auth: AuthContext & { project: NonNullable<AuthContext['project']> }
   requestId: string
 }
 
+/** The part of the SDK's handler context (`ServerContext`) the tools read: the request's `authInfo`. */
 export interface ToolExtra {
-  authInfo?: { extra?: Record<string, unknown> }
+  http?: { authInfo?: { extra?: Record<string, unknown> } }
 }
 
 export function authExtraOf(extra: ToolExtra): McpAuthExtra {
-  const x = extra.authInfo?.extra as McpAuthExtra | undefined
+  const x = extra.http?.authInfo?.extra as McpAuthExtra | undefined
   if (!x?.auth?.project) throw new Error('MCP tool called without authInfo')
   return x
 }
@@ -316,6 +323,16 @@ export function getTool(s: McpServices): Handler<typeof getInput> {
     const blocks: string[] = []
     const found: string[] = []
     const rows: LoadedItem[] = []
+    // read at most once per call, and only when a skill is asked for
+    let activeIds: Set<string> | null | undefined
+    const skillActive = async (row: LoadedItem): Promise<boolean> => {
+      if (activeIds === undefined) {
+        activeIds = s.activeSkills
+          ? new Set((await s.activeSkills(caller.project.id)).map((k) => k.row.id))
+          : null
+      }
+      return activeIds === null ? row.lifecycle === 'active' : activeIds.has(row.id)
+    }
     for (const ref of a.ids) {
       let row: LoadedItem
       try {
@@ -389,6 +406,7 @@ export function getTool(s: McpServices): Handler<typeof getInput> {
             lastVerifiedAt: row.lastVerifiedAt,
             expiresAt: row.expiresAt,
             sourcePath: row.sourcePath,
+            ...(row.space === 'skills' ? { skillActive: await skillActive(row) } : {}),
           },
           links,
           { offset: a.offset, maxChars: a.max_chars },

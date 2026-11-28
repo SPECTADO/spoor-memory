@@ -1,6 +1,6 @@
 {
   "name": "@spoor/server",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -23,7 +23,7 @@
   "dependencies": {
     "@hono/node-server": "2.1.5",
     "@huggingface/transformers": "4.3.1",
-    "@modelcontextprotocol/sdk": "1.32.1",
+    "@modelcontextprotocol/server": "2.4.0",
     "@spoor/shared": "workspace:*",
     "drizzle-orm": "0.45.4",
     "fflate": "0.8.3",
@@ -34,6 +34,7 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
     "@types/node": "22.20.5",
     "@types/pg": "8.23.1",
     "drizzle-kit": "0.31.11",

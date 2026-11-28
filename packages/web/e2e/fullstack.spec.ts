@@ -8,7 +8,8 @@
  * finds all three → the dashboard previews the digest → an edit shows up in the history with a diff → a stale save meets the revision conflict
  * dialog → an item made old in SQL goes stale through the cleanup job and shows in the review queue →
  * Verify clears it → a possible duplicate is marked "Not a duplicate" → a token is shown once → the device page approves a code requested through the public
- * API → the export downloads a zip → it re-imports into a new, empty project from the settings page.
+ * API → the export downloads a zip → it re-imports into a new, empty project from the settings page. Later
+ * blocks add the library, skills, live agent sessions and backups.
  */
 import { readFileSync } from 'node:fs'
 import { type Browser, type BrowserContext, expect, type Page, test } from '@playwright/test'
@@ -72,6 +73,8 @@ async function createItem(
 
 const handles: Record<'memory' | 'decision' | 'doc', string> = { memory: '', decision: '', doc: '' }
 let exportFile = ''
+// the secret of the token made in "a new token is shown exactly once"; the live-session test reports with it
+let laptopToken = ''
 
 test('the bootstrap admin logs in and sees the project list', async () => {
   await admin.goto('/projects/acme')
@@ -336,6 +339,7 @@ test('a new token is shown exactly once', async () => {
   await expect(shown).toContainText('This is the only time you can see it')
   const secret = await shown.getByLabel('Token').inputValue()
   expect(secret).toMatch(/^spr_/)
+  laptopToken = secret
   // cannot be dismissed before "I have copied it"
   await expect(shown.getByRole('button', { name: 'Done' })).toBeDisabled()
   await admin.keyboard.press('Escape')
@@ -456,7 +460,7 @@ const ADMIN2 = { email: 'admin2@example.com', name: 'Second Admin', password: 'a
 let admin2Context: BrowserContext
 let admin2: Page
 
-test('the admin creates a library page and sees it in the nav, the list, the search and four dashboard cards', async () => {
+test('the admin creates a library page and sees it in the nav, the list, the search and five dashboard cards', async () => {
   await admin.goto(`/projects/${SLUG}`)
   await admin.getByRole('navigation', { name: 'Project' }).getByRole('link', { name: 'Library' }).click()
   await expect(admin).toHaveURL(`/projects/${SLUG}/library`)
@@ -482,7 +486,8 @@ test('the admin creates a library page and sees it in the nav, the list, the sea
 
   await admin.goto(`/projects/${SLUG}`)
   const cards = admin.getByRole('region', { name: 'Items per space' })
-  await expect(cards.getByRole('listitem')).toHaveCount(4)
+  // memories, decisions, docs, library and skills
+  await expect(cards.getByRole('listitem')).toHaveCount(5)
   // the card's text runs together ("Library1activenever stale..."), so assert on the active-count line itself
   const libCard = cards
     .getByRole('listitem')
@@ -549,6 +554,302 @@ test('demoting a second admin to editor removes New for that user', async ({ bro
   await expect(admin2.getByRole('link', { name: `Graphics ${LIB_WORD} guide` })).toBeVisible()
   await expect(admin2.getByRole('link', { name: 'New page' })).toHaveCount(0)
   await admin2Context.close()
+})
+
+// ---------------------------------------------------------------- skills (ADR-0044) ----
+
+const SKILL_WORD = 'thimblewick'
+const OWN_SKILL = `review-${SKILL_WORD}`
+const REQUIRED_SKILL = `house-${SKILL_WORD}`
+const OPTIONAL_SKILL = `adr-${SKILL_WORD}`
+
+/** Fill the skill form (title, name, description, body) and save; returns the new handle. */
+async function createSkill(
+  page: Page,
+  base: string,
+  skill: { title: string; name: string; description: string; body: string; required?: boolean },
+): Promise<string> {
+  await page.goto(`${base}/skills`)
+  await page.getByRole('link', { name: 'New skill' }).first().click()
+  await page.getByLabel('Title').fill(skill.title)
+  await page.getByRole('textbox', { name: /^Name/ }).fill(skill.name)
+  await page.getByRole('textbox', { name: /^Description/ }).fill(skill.description)
+  if (skill.required) await page.getByRole('switch', { name: 'Required in every project' }).check()
+  await typeBody(page, skill.body)
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(page.getByRole('heading', { level: 1, name: skill.title })).toBeVisible()
+  const handle = decodeURIComponent(page.url().split('/i/')[1] ?? '')
+  expect(handle).toMatch(/^K\d+$/)
+  return handle
+}
+
+test('the admin writes a skill with a checked name and sees it in the nav, the list, the search and the dashboard', async () => {
+  await admin.goto(`/projects/${SLUG}`)
+  await admin.getByRole('navigation', { name: 'Project' }).getByRole('link', { name: 'Skills' }).click()
+  await expect(admin).toHaveURL(`/projects/${SLUG}/skills`)
+  await expect(admin.getByRole('heading', { level: 1, name: 'Skills' })).toBeVisible()
+
+  await admin.getByRole('link', { name: 'New skill' }).first().click()
+  await admin.getByLabel('Title').fill(`Review ${SKILL_WORD}`)
+  const name = admin.getByRole('textbox', { name: /^Name/ })
+  // the name follows the title until it is typed, and is checked by the agentskills.io rules as typed
+  await expect(name).toHaveValue(OWN_SKILL)
+  await name.fill('Review PRs')
+  await expect(admin.getByText('Only lower-case letters, digits and hyphens.')).toBeVisible()
+  await expect(admin.getByRole('button', { name: 'Save', exact: true })).toBeDisabled()
+  await name.fill(OWN_SKILL)
+  await admin
+    .getByRole('textbox', { name: /^Description/ })
+    .fill(`Review a ${SKILL_WORD} change. Use when asked to review one.`)
+  // a project's own skill is always active: no Required switch here
+  await expect(admin.getByRole('switch', { name: 'Required in every project' })).toHaveCount(0)
+  await typeBody(admin, `Read the ${SKILL_WORD} diff first.`)
+  await admin.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(admin.getByRole('heading', { level: 1, name: `Review ${SKILL_WORD}` })).toBeVisible()
+  expect(decodeURIComponent(admin.url().split('/i/')[1] ?? '')).toMatch(/^K\d+$/)
+  const meta = admin.getByRole('region', { name: 'Skill', exact: true })
+  await expect(meta.getByText(OWN_SKILL, { exact: true })).toBeVisible()
+  await expect(meta.getByText(`Review a ${SKILL_WORD} change. Use when asked to review one.`)).toBeVisible()
+  // no pin or verify on a skill
+  await expect(admin.getByRole('button', { name: 'Pin' })).toHaveCount(0)
+  await expect(admin.getByRole('button', { name: 'Verify' })).toHaveCount(0)
+
+  await admin.goto(`/projects/${SLUG}/skills`)
+  await expect(admin.getByRole('link', { name: `Review ${SKILL_WORD}` })).toBeVisible()
+
+  await admin.getByRole('searchbox', { name: 'Search this project' }).fill(SKILL_WORD)
+  await admin.keyboard.press('Enter')
+  const results = admin.getByRole('list', { name: 'Search results' })
+  await expect(results.getByRole('link', { name: `Review ${SKILL_WORD}` })).toBeVisible()
+
+  await admin.goto(`/projects/${SLUG}`)
+  const cards = admin.getByRole('region', { name: 'Items per space' })
+  const skillCard = cards
+    .getByRole('listitem')
+    .filter({ has: admin.getByRole('link', { name: 'Skills', exact: true }) })
+  await expect(skillCard.locator('p').first()).toHaveText(/^1\s*active$/)
+})
+
+test('a second skill with the same name is refused on the name field', async () => {
+  await admin.goto(`/projects/${SLUG}/skills/new`)
+  await admin.getByLabel('Title').fill(`Another ${SKILL_WORD} review`)
+  await admin.getByRole('textbox', { name: /^Name/ }).fill(OWN_SKILL)
+  await admin.getByRole('textbox', { name: /^Description/ }).fill('The same name again.')
+  await admin.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(admin.getByText(`A skill named "${OWN_SKILL}" already exists here.`)).toBeVisible()
+  // leave the editor without the unsaved-changes dialog getting in the way of the next test
+  await admin.getByRole('button', { name: 'Cancel' }).click()
+  await admin.getByRole('button', { name: 'Discard changes' }).click()
+  await expect(admin).toHaveURL(`/projects/${SLUG}/skills`)
+})
+
+test('an editor reads the skill but gets no New button', async () => {
+  // the Library editor flag was ticked for this user above; take it away again first
+  await admin.goto(`/projects/${SLUG}/members`)
+  const saved = admin.waitForResponse(
+    (r) => r.request().method() === 'PUT' && r.url().includes('/members/') && r.ok(),
+  )
+  await admin.getByLabel(`Library editor ${DEV.email}`).click()
+  await saved
+  await expect(admin.getByLabel(`Library editor ${DEV.email}`)).not.toBeChecked()
+
+  await dev.goto(`/projects/${SLUG}/skills`)
+  await expect(dev.getByRole('link', { name: `Review ${SKILL_WORD}` })).toBeVisible()
+  await expect(dev.getByRole('link', { name: 'New skill' })).toHaveCount(0)
+})
+
+test('shared skills: a required one is always on, an optional one is switched on by the project admin', async () => {
+  await createSkill(admin, '/shared', {
+    title: `House ${SKILL_WORD} style`,
+    name: REQUIRED_SKILL,
+    description: `How we write ${SKILL_WORD} text. Use for every text.`,
+    body: `Write ${SKILL_WORD} plainly.`,
+    required: true,
+  })
+  await expect(admin.getByText('required in every project')).toBeVisible()
+  await createSkill(admin, '/shared', {
+    title: `Write a ${SKILL_WORD} ADR`,
+    name: OPTIONAL_SKILL,
+    description: `Record a ${SKILL_WORD} decision. Use when a decision is made.`,
+    body: `Use the ${SKILL_WORD} ADR template.`,
+  })
+  await expect(admin.getByText('optional · projects switch it on')).toBeVisible()
+
+  // the shared list says which is which
+  await admin.goto('/shared/skills')
+  const sharedRow = (title: string) =>
+    admin.getByRole('row').filter({ has: admin.getByRole('link', { name: title }) })
+  await expect(sharedRow(`House ${SKILL_WORD} style`).getByText('required', { exact: true })).toBeVisible()
+  await expect(sharedRow(`Write a ${SKILL_WORD} ADR`).getByText('optional', { exact: true })).toBeVisible()
+
+  // the project's Skills page: required is on and locked, optional is off until the admin flips it
+  await admin.goto(`/projects/${SLUG}/skills`)
+  const panel = admin.getByRole('region', { name: 'Shared skills' })
+  const required = panel.getByRole('switch', { name: `Use ${REQUIRED_SKILL} in this project` })
+  await expect(required).toBeChecked()
+  await expect(required).toBeDisabled()
+  const optional = panel.getByRole('switch', { name: `Use ${OPTIONAL_SKILL} in this project` })
+  await expect(optional).not.toBeChecked()
+  const patched = admin.waitForResponse(
+    (r) => r.request().method() === 'PATCH' && r.url().endsWith(`/projects/${SLUG}`) && r.ok(),
+  )
+  // a click, not check(): the switch shows the stored state, which follows once the PATCH answered
+  await optional.click()
+  await patched
+  await expect(optional).toBeChecked()
+  await admin.reload()
+  await expect(admin.getByRole('switch', { name: `Use ${OPTIONAL_SKILL} in this project` })).toBeChecked()
+
+  // an editor sees the same state but cannot change it
+  await dev.goto(`/projects/${SLUG}/skills`)
+  const devOptional = dev.getByRole('switch', { name: `Use ${OPTIONAL_SKILL} in this project` })
+  await expect(devOptional).toBeChecked()
+  await expect(devOptional).toBeDisabled()
+  await expect(dev.getByRole('switch', { name: `Use ${REQUIRED_SKILL} in this project` })).toBeDisabled()
+})
+
+test('a project skill with the name of a shared one replaces it, and the page says so', async () => {
+  const own = await createSkill(admin, `/projects/${SLUG}`, {
+    title: `Our own ${SKILL_WORD} ADR`,
+    name: OPTIONAL_SKILL,
+    description: `This project's way to record a ${SKILL_WORD} decision.`,
+    body: 'Ours.',
+  })
+  await admin.goto(`/projects/${SLUG}/skills`)
+  const panel = admin.getByRole('region', { name: 'Shared skills' })
+  const row = panel.getByRole('listitem').filter({ hasText: OPTIONAL_SKILL })
+  await expect(row.getByText(/has the same name and replaces it/)).toBeVisible()
+  await expect(row.getByRole('link', { name: own, exact: true })).toHaveAttribute(
+    'href',
+    `/projects/${SLUG}/i/${own}`,
+  )
+})
+
+// ---------------------------------------------------------------- 0.9 live agent sessions ----
+
+const LIVE_SESSION = 'e2e-live-session-1'
+
+/** One event of the CLI reporter, sent as the CLI sends it: bearer token, one JSON event per request. */
+async function reportLive(event: string, extra: Record<string, unknown> = {}) {
+  return admin.request.post(`/p/${SLUG}/api/live`, {
+    headers: { authorization: `Bearer ${laptopToken}` },
+    data: {
+      v: 1,
+      session_id: LIVE_SESSION,
+      event,
+      ts: Date.now(),
+      client: 'claude-code',
+      detail: true,
+      ...extra,
+    },
+  })
+}
+
+test('a session reported through the bearer API shows on the Live page, ends, and stops when switched off', async () => {
+  expect(laptopToken).toMatch(/^spr_/)
+  await admin.goto(`/projects/${SLUG}/live`)
+  await expect(admin.getByRole('heading', { level: 1, name: 'Live' })).toBeVisible()
+  await expect(admin.getByText('No agent is running')).toBeVisible()
+
+  // a model name as long as the server stores (a cloud inference profile): the card must still fit a phone
+  const MODEL = 'arn:aws:bedrock:eu-central-1:123456789012:inference-profile/eu.claude-e2e-model1'
+  expect(MODEL).toHaveLength(80)
+  const base = { model: MODEL, effort: 'high' }
+  for (const [event, extra] of [
+    ['session_start', { title: 'Jitter for retries' }],
+    [
+      'prompt',
+      { prompt: 'make the retries use jitter', skills: [{ name: 'spoor:house-rules', by: 'user' }] },
+    ],
+    ['tool', { tool: { name: 'mcp__spoor__spoor_search' } }],
+    ['tool', { tool: { name: 'Skill', target: 'simplify' }, skills: [{ name: 'simplify', by: 'model' }] }],
+    ['tool', { tool: { name: 'Bash', target: 'Run the tests' } }],
+    ['tool', { tool: { name: 'Grep', target: 'jitter' }, agent: { id: 'agent-1', type: 'Explore' } }],
+  ] as const) {
+    expect((await reportLive(event, { ...base, ...extra })).status(), event).toBe(204)
+  }
+
+  // the page polls every 5 s: the card appears without a reload
+  const running = admin.getByRole('list', { name: 'Running now' })
+  const card = running.getByRole('listitem').filter({ has: admin.getByRole('heading', { name: ADMIN.name }) })
+  await expect(card).toBeVisible({ timeout: 15_000 })
+  await expect(card.getByText('Working')).toBeVisible()
+  await expect(card).toContainText('token laptop, claude-code')
+  await expect(card.getByTitle(MODEL)).toBeVisible()
+  await expect(card).toContainText('effort high')
+  await expect(card).toContainText('Jitter for retries')
+  await expect(card).toContainText('make the retries use jitter')
+  await expect(card).toContainText('Now: Bash Run the tests')
+  await expect(card.getByRole('list', { name: 'Subagents' })).toContainText('Explore: Grep jitter')
+  await expect(card.getByText('Spoor calls').locator('xpath=following-sibling::dd')).toHaveText('1')
+  await expect(card.getByText('Skills used').locator('xpath=following-sibling::dd')).toContainText(
+    '1 from Spoor / 1 other',
+  )
+  await expect(admin.getByText('1 session · 1 working · 1 subagent')).toBeVisible()
+
+  // a phone-wide window: nothing overflows
+  await admin.setViewportSize({ width: 375, height: 800 })
+  try {
+    await expect(card).toBeVisible()
+    const fits = await admin.evaluate(
+      () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+    )
+    expect(fits).toBe(true)
+    const [badge, box] = await Promise.all([card.getByTitle(MODEL).boundingBox(), card.boundingBox()])
+    expect((badge?.x ?? 0) + (badge?.width ?? 0)).toBeLessThanOrEqual((box?.x ?? 0) + (box?.width ?? 0))
+  } finally {
+    await admin.setViewportSize({ width: 1280, height: 720 })
+  }
+
+  // the dashboard counts it and links back
+  await admin.goto(`/projects/${SLUG}`)
+  const tile = admin.getByLabel('Project numbers').locator('div').filter({ hasText: 'Agents live now' })
+  await expect(tile).toContainText('1')
+  await expect(tile).toContainText('1 working')
+  await tile.getByRole('link', { name: 'Agents live now' }).click()
+  await expect(admin).toHaveURL(new RegExp(`/projects/${SLUG}/live$`))
+
+  // the turn ends: waiting for input; the session ends: it moves to "Last finished"
+  expect((await reportLive('agent_stop', { agent: { id: 'agent-1' } })).status()).toBe(204)
+  expect((await reportLive('turn_end', base)).status()).toBe(204)
+  await expect(card.getByText('Waiting for input.')).toBeVisible({ timeout: 15_000 })
+  await expect(card.getByText('Turns').locator('xpath=following-sibling::dd')).toHaveText('1')
+  expect((await reportLive('session_end')).status()).toBe(204)
+  const finished = admin.getByRole('list', { name: 'Last finished' })
+  await expect(finished.getByRole('heading', { name: ADMIN.name })).toBeVisible({ timeout: 15_000 })
+  await expect(finished.getByText('Ended', { exact: true })).toBeVisible()
+  await expect(admin.getByText('No agent is running')).toBeVisible()
+
+  // a member who is not an admin sees the page too
+  await dev.goto(`/projects/${SLUG}`)
+  await dev.getByRole('navigation', { name: 'Project' }).getByRole('link', { name: 'Live' }).click()
+  await expect(dev.getByRole('list', { name: 'Last finished' })).toContainText('Jitter for retries')
+
+  // switched off in the settings: the page says so, the stored session is gone, a report is refused
+  await admin.goto(`/projects/${SLUG}/settings`)
+  await admin.getByLabel('Agents report what they are doing').uncheck()
+  await admin.getByRole('button', { name: 'Save live sessions' }).click()
+  await expect(admin.getByText('Live sessions settings saved.')).toBeVisible()
+  // the dashboard shows no count for what is not reported (reached without a reload: the save refreshed it)
+  await admin.getByRole('navigation', { name: 'Project' }).getByRole('link', { name: 'Dashboard' }).click()
+  await expect(admin.getByRole('heading', { name: 'Status' })).toBeVisible()
+  await expect(admin.getByText('Agents live now')).toHaveCount(0)
+  const refused = await reportLive('session_start')
+  expect(refused.status()).toBe(403)
+  expect((await refused.json()).error).toBe('live_disabled')
+  await admin.goto(`/projects/${SLUG}/live`)
+  await expect(admin.getByText('Live reporting is switched off for this project.')).toBeVisible()
+  await expect(dev.getByText('A project admin can switch it on in Settings.')).toBeVisible({
+    timeout: 15_000,
+  })
+  const stored = await sql('SELECT count(*)::int AS n FROM live_sessions')
+  expect(stored.rows[0]?.n).toBe(0)
+
+  // and on again, as the other projects have it
+  await admin.getByRole('main').getByRole('link', { name: 'Settings' }).click()
+  await admin.getByLabel('Agents report what they are doing').check()
+  await admin.getByRole('button', { name: 'Save live sessions' }).click()
+  await expect(admin.getByText('Live sessions settings saved.')).toBeVisible()
 })
 
 // ---------------------------------------------------------------- 0.8 backups (ADR-0038, ADR-0041) ----

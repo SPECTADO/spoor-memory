@@ -1,6 +1,7 @@
 /**
- * The three Claude Code hooks (cli-and-hooks.md section 5): SessionStart digest injection, the Stop nag plus the
- * detached drafting run, and PostToolUse push on change. Callers wrap them in `runHook` (always exit 0).
+ * The Claude Code hooks that print for the agent (cli-and-hooks.md section 5): SessionStart digest injection, the
+ * Stop nag plus the detached drafting run, PostToolUse push on change and UserPromptSubmit prompt recall. Callers
+ * wrap them in `runHook` (always exit 0). SessionStart and Stop also send their live-session event (cmd/live.ts).
  */
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
@@ -10,6 +11,7 @@ import {
   currentAgentsBlock,
   isReleaseVersion,
   LATEST_VERSION_HEADER,
+  LIVE_HEADER,
   MEMORY_MODE_HEADER,
   MEMORY_RULE,
   SERVER_VERSION_HEADER,
@@ -53,6 +55,7 @@ import type { Deadline } from '../runtime.js'
 import { addPending, type Drafted, readState, type State, updateState } from '../state.js'
 import { padAdr } from '../writeback.js'
 import { contextQuery, latestLines } from './info.js'
+import { applyLiveHeader, reportInProcess } from './live.js'
 
 export const SESSION_START_DEADLINE_MS = 7000
 export const STOP_DEADLINE_MS = 6000
@@ -83,8 +86,8 @@ export function sessionKey(id: string | undefined): string | undefined {
 
 const sessionDir = (ctx: Ctx) => join(spoorDir(ctx.root), 'session')
 
-/** Handles at the start of digest and recall lines: `m12`, `d3~`, `L2`, `ADR-0007`, `S:m4`. */
-const HANDLE_LINE_RE = /^((?:S:)?(?:[mdL]\d+|ADR-\d+))~?(?= )/gm
+/** Handles at the start of digest and recall lines: `m12`, `d3~`, `L2`, `K5`, `ADR-0007`, `S:m4`. */
+const HANDLE_LINE_RE = /^((?:S:)?(?:[mdLK]\d+|ADR-\d+))~?(?= )/gm
 /** At most this many handles are remembered per session (and sent as `exclude`). */
 const SHOWN_MAX = 300
 
@@ -261,6 +264,8 @@ function sessionNotice(
 /** Section 5.1. Returns what goes to stdout (plain text). */
 export async function sessionStart(ctx: Ctx, input: HookInput, deadline: Deadline): Promise<string> {
   const source = str(input.source) ?? 'startup'
+  // the live-session event goes out next to everything below (also for a resumed session); it prints nothing
+  reportInProcess(ctx, 'session_start', input)
   if (ctx.optedOut) {
     if (!oncePerDay(ctx.root, 'opt-out', ctx.rt.now())) return ''
     const url = installUrl(ctx)
@@ -316,6 +321,9 @@ export async function sessionStart(ctx: Ctx, input: HookInput, deadline: Deadlin
       agents = agentsLines(ctx, r.headers?.get(MEMORY_MODE_HEADER) !== 'shared')
       version = versionLines(VERSION, r.headers?.get(SERVER_VERSION_HEADER))
       update = latestLines(r.headers?.get(SERVER_VERSION_HEADER), r.headers?.get(LATEST_VERSION_HEADER))
+      // `live.enabled` of the project: off pauses the reporter for an hour, on ends a pause (older servers: no header)
+      // (a pause that held this session's start back is over: send it now)
+      if (applyLiveHeader(ctx, r.headers?.get(LIVE_HEADER))) reportInProcess(ctx, 'session_start', input)
       if (update.length > 0 && !oncePerDay(ctx.root, 'update', ctx.rt.now())) update = []
       const text = typeof r.body === 'string' ? r.body : JSON.stringify(r.body)
       main = text.endsWith('\n') ? text.slice(0, -1) : text
@@ -429,6 +437,8 @@ export function readOnlyLogin(ctx: Ctx): boolean {
 }
 
 export async function stop(ctx: Ctx, input: HookInput, deadline: Deadline): Promise<string> {
+  // the turn ended: the live-session event, also for a read-only login (which gets no nag and no drafting)
+  reportInProcess(ctx, 'turn_end', input)
   if (ctx.optedOut || authProblem(ctx) || readOnlyLogin(ctx)) return ''
   const sid = str(input.session_id)
   const key = sessionKey(sid)

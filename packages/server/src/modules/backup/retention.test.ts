@@ -209,6 +209,18 @@ describe('planRetention', () => {
       'pre_restore_recent',
     ])
   })
+
+  it('a pre-update bundle is kept 14 days like a pre-restore one, then pruned', () => {
+    const now = at('2026-11-26T03:01:00Z')
+    const young = bundle('2026-11-13T10:00:00Z', 'pre-update')
+    const old = bundle('2026-11-11T10:00:00Z', 'pre-update')
+    const oldPinned = bundle('2026-10-01T10:00:00Z', 'pre-update', { pinned: true })
+    const auto = bundle('2026-11-26T03:00:05Z')
+    const plan = planRetention([young, old, oldPinned, auto], DEFAULT_TIERS, now)
+    expect(plan.keep.get(young.id)).toEqual(['pre_update_recent'])
+    expect(plan.keep.get(oldPinned.id)).toEqual(['pinned'])
+    expect(plan.delete).toEqual([old.id])
+  })
 })
 
 describe('schedule', () => {

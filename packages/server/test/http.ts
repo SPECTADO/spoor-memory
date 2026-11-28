@@ -8,7 +8,9 @@ import { type Config, loadConfig } from '../src/config.js'
 import type { Db } from '../src/lib/db.js'
 import type { BackupServiceOptions } from '../src/modules/backup/index.js'
 import type { DeviceServiceOptions } from '../src/modules/device/index.js'
+import type { LiveServiceOptions } from '../src/modules/live/index.js'
 import type { ExportTaskOptions } from '../src/modules/transfer/index.js'
+import type { UpdateServiceOptions } from '../src/modules/update/index.js'
 import type { Ports } from '../src/ports.js'
 import { newReadyState } from '../src/types.js'
 import { testDb } from './db.js'
@@ -41,6 +43,10 @@ export interface TestAppOptions {
   backup?: BackupServiceOptions
   /** Export task overrides (an exports dir, short heartbeats and retries, `autoRun: false`). */
   exports?: ExportTaskOptions
+  /** Live-session overrides (a clock, a lower event budget). */
+  live?: LiveServiceOptions
+  /** One-click update overrides (this server's version, short polls and timeouts). */
+  update?: UpdateServiceOptions
 }
 
 export function testApp(opts: TestAppOptions = {}) {
@@ -51,10 +57,17 @@ export function testApp(opts: TestAppOptions = {}) {
   const logger = pino({ level: 'silent' })
   const modules = createAppModules(
     { config, logger, db: opts.db ?? testDb(), ports },
-    { device: opts.device, installVersion: opts.version, backup: opts.backup, exports: opts.exports },
+    {
+      device: opts.device,
+      installVersion: opts.version,
+      backup: opts.backup,
+      exports: opts.exports,
+      live: opts.live,
+      update: opts.update,
+    },
   )
   const app = createApp({ config, logger, state, ports, modules })
-  return { app, config, ports, modules }
+  return { app, config, ports, modules, state }
 }
 
 type App = ReturnType<typeof testApp>['app']

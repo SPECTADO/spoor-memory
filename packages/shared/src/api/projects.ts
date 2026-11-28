@@ -50,7 +50,7 @@ export interface ProjectListItem {
   /** Effective role: `admin` for an instance admin without a membership. */
   role: ProjectRole
   /** Items that are not archived, per space. */
-  counts: { memories: number; decisions: number; docs: number; library: number }
+  counts: { memories: number; decisions: number; docs: number; library: number; skills: number }
   /** Sum of the review-queue sections (cleanup-and-jobs.md section 6). */
   review_total: number
 }
@@ -68,6 +68,9 @@ export interface ProjectJson {
     dedupe: { threshold: number; related_min_cos: number; refuse_threshold: number | null }
     embedding: { provider: string }
     memory: { exclusive: boolean }
+    skills: { optional: string[] }
+    /** Live agent sessions (0.9). Optional: a server before 0.9 leaves it out; read a missing one as on. */
+    live?: { enabled: boolean }
   }
   /**
    * Effective role. Projects: the membership role, `admin` for an instance admin. `_shared`: `admin` for an
@@ -75,8 +78,9 @@ export interface ProjectJson {
    */
   role: ProjectRole
   /**
-   * The caller may create, edit, archive and restore library pages here (`library.write`): project admins,
-   * instance admins and library editors; on `_shared`, shared writers. The SPA gates on this, never on role.
+   * The caller may create, edit, archive and restore library pages and skills here (`library.write`): project
+   * admins, instance admins and library editors; on `_shared`, shared writers. The SPA gates on this, never on
+   * role.
    */
   can_edit_library: boolean
   embedding: { model: string; target: string | null; remaining: number }
@@ -116,6 +120,7 @@ export interface DashboardResponse {
     decisions: LifecycleCounts
     docs: LifecycleCounts
     library: LifecycleCounts
+    skills: LifecycleCounts
   }
   /** The review-queue counts (the same numbers as `GET …/review`). */
   review: Record<ReviewSection, number>
@@ -136,6 +141,13 @@ export interface DashboardResponse {
    * (`requests.read`, ADR-0018): the server leaves the field out for other members and on `_shared`.
    */
   activity?: DashboardRequestJson[]
+  /**
+   * Live agent sessions of the project right now (working, quiet or idle) and how many of them are working.
+   * Optional: left out by older servers, on `_shared`, and while `live.enabled` is off (nothing is reported
+   * then, so there is no number to show).
+   */
+  live_sessions?: number
+  live_working?: number
 }
 
 /** How many request rows `activity` carries. */
@@ -311,4 +323,38 @@ export interface AuditRowJson {
   item_id: string | null
   summary: string
   data: Record<string, unknown>
+}
+
+// ---- skills (ADR-0044) -----------------------------------------------------------------------------------
+
+/**
+ * One live skill a project can see: its own, or one of `_shared`. `active` is what agents of the project are
+ * given: every own skill, a required shared skill, and an optional shared skill the project switched on,
+ * unless an own skill carries the same name (`hidden_by`).
+ */
+export interface SkillCatalogEntry {
+  item: ItemSummary
+  name: string
+  description: string
+  origin: 'project' | 'shared'
+  /** Shared skills only (always false for an own skill): active in every project. */
+  required: boolean
+  /** Shared optional skills only: the name is in the project's `skills.optional` setting. */
+  enabled: boolean
+  active: boolean
+  /** A shared skill only: the handle of the project's own skill with the same name, which replaces it. */
+  hidden_by: string | null
+}
+
+/**
+ * `GET /api/v1/projects/:slug/skills`: own skills first, then shared ones, each by name. On `_shared` only its
+ * own skills, with their `required` flag. A project admin changes the opt-in with
+ * `PATCH /api/v1/projects/:slug` and `settings.skills.optional` (the whole list).
+ */
+export interface SkillsResponse {
+  skills: SkillCatalogEntry[]
+  /** The stored `skills.optional` names, including ones no live shared skill carries (inert). */
+  optional: string[]
+  /** The caller may change `skills.optional` (`project.settings`). */
+  can_configure: boolean
 }

@@ -1,10 +1,15 @@
+import { skillNameSchema } from '@spoor/shared'
 import { describe, expect, it } from 'vitest'
 import {
   createBody,
   emptyValues,
+  fieldOfIssue,
   isChanged,
   parseAnchors,
   patchBody,
+  skillDescriptionProblem,
+  skillNameFromTitle,
+  skillNameProblem,
   validate,
   valuesFromItem,
 } from './editorModel'
@@ -124,5 +129,142 @@ describe('request bodies', () => {
       status: 'proposed',
       adr_number: 7,
     })
+  })
+})
+
+describe('skill editor model', () => {
+  const skill = (extra: Record<string, unknown> = {}) =>
+    itemFixture({
+      space: 'skills',
+      handle: 'K3',
+      type: null,
+      confidence: null,
+      extra: { name: 'review-pr', description: 'Review a pull request.', ...extra },
+    })
+
+  it('validates the name by the agentskills.io rules and says which one broke', () => {
+    expect(skillNameProblem('review-pr')).toBeNull()
+    expect(skillNameProblem('a')).toBeNull()
+    expect(skillNameProblem('x'.repeat(64))).toBeNull()
+    expect(skillNameProblem('')).toBe('A name is required.')
+    expect(skillNameProblem('x'.repeat(65))).toBe('At most 64 characters.')
+    expect(skillNameProblem('Review PR')).toBe('Only lower-case letters, digits and hyphens.')
+    expect(skillNameProblem('review_pr')).toBe('Only lower-case letters, digits and hyphens.')
+    expect(skillNameProblem('-review')).toBe('It cannot start or end with a hyphen.')
+    expect(skillNameProblem('review-')).toBe('It cannot start or end with a hyphen.')
+    expect(skillNameProblem('review--pr')).toBe('No two hyphens in a row.')
+  })
+
+  it('agrees with the shared validator on every name', () => {
+    for (const name of ['review-pr', 'a1', '', '-a', 'a-', 'a--b', 'A', 'a b', 'é', 'x'.repeat(65), '1-2-3'])
+      expect(skillNameProblem(name) === null).toBe(skillNameSchema.safeParse(name).success)
+  })
+
+  it('wants a description of 1 to 1024 characters', () => {
+    expect(skillDescriptionProblem('Does a thing.')).toBeNull()
+    expect(skillDescriptionProblem('   ')).toBe('A description is required.')
+    expect(skillDescriptionProblem('x'.repeat(1024))).toBeNull()
+    expect(skillDescriptionProblem('x'.repeat(1025))).toBe('At most 1,024 characters.')
+    // code points, like the server counts
+    expect(skillDescriptionProblem('🙂'.repeat(1024))).toBeNull()
+  })
+
+  it('checks name and description for skills only', () => {
+    const v = emptyValues({ title: 'Review a PR' })
+    expect(validate(v, 'skills', 'create')).toEqual({
+      name: 'A name is required.',
+      description: 'A description is required.',
+    })
+    expect(validate(v, 'library', 'create')).toEqual({})
+    expect(
+      validate({ ...v, name: 'review-pr', description: 'Review a pull request.' }, 'skills', 'create'),
+    ).toEqual({})
+  })
+
+  it('proposes a name from the title', () => {
+    expect(skillNameFromTitle('Review a PR')).toBe('review-a-pr')
+    expect(skillNameFromTitle('  ')).toBe('')
+    const long = skillNameFromTitle('word '.repeat(30))
+    expect(long.length).toBeLessThanOrEqual(64)
+    expect(skillNameProblem(long)).toBeNull()
+  })
+
+  it('create sends the keys in extra: required only in the shared space, never the duplicate flag', () => {
+    const v = emptyValues({
+      title: 'Review a PR',
+      body: 'Steps.',
+      name: 'review-pr',
+      description: 'Review a pull request.',
+      required: true,
+      allow_duplicate: true,
+    })
+    expect(createBody(v, 'skills')).toEqual({
+      title: 'Review a PR',
+      body: 'Steps.',
+      extra: { name: 'review-pr', description: 'Review a pull request.' },
+    })
+    expect(createBody(v, 'skills', { shared: true }).extra).toEqual({
+      name: 'review-pr',
+      description: 'Review a pull request.',
+      required: true,
+    })
+    expect(createBody({ ...v, required: false }, 'skills', { shared: true }).extra).toMatchObject({
+      required: false,
+    })
+  })
+
+  it('reads the keys of a stored skill', () => {
+    expect(valuesFromItem(skill({ required: true }))).toMatchObject({
+      name: 'review-pr',
+      description: 'Review a pull request.',
+      required: true,
+    })
+    expect(valuesFromItem(skill()).required).toBe(false)
+  })
+
+  it('PATCH sends the whole extra set when a key changed, keeping the other keys', () => {
+    const item = skill({ license: 'MIT' })
+    const base = valuesFromItem(item)
+    expect(patchBody({ ...base, title: 'New' }, base, 3, 'skills', { extra: item.extra })).toEqual({
+      revision: 3,
+      title: 'New',
+    })
+    expect(patchBody({ ...base, name: 'review-prs' }, base, 3, 'skills', { extra: item.extra })).toEqual({
+      revision: 3,
+      extra: { name: 'review-prs', description: 'Review a pull request.', license: 'MIT' },
+    })
+    expect(isChanged({ ...base, description: 'Other.' }, base)).toBe(true)
+  })
+
+  it('PATCH sends required for a shared skill only, and drops a stray key on a project skill', () => {
+    const item = skill({ required: false })
+    const base = valuesFromItem(item)
+    expect(
+      patchBody({ ...base, required: true }, base, 3, 'skills', { shared: true, extra: item.extra }).extra,
+    ).toEqual({ name: 'review-pr', description: 'Review a pull request.', required: true })
+    // a project's own skill: the switch is not shown, and a stored `required` is not sent back
+    const imported = skill({ required: true })
+    const b = valuesFromItem(imported)
+    expect(
+      patchBody({ ...b, description: 'Other.' }, b, 3, 'skills', { extra: imported.extra }).extra,
+    ).toEqual({ name: 'review-pr', description: 'Other.' })
+    expect(patchBody({ ...b, required: false }, b, 3, 'skills', { extra: imported.extra })).toEqual({
+      revision: 3,
+    })
+  })
+
+  it('"save my version over rN" lays only the changed keys over the newer extras', () => {
+    const base = valuesFromItem(skill())
+    const theirs = { name: 'review-pull-request', description: 'Review a pull request.', required: true }
+    expect(
+      patchBody({ ...base, description: 'Mine.' }, base, 7, 'skills', { shared: true, extra: theirs }).extra,
+    ).toEqual({ name: 'review-pull-request', description: 'Mine.', required: true })
+  })
+
+  it('maps a server issue on extra.name to the name field', () => {
+    expect(fieldOfIssue('extra.name')).toBe('name')
+    expect(fieldOfIssue('extra.description')).toBe('description')
+    expect(fieldOfIssue('extra.license')).toBeNull()
+    expect(fieldOfIssue('tags.2')).toBe('tags')
   })
 })

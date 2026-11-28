@@ -240,7 +240,10 @@ LE member with the `library_editor` flag · U any logged-in user · ST service t
 | export / import shared space | IA | — | — |
 | job status, re-embed progress | IA (all), PA (own project) | — | — |
 | agent request log (ADR-0018; never `_shared`) | IA, PA | — | — |
+| live agent sessions: read (`live.read`, 0.9; never `_shared`) | IA, PA, E, V | — | — |
+| live agent sessions: report an event (`POST /p/:slug/api/live`; no matrix action) | — | any valid project token, read-only ones included | — |
 | backups: status, schedule, back up now, pin, verify, delete; full restore; projects from a backup (restore as copy or overwrite, Markdown zip) (`backups.manage`, 0.8, ADR-0038 to ADR-0041) | IA | — | — |
+| one-click update: see whether it is possible, start it, read the run (`/api/v1/status/update*`, 0.9, §15; no matrix action: the instance-admin guard of the status routes) | IA | — | — |
 | Markdown zip export tasks of a live project: create, list (`project.transfer`, ADR-0041) | PA, IA (`_shared`: IA) | — | — |
 | one export task: read, cancel, download | the requester while they still have `project.transfer` (a backup source: IA only), IA (anyone else: 404; the runner re-checks the requester before it reads) | — | — |
 
@@ -273,9 +276,13 @@ Rules:
   `user.update` (`data.fields`), `user.delete`, `user.password_change`, `user.password_reset`, `invite.create`,
   `invite.revoke`. Logins and logouts are not audited.
 
-## 8. Human-only spaces (shared and library)
+## 8. Human-only spaces (shared, library and skills)
 
-Two spaces are written only by a logged-in human in the web UI: `_shared` (ADR-0005) and each project's `library` (ADR-0014). They
+Three are written only by a logged-in human in the web UI: `_shared` (ADR-0005), each project's `library` (ADR-0014) and, since 0.9, each
+project's `skills` (ADR-0044). Skills share the library's zone, right (`library.write`: IA, PA, LE; on `_shared` IA, SE) and error names, with no
+membership flag of their own; wherever this section and §7 say "library page", the same holds for a skill (`HUMAN_ONLY_SPACES` in
+`@spoor/shared` is the one list). The opt-in to an optional shared skill (`settings.skills.optional`) is a project setting and needs
+`settings.manage` (PA, IA), not the library right. Every role, viewer and read-only token included, reads skills. They
 follow one rule, `humanOnlyZone(kind, space)` in `modules/items/writes.ts`, applied by `assertWritable(caller, space?)`:
 - **Space unknown** (entry-level calls before the item is resolved): only the shared check runs, as before.
 - **Space known** (write-mode resolution, create, `insertNew`, edge removal): zone `shared` needs a web caller with a user and IA or
@@ -378,7 +385,10 @@ follow one rule, `humanOnlyZone(kind, space)` in `modules/items/writes.ts`, appl
 ## 11. Rate limiting: explicitly out of scope (BRIEF.md)
 
 There is no request-rate limiting in the MVP, and that is deliberate; put a reverse proxy in front
-when exposing the instance to the internet. The bounded resources below are not rate limits:
+when exposing the instance to the internet. The one exception (0.9) is the event budget of the live-session
+endpoint, 600 events per minute and token, answered 429 `rate_limited` (§14): that endpoint is called on every tool
+call of every agent, so one runaway client must not be able to fill the table. The bounded resources below are not
+rate limits:
 - concurrent password hashes (2);
 - device-code lookup misses per user;
 - live device codes instance-wide (10,000, oldest pending evicted first);
@@ -390,7 +400,7 @@ when exposing the instance to the internet. The bounded resources below are not 
 
 | secret | where it lives | never |
 |---|---|---|
-| `DATABASE_URL`, `SPOOR_ADMIN_PASSWORD`, `SPOOR_OPENAI_API_KEY`, `SPOOR_VOYAGE_API_KEY` | env or `<NAME>_FILE` (Docker secrets); `.env` is gitignored, `.env.example` holds placeholders | logged, returned by any API, written to the DB or to project settings |
+| `DATABASE_URL`, `SPOOR_ADMIN_PASSWORD`, `SPOOR_OPENAI_API_KEY`, `SPOOR_VOYAGE_API_KEY`, `SPOOR_UPDATER_SECRET` (0.9, §15) | env or `<NAME>_FILE` (Docker secrets); `.env` is gitignored, `.env.example` holds placeholders | logged, returned by any API, written to the DB or to project settings |
 | user/service tokens, invite tokens, device codes, session ids | client side only; DB holds `sha256` | logged (pino `redact`: `req.headers.authorization`, `req.headers.cookie`, `*.password`, `*.token`, `*.access_token`, `*.device_code`) |
 | `SPOOR_TOKEN` on dev machines | `.claude/settings.local.json` `env`; `spoor login` appends the file to the repo `.gitignore` and refuses to write when the file is already tracked by git | in `.mcp.json`, hooks or install.md, which only reference `${SPOOR_TOKEN}`; the CLI never sends it to an origin other than the `SPOOR_URL` stored next to it. Claude Code sends it to whatever URL the committed `.mcp.json` names, so the committed `.mcp.json` and hook commands are trusted inputs (review them like code): `spoor status` and SessionStart warn when `mcpServers.spoor.url` is not `<SPOOR_URL>/p/<slug>/mcp`, and `spoor init` renders those blocks itself instead of copying them from the server (review-log-phase5 S4, S8) |
 
@@ -423,10 +433,120 @@ in the threat model:
   writes text that lands in every agent's digest, so grant the flag as deliberately as editor. Agents cannot change, redirect or contradict a page:
   writes are refused, links into a page are limited to `refines`, `supports`, `depends_on` and wikilinks, and a library link
   cannot be captured by a later same-slug item.
+- **Skills** (ADR-0044). A project's active skills are, with library pages, the only content agents are told to follow: the server
+  instructions, the digest's Skills header and `spoor_get` say so, and still never as a licence to run commands unconfirmed. The same
+  care applies to the right as to the library flag: whoever may write skills writes instructions for every agent of the project, and a
+  shared writer who marks a skill required writes them for every project. An optional shared skill reaches a project only after its
+  admin switched it on, and `spoor_get` marks a skill that is not active in the project as reference only. Over the MCP skills
+  extension the client checks each file against the sha256 digest and size the server publishes, so a host can bind its approval to
+  one version of a skill.
+- **MCP endpoint, browser requests** (0.9, mcp.md §1). A request to `/p/:slug/mcp` that carries an `Origin` header must come from the
+  host of `SPOOR_PUBLIC_URL` or a loopback one, and have addressed such a host; otherwise 403 before the token is read (the
+  specification's DNS-rebinding rule). Requests without `Origin` (agents, CLIs) are not judged by it; the bearer token is checked on
+  every request in both protocol eras.
 - **Shape.** Titles stay single-line (CHECK) and have control and bidi characters stripped on write, like
   tags and client names (data-model.md §0), so a title cannot fake extra digest lines or hide text.
+
+## 14. Live-session telemetry (0.9)
+
+The Live page shows what agent sessions do right now (cli-and-hooks.md §5.5, api.md §7.4). It is the one place where
+Spoor receives something the agent did not decide to write, so what leaves the developer's machine is fixed and small.
+
+- **What is sent.** Per event: the session id, the client name, the model id, the effort level, the session title (80
+  characters), the first 160 characters of a prompt, a tool name with a short target (120 characters), skill names, and
+  for a subagent its id and type. The server adds who sent it from the token: user, token id and token name.
+- **What is never sent.** Full prompts, tool output, file contents, full Bash command lines (only the tool call's
+  `description`, else the command's first word), URLs beyond the host, paths beyond the last three segments of the
+  repo-relative path (outside the repo only the file name), subagent descriptions and prompts, and transcript text
+  (the transcript's tail is read locally for the model id only).
+- **Filtering happens in the CLI**, before the request: Spoor tokens, other long opaque words (32 or more
+  characters holding letters and digits), base64-like runs of 40 or more characters (cloud secret keys) and the
+  `user:password` of a URL become `[secret]` in the prompt, the title and every target; a prompt that starts with `<`
+  sends no excerpt; a typed `/command` sends its name and never its arguments; leading `VAR=value` assignments of a
+  command line are skipped, quoted values included, and a command line that is not understood gives no target. Only
+  the fact that a session waits for the user is taken from a notification, never its text. Masking is by shape and
+  not a guarantee: a short or wordlike secret typed into a prompt's first 160 characters or into a Bash `description`
+  is not recognised, and every project member, viewers included, can read it on the Live page.
+- **Truncation happens twice.** The CLI cuts every field to its limit; the server validates the same limits with a
+  strict schema (unknown keys and a body over 4 KB are refused), strips control characters and malformed Unicode and cuts again, so a client
+  other than the CLI cannot store more than the CLI would send.
+- **Who may write.** Any valid project token, read-only ones included: reporting is not a memory write. A row belongs to
+  its owner (`u:<user id>`, or `t:<token id>` for a service token), so a token cannot change or end the session of
+  another person, whatever session id it sends. It can report sessions of its own that do not exist; the bounds are 600
+  events per minute and token, and 20 live sessions per owner and project (a further one is ignored).
+- **Who may read.** Every member of the project (`live.read`, §7), viewers included: teammates see the start of each
+  other's prompts. The shared space has no Live page.
+- **The off switch.** The project setting `live.enabled` (default on; project admins) turns it off: the endpoint then
+  answers 403 `live_disabled` and writes nothing, the rows stored so far are deleted in the same transaction as the
+  setting, and each CLI stops sending for an hour at a time (told by the `Spoor-Live: off` header of the digest, or by
+  the 403). A single developer stops reporting with `SPOOR_DISABLE=1` in the environment (it makes every
+  Spoor hook a no-op); a checkout that never ran `spoor login` reports nothing either. There is no separate switch for the prompt excerpt alone.
+- **Where it does not go.** Not into the request log, the audit log, project exports or backups, and never into an
+  agent's context. The server keeps the running sessions and a few finished ones per project (data-model.md §4);
+  there is no history.
+- **Text is untrusted** here as everywhere: the web page renders every reported field as plain text.
 - **Least privilege.** Service tokens default to `viewer` in the UI; writes need an explicit `editor`.
 - **Drafting.** The ADR drafting child has no tools and treats its stdin as data (cli-and-hooks.md §6);
   drafted ADRs are `proposed` until a human accepts them.
 - Detection, not prevention: Spoor cannot tell a poisoned fact from a true one. The audit log names the
   token behind every write, and revoking it takes effect at the next request.
+
+## 15. One-click update and the Docker socket (0.9)
+
+An instance admin can install a newer release from `/admin/status` (api.md §10.4, deployment.md §3.1, operations.md §7).
+Replacing a container needs the Docker socket, and whoever can write to that socket is root on the host. The design is
+about who holds it and how little they can be asked to do.
+
+- **The app never holds the socket.** It is mounted into one optional compose service, `updater` (profile `updater`,
+  off by default), which runs the same image with another entry point. That process imports nothing of the web server:
+  no HTTP framework, no database client, no configuration parser, no upload or Markdown code. It has no published port and
+  sits on an `internal` compose network whose only other service is `app`.
+- **What the app can ask.** Four routes on port 8765, each behind `Authorization: Bearer <SPOOR_UPDATER_SECRET>` (at
+  least 32 characters, compared in constant time over digests). Bodies are capped at 1 KiB and validated by strict
+  schemas; the only inputs are a version matching `^\d+\.\d+\.\d+$` and a UUID. No route takes an image name, a
+  container name, a path or a command.
+- **What the updater will do** is fixed in its code, not in the request: pull `<repo>:<x.y.z>` of its configured
+  repository; refuse unless the pulled image has a registry digest in that repository, carries that version in its
+  `org.opencontainers.image.version` label and is newer than the version label of the image the container runs (the
+  server's own claim about its version is never used); replace the one container of its configured service in its own
+  compose project, re-checking the compose labels on every container before it stops, renames or removes it. It never
+  downgrades, never touches another container or image, and edits no file on the host. A compromised app can therefore
+  cause one thing: an update to a newer official release, with its downtime.
+- **Only `:latest`.** The service must run `<repo>:latest`; a version tag, a digest, a local build or another
+  repository is refused. The updater moves the local `:latest` to the installed release, so compose and the running
+  container agree afterwards.
+- **No password re-entry.** `POST /api/v1/status/update/start` needs an instance admin's session cookie and passes the
+  Origin check of §4 like every other mutation; it does not ask for the password again, unlike a full restore. A stolen
+  admin session can cause the downtime of an update and a migration that is not undone automatically, and nothing else,
+  because the target is always the newest official release the server already announces. That is accepted for an
+  opt-in feature. A bearer token never reaches the route (cookie only), and MCP has no tool for it.
+- **A backup first, always.** The server takes a `pre-update` backup of the quiet database before it asks the updater to
+  swap, and cancels the update when the backup fails.
+- **The recreate runs from the new image.** The long-lived updater only pulls and launches; the swap, the health wait
+  and the rollback run in a one-shot worker container started from the pulled image (the updater's own mounts and
+  hardening, restart policy `no`, no secret). A bug in that logic can be fixed by a release instead of staying in every
+  installed updater. The worker is as trusted as the image, which is the image about to serve the instance anyway.
+- **The app's environment does not leak.** To recreate the container the worker reads its definition, including
+  `Config.Env` (database URL, bootstrap admin password, provider keys), and sends it back to the Engine in the create
+  request. It goes nowhere else: what is written to the state file is closed (fixed codes, our own messages, ids; of
+  fields a newer version added, only short scalars are carried over), the Engine client discards error bodies, logs
+  carry our own words (plus, after a rollback, the last 40 lines the failed container itself logged, the same lines
+  `docker compose logs app` would show), and `/v1/status` serves a fixed subset of the state. The server
+  in turn reads at most 8 KiB from the updater, follows no redirect, keeps only its fixed lower-case codes and writes its
+  own message for each; nothing the updater says is shown verbatim.
+- **Hardening of the container.** uid 0 (the socket's owner) with every capability dropped, a read-only root
+  filesystem, `no-new-privileges`, 128 MB, 64 pids, no healthcheck command. This limits accidents, not a holder of the
+  socket: the socket itself is the privilege.
+- **What stays true about the risk.** A flaw in the updater, or a malicious image published under the official
+  repository's name, is a compromise of the host for everyone who enabled the profile. Pulls are anonymous and there is no
+  signature verification beyond the registry digest. Operators who do not want that keep the profile off; then the socket
+  is mounted nowhere and the server makes no call (`SPOOR_UPDATER_SECRET` unset).
+- **After a failed migration** the old server refuses to write to a database a newer version migrated (the schema-newer
+  guard, deployment.md §4): no silent run of old code on a new schema, whatever started it.
+- **Audit.** `instance.update_start` names the admin; `instance.update` and `instance.update_failed` (system actor)
+  record the outcome with versions, the backup id and the fixed error code; `instance.update_warning` follows a success
+  whose updater finished with warnings.
+- **During the update's maintenance** three things answer besides `/healthz`: the run (session and instance-admin
+  guards), the web app's static files, and `GET /api/v1/me` (session guard). Nothing else is served, and nothing that is
+  served writes more than a session's last-seen time.
+- Podman and rootless Docker are not supported.

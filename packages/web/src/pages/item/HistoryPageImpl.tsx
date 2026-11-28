@@ -13,6 +13,7 @@ import type { ItemJson, RevisionSnapshot, RevisionSummary } from '../../api/type
 import { useCan } from '../../components/RequireRole'
 import { dateTime } from '../../lib/format'
 import { itemPath, projectPath, useProjectSlug } from '../../lib/paths'
+import { writeGate } from '../../lib/spaces'
 import { useSearchParamsState } from '../../lib/useSearchParamsState'
 import {
   Badge,
@@ -178,7 +179,8 @@ function Compare({
   onBase: (b: number | null) => void
 }) {
   const navigate = useNavigate()
-  const canWrite = useCan('editor').allowed
+  // a library page or skill is restored by holders of the library right, as it is edited
+  const canWrite = useCan(writeGate(item.space)).allowed
   const next = useRevision(slug, item.handle, rev)
   const prev = useRevision(slug, item.handle, base)
   const older = list.filter((r) => r.revision < rev)
@@ -200,6 +202,10 @@ function Compare({
       body: s.body,
       tags: list(fm.tags),
       anchors: list(fm.anchors),
+      // a skill's keys are part of the version
+      ...(item.space === 'skills' && typeof fm.name === 'string' && typeof fm.description === 'string'
+        ? { skill: { name: fm.name, description: fm.description, required: fm.required === true } }
+        : {}),
     }
     navigate(itemPath(slug, item.handle, 'edit'), { state: { restore: state } })
   }

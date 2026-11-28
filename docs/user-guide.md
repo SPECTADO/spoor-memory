@@ -10,12 +10,13 @@ mode. Terms are defined in [GLOSSARY.md](../GLOSSARY.md). Agents have their own 
   email: the admin copies the link to you. An invite for an email that already has an account is refused; ask to be added to the
   project instead. A forgotten password is fixed by an instance admin creating a reset invite for you.
 - Sessions last 30 days and end after 14 idle days. Account (top right menu): your name, password and every API token you hold.
-- The bottom of the left menu shows the versions, for example `Web 0.8.0 · Server 0.8.0`. If they differ after an upgrade, the
+- The bottom of the left menu shows the versions, for example `Web 0.9.0 · Server 0.9.0`. If they differ after an upgrade, the
   line turns into a warning: press "Reload to update" to get the current web UI. An open page checks the server's version
   every 5 minutes. Each version links to its release on GitHub.
 - Instance admins also see "Update available: X.Y.Z" there, and on Status, when a newer Spoor release is out. The link opens the
-  release notes. Only an instance admin can update the server; see [operations.md](operations.md) "Update check" to switch the
-  check off.
+  release notes. Only an instance admin can update the server: from Admin, Status with one button when the operator has
+  enabled one-click update (below, "Updating Spoor"), otherwise on the host. See [operations.md](operations.md) "Update check"
+  to switch the check off.
 
 ## 2. Roles
 
@@ -23,12 +24,12 @@ mode. Terms are defined in [GLOSSARY.md](../GLOSSARY.md). Agents have their own 
 |---|---|---|
 | viewer | one project | read everything in it, search, preview the digest |
 | editor | one project | also create and edit items, pin, verify, archive, restore, relate, use the review queue; create their own tokens |
-| admin (project) | one project | also hard-delete items, members, service tokens, invites for the project, settings, export and import; always edit the library; grant the library editor flag |
+| admin (project) | one project | also hard-delete items, members, service tokens, invites for the project, settings, export and import; always edit the library and the skills; switch optional shared skills on or off; grant the library editor flag |
 | instance admin | whole instance | everything, plus users, projects, invites, jobs and the shared space |
 | shared editor | right on a user | write the shared space without being an instance admin |
-| library editor | flag on a membership | create and edit **library pages** of that project; any non-admin role can hold it, a viewer too |
+| library editor | flag on a membership | create and edit **library pages** and **skills** of that project; any non-admin role can hold it, a viewer too |
 
-The library editor flag is granted by project admins on the Members page. Admins always hold the right, so their flag is not shown as a choice; demoting an admin removes it unless you tick it during the demotion. A viewer with the flag can edit library pages but nothing else.
+The library editor flag is granted by project admins on the Members page. Admins always hold the right, so their flag is not shown as a choice; demoting an admin removes it unless you tick it during the demotion. A viewer with the flag can edit library pages and skills but nothing else. The flag keeps its name; there is no separate right for skills.
 
 A project you are not a member of does not exist for you (404). Buttons you cannot use are hidden; the server enforces the rules.
 
@@ -36,13 +37,14 @@ A project you are not a member of does not exist for you (404). Buttons you cann
 
 **Projects** lists the projects you can see as cards with item counts, a review badge and your role, plus a card for the shared
 knowledge. Instance admins create projects (New project: name, description, slug; the slug is permanent and becomes part of every
-URL and handle). The **dashboard** of a project shows counts per space (active, stale, archived; the library never stale), the five review sections, the last
+URL and handle). The **dashboard** of a project shows counts per space (five cards; active, stale, archived; the library and the skills never stale), the five review sections, the last
 15 changes and **Latest activity**: when an agent last read and last wrote, who, with which agent and which tool. Project
 admins and instance admins also see the newest 8 agent requests there (time, read or write, tool, person, token and agent, and the
 outcome when it failed) with a link to the request log. A **Status** box shows, for every member, a bar chart of agent reads and
 writes and one of item changes per day over the last 14 days (UTC days), and a few numbers: agent requests today and in 7 days,
 active agents and people in 14 days, items changed in 7 days, active and stale items, the review-queue total and when cleanup last
-ran. The shared knowledge shows only the item-change parts. The dashboard refreshes every minute while the tab is open and
+ran. The shared knowledge shows only the item-change parts. A project's dashboard also says how many agent sessions are live
+right now and how many of them work, with a link to the **Live** page (below). The dashboard refreshes every minute while the tab is open and
 says when it last updated. Under the
 counts, a **link health** line such as `12 items without links · 3 dangling references` counts the active and stale items (not
 superseded or deprecated) that have no link of any kind in either direction, and the distinct `[[refs]]` in such items that point at
@@ -60,9 +62,42 @@ or written, the search or digest query (first 200 characters), the outcome and t
 actor/token/agent text and dates. Rows older than 14 days are deleted. Editors and viewers cannot open it; they see only the last
 read and write on the dashboard and the daily counts in Status. Web UI edits are not in it: they are in the **Audit log**.
 
+### Live: what agents do right now
+
+The **Live** page of a project (every member may open it) shows the agent sessions running on the project at this moment
+and the last few that finished. For each session: who runs it and with which token and client, the model and the reasoning
+effort, the session title and the start of the last prompt, what it does now (the tool in use with a short target, for
+example `Bash Run the tests` or `Edit modules/live/service.ts`, or that it waits for input), its subagents and what each
+does, and three counters: turns, calls into Spoor memory, and skills used, split into skills from Spoor and other skills.
+
+- A session is **working**, **quiet** (it was working, but reported nothing for three minutes), or **idle** (waiting for
+  input). A session that reported its end is **ended**; one that went silent for 30 minutes without an end is **lost**
+  (the client was closed or killed).
+- The page lists every running session under **Running now** and the newest finished one under **Last finished**. Spoor
+  remembers, of the finished ones, as many as fit into five in all (always at least the newest); **Show N earlier
+  sessions** reveals the rest. A lost session beyond those is forgotten a day after it was last heard of. There is no
+  history beyond that.
+- Running sessions keep their place on the page (the newest start first) while they work, wait or go quiet.
+- A session that stands at a permission dialog shows as idle (waiting for input), and so does an interrupted turn
+  once Claude Code's idle prompt fires a minute later. After a permission is granted the session shows as idle until
+  its next tool call.
+- The page refreshes itself every five seconds while its tab is visible.
+- The data comes from Claude Code hooks that `spoor init` installs. A repo set up before 0.9 shows its sessions with
+  "activity not reported" until someone runs `spoor init` again and commits `.claude/settings.json`. Clients without
+  hooks appear with what the server knows by itself: the client name, how many Spoor calls they made, and the last one.
+- What leaves the developer's machine: the first 160 characters of a prompt, tool names with a short target, skill
+  names, the model, the effort and the session title. Never full prompts, command lines, file contents or tool output.
+  What has the shape of a secret (tokens, API keys, long base64 strings, the password in a URL) is masked first; a short
+  password or a secret in plain words typed at the start of a prompt is not recognised, and every project member
+  can read the Live page.
+- A project admin switches it off under **Settings**, **Live sessions** (the checkbox "Agents report what they are
+  doing", `live.enabled`): the server then refuses the reports, deletes what
+  it stored, and the reporters stop sending; the dashboard then shows no "Agents live now" number. Live sessions are not
+  in the audit log, exports or backups.
+
 ## 4. Spaces and items
 
-Each project has four spaces, listed in the navigation:
+Each project has five spaces, listed in the navigation:
 
 - **Memories**: one atomic claim each, with a type (`decision`, `fact`, `procedure`, `observation`) and a confidence. Handle `m42`.
   Mostly written by agents; you may add your own. A memory of type `decision` is a quick note, not an ADR.
@@ -78,6 +113,7 @@ Each project has four spaces, listed in the navigation:
   A library page may link to any item with `[[slug]]` or a typed link (a link to a slug that does not exist yet stays unresolved
   until a new library page takes that slug); `conflicts_with` is not available on library pages. Other items link to a library
   page with `refines`, `supports`, `depends_on` or a wikilink. Library pages are not part of the review queue.
+- **Skills**: instructions agents follow for one kind of task. Handle `K5`. See [Skills](#4a-skills) below.
 
 Lists filter by type, status, lifecycle, tags and anchor path, sort by date, and keep their filters in the URL, so you can paste a
 link. Rows have quick actions for editors: Pin, Verify, Archive. **Search** (box in the top bar) is hybrid full-text plus meaning
@@ -91,7 +127,7 @@ incoming edges (`refines`, `supports`, `depends_on`, `conflicts_with`, `supersed
 using it.
 
 **Suggested links** (bottom of the links panel) lists up to 5 items whose text is closest in meaning to this one and that are not
-linked to it yet, in either direction. Candidates are the four spaces of the project, plus the shared space when it uses the same
+linked to it yet, in either direction. Candidates are the five spaces of the project, plus the shared space when it uses the same
 embedding model (for a shared item, only the shared space). Archived, superseded, deprecated and expired items are left out; stale
 ones are not. Each row shows `similar 0.81`: the cosine of the best-matching passages. People who can add relations (editors, admins,
 and library editors on library pages) pick a kind (refines, supports, depends on, conflicts with; default refines; a library page
@@ -103,9 +139,63 @@ shows **Suggestions unavailable** with Retry. Suggestions are computed each time
 
 Item URLs use handles (`/projects/acme/i/m42`), so they stay valid and are safe to paste into chat or an ADR.
 
+## 4a. Skills
+
+A **skill** tells an agent how to do one kind of task: write release notes, review a migration, follow the house style. It uses
+the [Agent Skills](https://agentskills.io) format, kept as one document: no scripts or other files are attached.
+
+**Skills** in the project navigation (after Library) lists the project's own skills; **New skill** opens the editor, which has
+two fields besides the title and the body:
+
+- **Name**: 1 to 64 characters, lower-case letters, digits and single hyphens, with no hyphen at the start or end
+  (`release-notes`). It is checked as you type. It follows the title until you type one yourself. A name is unique among the
+  project's skills that are not archived; a taken name is refused with a message on the field. Archive a skill to free its name.
+- **Description**: 1 to 1,024 characters, with a counter. Say what the skill does and when to use it: agents pick a skill by
+  this text alone, and read the body only when the description fits their task.
+
+The body is the instructions themselves, in Markdown.
+
+**Who may write.** Exactly the people who may write the library, in the web UI only: instance admins, project admins and
+members with the library editor flag; in the shared space, instance admins and shared editors. Agents, tokens and the CLI can
+never create or change a skill (`read_only_space`), whatever their role, and every role can read them. Like a library page, a
+skill has no status, pin or verify, is active or archived, never goes stale or expires, is not mirrored from the repository
+and is not in the review queue. It links like a library page (a skill and a library page may also be marked as conflicting with
+each other). History and **Restore this version** work as for other items and bring back the name and description too.
+
+### Required and optional shared skills
+
+Skills of the whole organisation live in the shared space (**Shared knowledge, Skills**, `/shared/skills`, handles `S:K2`).
+Each one is one of two kinds, set with the **Required in every project** switch in its editor:
+
+- **Required** (switch on): agents of every project are given the skill. A project cannot switch it off.
+- **Optional** (switch off, the default): agents get it only in the projects that switched it on.
+
+The list under `/shared/skills` marks each skill as required or optional, and so does the skill's page.
+
+In a project, the Skills page has a **Shared skills** block under the project's own skills:
+
+- A required skill shows as **Always on**, locked.
+- An optional skill has a switch, **On** or **Off**. A **project admin** (or instance admin) flips it; everyone else sees the
+  state but cannot change it. The change applies to that project only and reaches its agents within about a minute.
+- If the project has its own skill with the same name, the project's skill wins: the shared one is shown as replaced, with a
+  link to the project skill.
+
+What a project's agents receive is therefore: the project's own skills, every required shared skill, and the optional shared
+skills the project switched on. A project's own skills are always on in that project; they have no required or optional
+setting.
+
+Renaming a shared skill keeps it switched on in the projects that had it on. Archiving or deleting a shared skill switches it
+off everywhere; a new shared skill that later takes the same name is on again in the projects that had the old one on.
+
+**How agents get them.** Agents with MCP skills support (for example a recent Claude Code) list the skills themselves, as
+`spoor:<name>`. All other agents see one line per skill in their digest (handle, name, description) and read the body when
+the description fits; **Preview digest** on the dashboard shows that section. The digest gives skills a small share of its
+budget, so with many skills only the first few get a line and the rest are found by search: keep descriptions short and the
+list focused. A shared skill that is off for a project is not offered to its agents and does not come up in their searches.
+
 ## 5. The map
 
-**Map** (project navigation, after Library) draws a project's items as nodes and their links as arrows: `/projects/<slug>/graph`,
+**Map** (project navigation, after Skills) draws a project's items as nodes and their links as arrows: `/projects/<slug>/graph`,
 and `/shared/graph` for the shared space. Every role can open it. The map itself only reads; you link items from its side card
 ([ADR-0021](adr/0021-graph-view-one-project-wide-graph-endpoint-rendered-as-d3-force-svg-with-focus.md)).
 
@@ -136,7 +226,7 @@ and `/shared/graph` for the shared space. Every role can open it. The map itself
   map** on an item page or **Focus here** on the side card, which opens the item's card too. Ghosts are shown but not walked
   through, and the focused item is always shown, even when the filters would hide it.
 - **Legend** (open below the map) explains every mark in text. Shapes give the space, so colour is never the only cue: memories
-  are circles, decisions diamonds, docs squares, library pages hexagons. Bigger nodes have more links. Dashed outline: a ghost.
+  are circles, decisions diamonds, docs squares, library pages hexagons, skills triangles. Bigger nodes have more links. Dashed outline: a ghost.
   Hollow and labelled `[[ref]]`: a link to nothing. Outer ring: pinned. Faded: stale (archived more so). `~` after a handle:
   agent-written, not yet reviewed. Links: `refines`, `supports` and `depends_on` are solid lines in their own colours,
   `conflicts_with` has arrows at both ends, `supersedes` is dashed, `drafted_from` dotted, wikilinks thin and muted.
@@ -150,7 +240,7 @@ page's labels (Refines and Refined by, Supports and Supported by, and so on); ea
 map. Actions: **Open item**, **Focus here**, and for people who can relate items **Add relation** (**Add link** on a library page),
 the same dialog as on the item page. **Suggested links** in the card work as on the item page: pick a kind and press **Link**, and
 the map, the links and the suggestions refresh. A shared ghost on a project map opens in the shared space and has no suggestions
-or write actions there. A `[[ref]]` node says "No item has this reference yet." and offers editors **Create it as a doc**. Close
+or write actions there. A `[[ref]]` node says "No item has this reference yet." and offers the item that resolves it: **Create it as a library page** when a library page or skill links there (for people who may edit the library), otherwise **Create it as a doc** for editors. Close
 the card with **Close details** or Escape (focus returns to the node). There is no drag-to-link, and links are removed on the item
 page.
 
@@ -163,7 +253,7 @@ card and the list carry the same information as text.
 
 ## 6. Item lifecycle: active, stale, archived
 
-Lifecycle is separate from status. Library pages are only active or archived and are never stale. Every project has three settings (project Settings, defaults in brackets): `stale_days` (30),
+Lifecycle is separate from status. Library pages and skills are only active or archived and are never stale. Every project has three settings (project Settings, defaults in brackets): `stale_days` (30),
 `archive_days` (90) and `observation_days` (7).
 
 1. **Active**: in the digest, in search.
@@ -189,7 +279,7 @@ The cleanup runs hourly; changed day counts apply at the next run.
 | Recently archived | the last 30 days, with the reason (`stale`, `expired`, `manual`) | Restore (promote first for `expired`), Delete |
 | Observations expiring | those expiring within 48 hours | Promote to fact, Archive now |
 | Conflicts | pairs of memories linked `conflicts_with`, side by side | Keep A, Keep B (supersedes the other), Remove relation, Verify both |
-| Possible duplicates | pairs where a new memory or doc was saved although a similar item with the same values exists, with both sides, their age and the similarity | Keep new, Keep existing (supersedes the other; memories only), Not a duplicate (removes the pair for good) |
+| Possible duplicates | pairs where a new memory or doc was saved although a similar item with the same values exists (never library pages or skills: their author only gets the warning on save), with both sides, their age and the similarity | Keep new, Keep existing (supersedes the other; memories only), Not a duplicate (removes the pair for good) |
 | Push conflicts | mirrored ADRs or docs whose repository push was refused because you edited them here | shows the terminal command to force the push, and a link to the history |
 
 Tick rows for bulk Verify or Archive now. Viewers see the queue without actions. A possible duplicate also leaves the tab
@@ -198,7 +288,7 @@ when either item is archived, superseded or deleted.
 ## 7. Editing and history
 
 **New** (in a space list) or **Edit** (on an item) opens the editor: fields for title, type and confidence (memories), status and
-date (decisions), tags, anchors (one per line) and slug (only at creation), then a CodeMirror Markdown editor with live preview
+date (decisions), name and description (skills, [section 4a](#4a-skills)), tags, anchors (one per line) and slug (only at creation), then a CodeMirror Markdown editor with live preview
 (Write and Preview toggle on small screens). Leaving with unsaved changes asks first and can keep a draft in your browser. Creating a
 memory or doc that closely resembles an existing one shows a "similar item exists" warning (not when the two state different numbers
 or identifiers, such as `60` and `600`); you can tick "Skip the duplicate check". If you save anyway, the pair is listed under
@@ -244,11 +334,12 @@ expire after 90 days. The page does not accept a code from a link, on purpose.
 - **Invites**: create a link with optional email, project roles, flags and expiry (default 7 days); copy it, it is shown once; revoke
   open ones. Project admins invite from their project's Members page, for their own project only.
 - **Status**: what the deployment runs and holds right now: version, embedding model, record counts, database, runtime.
-  **Usage over time** opens the Usage page.
+  **Usage over time** opens the Usage page. When the operator has enabled it, this is also where you update Spoor
+  ("Updating Spoor" below).
 - **Usage**: what agents did over the last 14 days and how the host is doing. The counts are agent requests from the request log
   (MCP tool calls and CLI calls), not web UI use, by UTC day. You see totals, reads and writes per day, items and revisions
   written per day, and tables by project, operation and client. **Host resources** shows one small chart per metric (CPU,
-  load, memory, event-loop delay, database size and connections, app pool, MCP sessions, pending embeddings) for the last
+  load, memory, event-loop delay, database size and connections, app pool, MCP sessions (open sessions of 2025-era clients only; current clients open none), pending embeddings) for the last
   24 hours or 14 days, with the current, lowest and highest value. A sample is taken every 5 minutes; with `SPOOR_JOBS=off`
   there are none. The page refreshes every minute.
 - **Jobs**: the scheduler's jobs (`cleanup`, `embed-pending`, `reembed`, `purge-ephemeral`, `resource-sample`, `backup`, `exports`) with last run,
@@ -275,9 +366,9 @@ or older than the database); ask whoever runs the server.
 - **Back up now** starts a manual backup; it appears in the table when it is written and verified. Scheduled backups are
   **off** until you switch them on in the schedule form: a time of day in UTC and one to three tiers (every 24 h, 48 h or
   7 days, and how many to keep), prefilled with 3 daily and 2 weekly; the form shows how many backups it keeps in total.
-  Manual backups, pinned ones, the newest verified one and the backup made before a restore (14 days) are never deleted
-  automatically.
-- The table lists date, kind (auto, manual, pre-restore), size, whether it was verified and whether it is pinned. **Pin** keeps
+  Manual backups, pinned ones, the newest verified one and the backup made before a restore or an update (14 days) are
+  never deleted automatically.
+- The table lists date, kind (auto, manual, pre-restore, pre-update), size, whether it was verified and whether it is pinned. **Pin** keeps
   one forever, **Verify** re-checks its files, **Delete** removes it. There is no download for the database file (it holds
   password hashes); ask the operator to copy the backup directory off the server.
 - **Restore...** replaces the whole instance with that backup. Step 1 shows what the backup holds and the warnings (everything
@@ -294,17 +385,45 @@ or older than the database); ask whoever runs the server.
   server. The shared space cannot be overwritten, and a project the backup could not archive says "not restorable per
   project; use full restore".
 
+### Updating Spoor (instance admins)
+
+One-click update is optional and off until whoever runs the server enables it
+([operations.md](operations.md), section 7). When it is on and a newer release is out, **Admin, Status** shows "Spoor
+x.y.z is available" with the button **Update to x.y.z**. If the update cannot be done from the page, the notice says why
+(for example the server is pinned to a fixed version, or the updater service is not running); that is for the operator
+to fix.
+
+- **Update now**, after a confirmation that lists what will happen. There is no password prompt: the button can only
+  install the newest official release.
+- Spoor downloads the new version while everyone keeps working, then goes into maintenance for a few minutes: it makes
+  a full backup (kind `pre-update`, on Admin, Backups), restarts as the new version and checks that it is healthy.
+  Agents are disconnected meanwhile and reconnect on their own; you stay signed in. If the backup fails, the update is
+  cancelled and nothing changes.
+- The dialog follows the four steps (Downloading, Backing up, Restarting, Checking) and cannot be closed while the
+  update runs. Reloading the page, or opening it on another device, brings it back. Not getting an answer for a while is
+  normal during the restart.
+- **Now running x.y.z**: press **Reload** to get the new web interface. Tell CLI users to install the matching CLI
+  (their next session says so too).
+- **The update failed**: the previous version is running again; the dialog gives the reason and the name of the backup.
+  If it adds "Before the next start on the host", pass that note to whoever runs the server before they run any
+  `docker compose` command.
+  Nothing else is needed unless the reason says so.
+- **The update failed after the database was migrated**, or **Spoor has not come back**: this needs the operator, on the
+  host. The dialog names the backup and links to the operations guide, which has the commands.
+
+The last update, with its outcome, stays on the Status page ("Last update").
+
 ### Markdown zip
 
 Project admins (and instance admins) find **Prepare Markdown zip** on project Settings, Data. It builds in the background
 (the list refreshes every 5 seconds; at most three at a time) a zip `spoor-<slug>-markdown-<date>.zip` with a `README.md`
 index (tables by space and type, inactive items listed separately) and one Markdown file per item in `memories/`,
-`decisions/`, `docs/` and `library/`, without history. Download it when it says Ready; it is deleted after 24 hours.
+`decisions/`, `docs/`, `library/` and `skills/`, without history. Download it when it says Ready; it is deleted after 24 hours.
 Import it into any project like a folder of Markdown files.
 
 ## 10. Shared space
 
-`Shared knowledge` (`/shared`) is the org-wide space, with the same four spaces (including a shared **Library**, handles `S:L3`, written by instance admins and shared editors) and the same pages. Rules:
+`Shared knowledge` (`/shared`) is the org-wide space, with the same five spaces (including a shared **Library**, handles `S:L3`, and shared **Skills**, handles `S:K2`, both written by instance admins and shared editors) and the same pages. Rules:
 
 - Everyone who can sign in can read it, and every project token can read it (agents see it in digests and searches; handles carry
   an `S:` prefix, `S:d3`).
@@ -314,4 +433,5 @@ Import it into any project like a folder of Markdown files.
   from projects you can see.
 - Review actions, pinning, archiving and deleting work for the same writers. Settings and export or import there are for instance
   admins.
+- A shared skill is required (on in every project) or optional (each project admin decides); see [Skills](#4a-skills).
 - Use it for standards, glossaries and policies that apply across repositories; keep project facts in the project.

@@ -15,6 +15,7 @@ export const SECRET_VARS = [
   'SPOOR_ADMIN_PASSWORD',
   'SPOOR_OPENAI_API_KEY',
   'SPOOR_VOYAGE_API_KEY',
+  'SPOOR_UPDATER_SECRET',
 ] as const
 
 type Env = Record<string, string | undefined>
@@ -54,6 +55,9 @@ const withDefault = <T extends z.ZodType>(schema: T, def: z.output<T>) =>
 /** The release file the update check reads (operations.md "Update check"); written by the release workflow. */
 export const DEFAULT_UPDATE_URL =
   'https://raw.githubusercontent.com/SPECTADO/spoor-memory/main/deploy/latest-release.json'
+
+/** Where the optional `updater` compose service listens, on the internal `updater` network. */
+export const DEFAULT_UPDATER_URL = 'http://updater:8765'
 
 const int = (min: number, max: number) => z.coerce.number().int().min(min).max(max)
 const pgUrl = z.string().regex(/^postgres(ql)?:\/\//, 'must be a postgres:// URL')
@@ -98,6 +102,18 @@ const schema = z
         .url()
         .refine((u) => /^https?:$/.test(new URL(u).protocol), 'must be http or https'),
       DEFAULT_UPDATE_URL,
+    ),
+    /**
+     * One-click update (operations.md section 7): the secret shared with the optional `updater` service. Set
+     * = the feature is on; unset = no call is ever made. The updater wants the same 32 characters or more.
+     */
+    SPOOR_UPDATER_SECRET: optional(z.string().min(32, 'must be at least 32 characters').max(512)),
+    SPOOR_UPDATER_URL: withDefault(
+      z
+        .string()
+        .url()
+        .refine((u) => /^https?:$/.test(new URL(u).protocol), 'must be http or https'),
+      DEFAULT_UPDATER_URL,
     ),
     SPOOR_TRUST_PROXY: optional(z.string().max(4000)),
     SPOOR_WEB_DIR: optional(z.string().min(1)),

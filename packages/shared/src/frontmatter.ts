@@ -82,7 +82,41 @@ export const docFrontmatter = z.looseObject({ ...commonFrontmatterShape })
 /** Library pages: human-approved guides (ADR-0014). The doc shape; `status` is always `active`. */
 export const libraryFrontmatter = z.looseObject({ ...commonFrontmatterShape })
 
-export const spaces = ['memories', 'decisions', 'docs', 'library'] as const
+/**
+ * Skill metadata (ADR-0044), the agentskills.io rules: `name` is 1 to 64 characters of a-z, 0-9 and hyphens,
+ * with no leading, trailing or double hyphen; `description` is 1 to 1024 characters (code points).
+ */
+export const SKILL_LIMITS = { name: 64, description: 1024 } as const
+export const SKILL_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+export const skillNameSchema = z
+  .string()
+  .min(1)
+  .max(SKILL_LIMITS.name)
+  .regex(SKILL_NAME_RE, 'lower-case letters, digits and single inner hyphens')
+export const skillDescriptionSchema = z
+  .string()
+  .refine((s) => s.trim() !== '', 'must not be empty')
+  .refine(
+    (s) => codePointLength(s) <= SKILL_LIMITS.description,
+    `at most ${SKILL_LIMITS.description} characters`,
+  )
+
+/** The three skill keys. They are validated here and stored with the extras (`items.frontmatter`). */
+export const skillMetaShape = {
+  name: skillNameSchema,
+  description: skillDescriptionSchema,
+  /** `_shared` only: active in every project (true) or only where a project switched it on (false). */
+  required: z.boolean().optional(),
+}
+export const SKILL_META_KEYS = ['name', 'description', 'required'] as const
+
+/**
+ * Skills: human-approved instructions (ADR-0044). One document: `name`, `description` and the SKILL.md body.
+ * Otherwise the library shape; `status` is always `active`.
+ */
+export const skillFrontmatter = z.looseObject({ ...commonFrontmatterShape, ...skillMetaShape })
+
+export const spaces = ['memories', 'decisions', 'docs', 'library', 'skills'] as const
 export type Space = (typeof spaces)[number]
 
 export const frontmatterSchemas = {
@@ -90,12 +124,28 @@ export const frontmatterSchemas = {
   decisions: decisionFrontmatter,
   docs: docFrontmatter,
   library: libraryFrontmatter,
+  skills: skillFrontmatter,
 } as const
+
+export interface SkillMeta {
+  name: string
+  description: string
+  required: boolean
+}
+
+/** The skill keys of a stored skill's extras, or null when they are not a valid skill (never for a stored row). */
+export function skillMetaOf(extras: Record<string, unknown>): SkillMeta | null {
+  const name = skillNameSchema.safeParse(extras.name)
+  const description = skillDescriptionSchema.safeParse(extras.description)
+  if (!name.success || !description.success) return null
+  return { name: name.data, description: description.data, required: extras.required === true }
+}
 
 export type MemoryFrontmatter = z.infer<typeof memoryFrontmatter>
 export type DecisionFrontmatter = z.infer<typeof decisionFrontmatter>
 export type DocFrontmatter = z.infer<typeof docFrontmatter>
 export type LibraryFrontmatter = z.infer<typeof libraryFrontmatter>
+export type SkillFrontmatter = z.infer<typeof skillFrontmatter>
 
 // ---- which keys are columns (the one known-key table, data-model.md section 5) ---------------------------
 
@@ -114,14 +164,15 @@ export const COMMON_KEYS = [
 
 /**
  * Space-specific known keys. `status` is known in every space: an input for decisions, output only for
- * memories, docs and library (written by export and `spoor_get`, never stored as an extra). `deciders` is
- * validated by the schema but stored as an extra.
+ * memories, docs, library and skills (written by export and `spoor_get`, never stored as an extra). `deciders`
+ * and the skill keys (`name`, `description`, `required`) are validated by the schema but stored as extras.
  */
 export const SPACE_KEYS: Record<Space, readonly string[]> = {
   memories: ['type', 'confidence', 'status', 'expires'],
   decisions: ['adr', 'status', 'date', 'drafted_from'],
   docs: ['status'],
   library: ['status'],
+  skills: ['status'],
 }
 
 export function knownKeys(space: Space): Set<string> {

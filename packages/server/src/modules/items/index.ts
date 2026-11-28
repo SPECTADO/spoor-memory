@@ -1,7 +1,8 @@
 /**
  * Items module: the item service (create, update with revision check, get, list, pin, verify, archive,
  * restore, hard delete, supersede, typed edges, wikilinks, revisions), the repo mirror (push, adr/import),
- * and the one project-scoped id resolver (data-model.md section 0). Design: data-model.md 3, 5, 6, 7;
+ * the skills rules (ADR-0044: `activeSkills` is what a project's agents are given), and the one project-scoped
+ * id resolver (data-model.md section 0). Design: data-model.md 3, 5, 6, 7;
  * api.md 5 and 7.2/7.3; mcp.md 5 (semantics); cleanup-and-jobs.md 1 to 3.
  *
  * Wiring (app.ts): mount `routes` on `/api/v1` after the cookie guards and `bearerRoutes` on `/p/:slug/api`
@@ -50,6 +51,16 @@ export {
   type RefusedDuplicate,
   type Warning,
 } from './service.js'
+export {
+  type ActiveSkill,
+  activeSkills,
+  cleanSkillExtras,
+  inactiveSharedSkill,
+  inactiveSharedSkillIds,
+  normaliseOptional,
+  type SkillRow,
+  skillCatalog,
+} from './skills.js'
 export {
   type Caller,
   type ContentFields,

@@ -8,6 +8,9 @@
  *   web UI holding `library.write` only (`assertWritable`: a no-space entry check, then the space-aware
  *   check on every resolved write target and every insert);
  * - library pages are never pinned, verified or superseded (`wrong_space`), their status is `active`;
+ * - skills (ADR-0044) follow every library rule (`isHumanOnlySpace`); their own rules are in skills.ts: the
+ *   `name` / `description` / `required` extras, one live skill per name, and a renamed `_shared` skill
+ *   rewriting the projects' `skills.optional`;
  * - every id goes through the project-scoped resolver (write positions: own project; reads and edge
  *   targets: own project plus `_shared`);
  * - content writes use the one content statement (`writeContent`), then wikilinks and chunks;
@@ -20,6 +23,7 @@ import {
   bestStrength,
   canonicalRef,
   type GraphQuery,
+  isHumanOnlySpace,
   knownKeys,
   normalizeFilePath,
   RELATED_PENDING_NOTE,
@@ -70,6 +74,13 @@ import {
   viewOf,
 } from './rows.js'
 import type { ItemCreateRequest, ItemPatchRequest, ListQuery, SupersedeRequest } from './schemas.js'
+import {
+  assertSkillNameFree,
+  cleanSkillExtras,
+  renameOptionalSkill,
+  skillNameError,
+  skillNameOf,
+} from './skills.js'
 import {
   actorOf,
   allocate,
@@ -177,11 +188,18 @@ type Cursor = (string | number | null)[]
 /** Resolver refusals that skip one ref of a bulk action (`verifyMany`, `reviewBulk`) instead of failing. */
 const BULK_SKIPPED = ['not_found', 'read_only_space', 'ambiguous_id']
 
-/** Pin and verify on a library page (ADR-0014). */
-const libraryNotPinned = () =>
+/** Pin and verify on a library page (ADR-0014) or a skill (ADR-0044). */
+const libraryNotPinned = (space: Space) =>
   new ApiError('wrong_space', {
-    message: 'Library pages are always in the digest; they are not pinned or verified.',
+    message:
+      space === 'skills'
+        ? 'Skills are always given to agents; they are not pinned or verified.'
+        : 'Library pages are always in the digest; they are not pinned or verified.',
   })
+
+/** "… are edited, not superseded." for the spaces that have no supersede. */
+const editedNotSuperseded = (space: Space) =>
+  `${space === 'docs' ? 'Docs' : space === 'skills' ? 'Skills' : 'Library pages'} are edited, not superseded.`
 
 const TODAY = sql<string>`(now() AT TIME ZONE 'UTC')::date`
 const MEMORY_STATUSES = ['active', 'superseded']
@@ -349,7 +367,8 @@ export class ItemService {
   }
 
   private checkStatus(space: Space, status: string, path = 'status') {
-    const ok = space === 'decisions' ? DECISION_STATUSES : space === 'library' ? ['active'] : MEMORY_STATUSES
+    const ok =
+      space === 'decisions' ? DECISION_STATUSES : isHumanOnlySpace(space) ? ['active'] : MEMORY_STATUSES
     if (!ok.includes(status)) throw invalid(path, `one of ${ok.join(', ')}`)
   }
 
@@ -366,6 +385,8 @@ export class ItemService {
     const view = viewOf(caller.project)
     const actor = actorOf(caller)
     const alloc = await allocate(tx, caller.project, spec.space, spec.adr ?? { onTaken: 'error' }, view)
+    const skillName = spec.space === 'skills' ? skillNameOf(spec.fields.extras) : null
+    if (skillName !== null) await assertSkillNameFree(tx, caller.project.id, skillName, null, view)
     const slug = await pickSlug(tx, caller.project, spec.space, spec.slug.value, spec.slug.explicit, view)
     // a renumbered ADR remembers its repo number (server-owned extra, data-model.md section 7)
     const f: ContentFields = alloc.renumbered
@@ -401,6 +422,9 @@ export class ItemService {
         clientName: actor.clientName,
       })
       .returning({ id: items.id })
+      .catch((err: unknown) => {
+        throw skillNameError(err, skillName)
+      })
     const id = (inserted[0] as { id: string }).id
     const row = (await loadItem(tx, id)) as LoadedItem
     await tx
@@ -420,7 +444,7 @@ export class ItemService {
         clientName: actor.clientName,
       })
       .catch((err: unknown) => {
-        throw libraryGuardError(err)
+        throw libraryGuardError(err, spec.space)
       })
     const sharedId = await sharedProjectId(tx)
     await claimWikilinks(tx, row)
@@ -441,12 +465,23 @@ export class ItemService {
   }
 
   /**
-   * Clean the create body into content fields (space rules of api.md section 5.1). Library pages take the
-   * docs rules, and are never pinned.
+   * Clean the create body into content fields (space rules of api.md section 5.1). Library pages and skills
+   * take the docs rules, and are never pinned; a skill's `extra` carries its `name` and `description`
+   * (`required` only in `_shared`: `projectKind`).
    */
-  cleanCreate(space: Space, input: ItemCreateRequest): ContentFields {
-    if (space === 'library' && input.pinned === true)
-      throw invalid('pinned', 'library pages are always in the digest; they are not pinned')
+  cleanCreate(
+    space: Space,
+    input: ItemCreateRequest,
+    projectKind: 'project' | 'shared' = 'project',
+  ): ContentFields {
+    if (isHumanOnlySpace(space) && input.pinned === true) {
+      throw invalid(
+        'pinned',
+        space === 'skills'
+          ? 'skills are always given to agents; they are not pinned'
+          : 'library pages are always in the digest; they are not pinned',
+      )
+    }
     if (space === 'memories') {
       if (!input.type) throw invalid('type', 'required for memories')
     } else {
@@ -468,7 +503,7 @@ export class ItemService {
       confidence: space === 'memories' ? (input.confidence ?? 'medium') : null,
       tags: cleanTags(input.tags ?? []),
       anchors: cleanAnchors(input.anchors ?? []),
-      extras: cleanExtras(input.extra ?? {}, knownKeys(space)),
+      extras: cleanSkillExtras(space, projectKind, cleanExtras(input.extra ?? {}, knownKeys(space))),
       decidedOn: input.decided_on ?? null,
     }
   }
@@ -543,21 +578,19 @@ export class ItemService {
     opts: { dedupe?: 'warn' | 'block' | 'off' } = {},
   ): Promise<CreateResult> {
     assertWritable(caller, space)
-    const fields = this.cleanCreate(space, input)
+    const fields = this.cleanCreate(space, input, caller.project.kind)
     const view = viewOf(caller.project)
     const explicitSlug = input.slug !== undefined
-    const slugValue = explicitSlug ? validSlug(input.slug as string) : deriveSlug(fields.title)
+    // a skill's slug comes from its name (already slug-shaped), every other item's from its title
+    const slugValue = explicitSlug
+      ? validSlug(input.slug as string)
+      : deriveSlug(skillNameOf(space === 'skills' ? fields.extras : {}) ?? fields.title)
 
     // supersedes target: same project, same space; decisions and memories only
     let old: LoadedItem | null = null
     if (input.supersedes) {
-      if (space === 'docs' || space === 'library') {
-        throw new ApiError('wrong_space', {
-          message:
-            space === 'docs'
-              ? 'Docs are edited, not superseded.'
-              : 'Library pages are edited, not superseded.',
-        })
+      if (space === 'docs' || isHumanOnlySpace(space)) {
+        throw new ApiError('wrong_space', { message: editedNotSuperseded(space) })
       }
       old = await this.load(caller, input.supersedes, 'write')
       if (old.space !== space) {
@@ -607,7 +640,9 @@ export class ItemService {
     }
 
     const oldPrepared = old && old.status !== 'superseded' ? await this.prepare(old) : null
-    const pair: NearDuplicate | null = similar?.values === null ? similar : null
+    // a library page or skill is never in the review queue (ADR-0014, ADR-0044): its author gets the
+    // `near_duplicate` warning, and no pair is recorded
+    const pair: NearDuplicate | null = similar?.values === null && !isHumanOnlySpace(space) ? similar : null
     let pending = false
     const row = await this.createTx(explicitSlug, async (tx) => {
       const actor = actorOf(caller)
@@ -861,7 +896,10 @@ export class ItemService {
       confidence: patch.confidence ?? base.confidence,
       tags: patch.tags !== undefined ? cleanTags(patch.tags) : base.tags,
       anchors: patch.anchors !== undefined ? cleanAnchors(patch.anchors) : base.anchors,
-      extras: patch.extra !== undefined ? cleanExtras(patch.extra, knownKeys(space)) : base.extras,
+      extras:
+        patch.extra !== undefined
+          ? cleanSkillExtras(space, item.projectKind, cleanExtras(patch.extra, knownKeys(space)))
+          : base.extras,
       decidedOn: patch.decided_on !== undefined ? patch.decided_on : base.decidedOn,
     }
     const sticky = await stickyStatus(this.db, item, fields.status)
@@ -897,6 +935,13 @@ export class ItemService {
         added.length = 0
         await lockProjectForWrite(tx, item.projectId)
         const settings = await this.projectSettings(item.projectId)
+        // a renamed skill: the new name must be free among the live skills (an archived one holds no name)
+        const renamed =
+          space === 'skills' && skillNameOf(fields.extras) !== skillNameOf(base.extras)
+            ? { from: skillNameOf(base.extras), to: skillNameOf(fields.extras) }
+            : null
+        if (renamed?.to && item.lifecycle !== 'archived')
+          await assertSkillNameFree(tx, item.projectId, renamed.to, item.id, view)
         const row = await writeContent(tx, {
           item,
           expected: patch.revision as number,
@@ -906,6 +951,12 @@ export class ItemService {
           provenance: provenanceOf(caller.via),
           observationDays: settings.cleanup.observation_days,
         })
+        // a renamed `_shared` skill stays switched on wherever a project named it (ADR-0044); an archived
+        // one holds no name, so the projects' lists (which may by now mean another skill) are left alone
+        const optIns =
+          renamed?.from && renamed.to && item.projectKind === 'shared' && item.lifecycle !== 'archived'
+            ? await renameOptionalSkill(tx, renamed.from, renamed.to)
+            : 0
         await rewriteWikilinks(tx, row, await sharedProjectId(tx), actorOf(caller))
         pending = await this.index(tx, row, prepared)
         await this.audit(
@@ -916,6 +967,9 @@ export class ItemService {
           `updated ${handleOf(row, view)} to r${row.revision}`,
           {
             revision: [item.revision, row.revision],
+            ...(renamed
+              ? { skill_renamed: renamed, ...(optIns > 0 ? { projects_rewritten: optIns } : {}) }
+              : {}),
           },
         )
         for (const r of relTargets) added.push(await this.addRelation(tx, caller, row, r.kind, r.to))
@@ -1000,7 +1054,7 @@ export class ItemService {
    */
   pin(caller: Caller, ref: string, pinned: boolean, note?: string) {
     return this.operational(caller, ref, async (tx, item) => {
-      if (item.space === 'library') throw libraryNotPinned()
+      if (isHumanOnlySpace(item.space)) throw libraryNotPinned(item.space)
       const view = viewOf(caller.project)
       if (!pinned) {
         if (!item.pinned) return null
@@ -1035,7 +1089,7 @@ export class ItemService {
    */
   verify(caller: Caller, ref: string, note?: string) {
     return this.operational(caller, ref, async (tx, item) => {
-      if (item.space === 'library') throw libraryNotPinned()
+      if (isHumanOnlySpace(item.space)) throw libraryNotPinned(item.space)
       if (item.lifecycle === 'archived') {
         throw new ApiError('invalid_input', {
           message: 'Archived items cannot be verified.',
@@ -1077,8 +1131,8 @@ export class ItemService {
       let id: string
       try {
         const r = await this.resolve(caller, ref, 'write')
-        // library pages are never verified (they are always in the digest)
-        if (r.space === 'library') {
+        // library pages and skills are never verified (they are always given to agents)
+        if (isHumanOnlySpace(r.space)) {
           skipped.push({ ref, handle: r.handle, reason: 'wrong_space' })
           continue
         }
@@ -1192,9 +1246,9 @@ export class ItemService {
   ) {
     assertWritable(caller)
     const item = await this.load(caller, ref, 'write')
-    if (item.space === 'library' && body.promote_to_fact) {
+    if (isHumanOnlySpace(item.space) && body.promote_to_fact) {
       throw new ApiError('wrong_space', {
-        message: 'Library pages are not memories; there is nothing to promote.',
+        message: `${item.space === 'skills' ? 'Skills' : 'Library pages'} are not memories; there is nothing to promote.`,
         hint: 'Restore without promote_to_fact.',
       })
     }
@@ -1260,6 +1314,9 @@ export class ItemService {
           if (await this.index(tx, current, ready))
             this.deps.ports.jobs.enqueue('embed-pending', { projectId: current.projectId })
         }
+        // a restored skill takes its name back: refused while another live skill carries it
+        const skillName = current.space === 'skills' ? skillNameOf(current.frontmatter) : null
+        if (skillName !== null) await assertSkillNameFree(tx, current.projectId, skillName, current.id, view)
         await tx
           .update(items)
           .set({
@@ -1270,6 +1327,9 @@ export class ItemService {
             lastVerifiedAt: sql`now()`,
           })
           .where(eq(items.id, item.id))
+          .catch((err: unknown) => {
+            throw skillNameError(err, skillName)
+          })
         const after = (await loadItem(tx, item.id)) as LoadedItem
         await this.audit(tx, caller, 'item.restore', after, `restored ${handleOf(after, view)}`, {
           ...(promote ? { promoted_to_fact: true, revision: [item.revision, after.revision] } : {}),
@@ -1371,9 +1431,7 @@ export class ItemService {
         hint:
           old.space === 'decisions'
             ? 'Put supersedes: ADR-NNNN in the new ADR file.'
-            : old.space === 'library'
-              ? 'Library pages are edited, not superseded.'
-              : 'Docs are edited, not superseded.',
+            : editedNotSuperseded(old.space),
       })
     }
     let target: LoadedItem | null = null

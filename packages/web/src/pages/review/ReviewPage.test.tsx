@@ -200,7 +200,7 @@ describe('ReviewPage', () => {
     await userEvent.click(
       within(screen.getByRole('region', { name: 'Bulk actions' })).getByRole('button', { name: 'Verify' }),
     )
-    expect(await screen.findByText(/m1 \(read-only here \(shared or library\)/)).toBeInTheDocument()
+    expect(await screen.findByText(/m1 \(read-only here \(shared, library or skill\)/)).toBeInTheDocument()
     expect(screen.getByText(/m2 \(not applicable to this item/)).toBeInTheDocument()
   })
 

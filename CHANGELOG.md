@@ -2,7 +2,137 @@
 
 All notable changes. Format after Keep a Changelog; versions follow semver.
 
-## [Unreleased]
+## [0.9.0] - 2026-11-29
+
+Upgrade notes: operations.md §7, "Upgrading to 0.9".
+
+### Added
+
+- **One-click update** (optional, off by default; operations.md §7, deployment.md §3.1, auth-and-security.md §15). An
+  instance admin installs a newer release from Admin, Status: "Update to x.y.z", a confirmation, and Spoor downloads
+  the release, goes into maintenance, takes a full backup (new kind `pre-update`, kept at least 14 days; the update is
+  cancelled when the backup fails), replaces its own container, waits until the new version is healthy and reports the
+  target version, and starts the previous container again when it is not (a crash loop, an exit, or no health within 10
+  minutes, stretched to 60 while a migration runs). The outcome survives the restart and stays on the Status page, with
+  the backup name and the reason of a failure. The Docker socket is never mounted into the app. A new optional compose
+  service `updater` (profile `updater`, the same image started as `node dist/updater.js`) holds it: no published port, an
+  internal network shared only with the app, a shared secret, and two inputs (a version and a run id). It can only pull
+  a newer release of its configured repository (`ghcr.io/spectado/spoor-memory`) and replace the one `app` container of
+  its own compose project; the swap runs in a short-lived worker container started from the new image. To enable it
+  set `SPOOR_IMAGE=ghcr.io/spectado/spoor-memory:latest`, `COMPOSE_PROFILES=updater` and `SPOOR_UPDATER_SECRET` (at
+  least 32 characters). It works only with the `:latest` tag: a pinned version, a digest or a local build is refused, and
+  the page says why. No password is asked again, because the action can only install the newest official release.
+  Needs Docker Engine 25 or newer; Podman and rootless Docker are not supported. It does not edit `docker-compose.yml`
+  or `.env`, never downgrades, and leaves the previous image on disk (`docker image prune`); the image of a release that
+  failed or was not applied is removed. Reloading the page during the update brings the progress dialog back. After a
+  rollback the updater's log holds the last lines of the container that did not start. New: `POST
+  /api/v1/status/update/start`, `GET /api/v1/status/update/run` (answers during the update's maintenance), `updater`
+  and `run` in `GET /api/v1/status/update`; error codes `not_configured` (404), `stale_version`, `update_running`,
+  `updater_refused` (409), `updater_unreachable` (502); audit actions `instance.update_start`, `instance.update`,
+  `instance.update_failed`, `instance.update_warning`; environment variables `SPOOR_UPDATER_SECRET` and `SPOOR_UPDATER_URL` (app),
+  `SPOOR_UPDATER_SERVICE` and `SPOOR_UPDATER_IMAGE_REPO` (updater); the volume `spoor-updater-state`. Manual recovery
+  for an update that stopped half-way is in operations.md §7.
+- **Schema-newer guard.** A server whose image does not know a migration the database already has (an update rolled
+  back after its migration, or an older image started by hand) no longer runs silently on the newer schema. It writes
+  nothing, runs no jobs and does not exit; `/healthz` answers 503 with `"checks":{"schema":"newer"}`, API paths answer
+  503 `schema_newer`, and every other path a plain page with the two ways out: start the newer image again, or load the
+  backup made before the update into an emptied database (operations.md §7). Applies to rollbacks onto 0.9.0 or later.
+- **Live agent sessions.** Each project gets a Live view of the agent sessions running on it right now: who runs the
+  session, client, model and reasoning effort, what it does at this moment (the tool in use with a short target, or
+  waiting for input), its subagents, and counters for turns, calls into Spoor memory and skills used, split into skills
+  from Spoor and other skills. The server keeps every running session and, of the finished ones, as many as fit into five
+  per project (always at least one); state survives a restart. In the web UI: a "Live" entry after Dashboard (the page
+  shows the running sessions and the last finished one, and refreshes every 5 seconds), an "Agents live now" tile on the
+  dashboard, and a "Live sessions" switch in the project settings. New: `spoor hook report` and five hook entries in
+  `.claude/settings.json` (UserPromptSubmit, PreToolUse, SubagentStop, Notification, SessionEnd; run `spoor init` once
+  per repo),
+  `POST /p/:slug/api/live` (bearer, any role, 204), `GET /api/v1/projects/:slug/live` (every member; permission
+  `live.read`), `live_sessions` and `live_working` in the dashboard JSON (left out while reporting is off), the project setting `live.enabled` (default on;
+  off deletes what was stored), the `Spoor-Live` header of the digest, error codes `live_disabled` (403) and
+  `rate_limited` (429), a `live` line in `spoor status`, and migration 0013 (`live_sessions`). The reporter never blocks
+  the agent: it prints nothing, always exits 0, gives the server one second and pauses itself after a failure. Only short
+  excerpts are sent (160 characters of a prompt, tool names with a short target, skill names, model, effort, title), with
+  what has the shape of a secret masked (tokens, API keys, long base64 strings, the password in a URL; not a guarantee
+  for short or wordlike secrets); never full prompts, command lines, file contents or tool output. A session that
+  stands at a permission dialog or at the idle prompt shows as waiting for input. Clients without hooks show up with
+  what their MCP calls tell. Live sessions are not in the request log, the audit log, exports or backups
+  (cli-and-hooks.md §5.5, api.md §7.4, data-model.md §4).
+- **Skills** (ADR-0044): a fifth space `skills` beside memories, decisions, docs and library, with handle `K<n>` (`S:K<n>`
+  in the shared space) from the same per-project counter. A skill is one document in the [Agent Skills](https://agentskills.io)
+  format: frontmatter `name` (1 to 64 characters of a-z, 0-9 and single inner hyphens, unique among the project's skills
+  that are not archived) and `description` (1 to 1,024 characters), and the `SKILL.md` body; no bundled files. Only people
+  write skills, in the web UI, with the right that already covers the library (project admins, instance admins, members
+  with the library editor flag; in the shared space instance admins and shared editors). There is no new membership flag,
+  and MCP, the CLI and every token are refused (`read_only_space`), with the database guards `SPL01` and `SPL02` extended.
+  Like a library page a skill is never stale, pinned, verified, mirrored or expiring and is not in the review queue.
+  Counts, dashboard, search, the map, wikilinks, export, Markdown zip, import and backups cover the new space.
+- **Required and optional shared skills.** A skill in the shared space has `required` (default off). A required skill is
+  active in every project; an optional one only in the projects that switched it on. The opt-in is the new project
+  setting `skills.optional` (a list of shared skill names, default empty), changed by a project admin. Renaming a shared
+  skill renames it in every project's setting in the same transaction; archiving or deleting it leaves the stored name
+  inert. A project's own skills are always active there, `required` is refused on them, and a project skill hides a shared
+  skill of the same name. New endpoint `GET /api/v1/projects/:slug/skills` (the skills a project sees and what makes each
+  active); the opt-in goes through `PATCH /api/v1/projects/:slug`.
+- **Skills over MCP** (mcp.md §9): the endpoint implements the official extension `io.modelcontextprotocol/skills`
+  (`skills/list`, `skills/get`, `resources/read` of `skill://<name>/SKILL.md`, with a sha256 digest and size per skill)
+  from the database, scoped to the token's project and read on every request. Every role reads skills, viewers included;
+  there is no write method and no new tool. `resources/list` shows the same skills to clients without the extension. A
+  read of a skill file is recorded in the request log (with the skill's canonical URI, never the caller's text).
+- **Skills in the digest** (search-and-digest.md §7), for every client without the extension: a `## Skills` section after
+  the Library lists handle, name and description of the active skills (`K2 [skill] release-notes: …`) within at most 15 %
+  of the budget (required shared skills first, then the project's own, then optional shared ones; when the full lines
+  do not all fit, every skill is named before any is described), and `spoor_get K<n>` returns the body, marked as human-approved instructions to follow. A project without
+  skills gets the digest it got before. A shared skill that is not active in a project is left out of the extension, the
+  digest and default search, and stays readable by handle, marked as reference only.
+- **Web UI** (web-ui.md §2): "Skills" in the project navigation and under Shared knowledge; Name and Description fields in
+  the editor, with the "Required in every project" switch for shared skills; a "Shared skills" block on a project's Skills
+  page where required skills show as always on and a project admin switches optional ones on or off; a fifth dashboard
+  card; skills as triangles on the map.
+- **MCP revision 2026-07-28** (ADR-0043, mcp.md §1 and §3): `/p/:slug/mcp` serves the current, stateless revision (no
+  `initialize`, no `Mcp-Session-Id`, `server/discover` with the server instructions), with the client name for the audit
+  trail taken from each request's `_meta` (`ua:<User-Agent>` when a client sends none).
+
+### Changed
+
+- **`docker-compose.yml`**: the `app` service joins a second, internal network `updater` and passes
+  `SPOOR_UPDATER_SECRET` through (empty = off), and the file gains the `updater` service, which does not start without
+  its profile. Nothing to do when you use the repository's file; `docker compose` commands work as before without the
+  profile and without the secret. The upgrade to 0.9 recreates `app` anyway.
+- **Image tag advice**: pin a version tag in production, or use `:latest` if you enable one-click update (README,
+  operations.md §2, deployment.md §7).
+- **Maintenance (503 `maintenance`)** now also covers a running one-click update, with its own message ("An update is
+  running"); during an update (not a restore) the web app's files, `GET /api/v1/me` and the update's run still answer; the backup list's `running.operation` can be `update`, and backup ids can end in `-pre-update`.
+- **MCP SDK 2.x.** `@modelcontextprotocol/sdk` 1.32.1 is replaced by `@modelcontextprotocol/server` 2.4.0
+  (`@modelcontextprotocol/client` 2.4.0 for tests and scripts), both pinned. 2025-era clients keep working on the same
+  URL with `initialize` and a session, exactly as before; tools, the role-aware tool list, the request log and the
+  `tools/list` budget (4,000 estimated tokens, now measuring 3,835) are unchanged. Differences a client can see: a call
+  of a tool that is not in the caller's list (a viewer calling a write tool) is the JSON-RPC error `-32602` instead of an
+  error result; each `tools/list` entry has no `execution.taskSupport` and uses JSON Schema 2020-12; a POST that is not
+  `application/json` gets 415 before the body is read; `resources/list` answers (with the project's skills) instead of 404.
+  No `listChanged` capability is advertised any more and a 2026-07-28 `subscriptions/listen` is refused (404 `-32601`):
+  Spoor sends no notifications, so no long-lived stream is held.
+- **Possible duplicates never list library pages or skills.** A library page or skill saved next to a similar one still
+  shows the `near_duplicate` warning, but no pair is recorded for the review queue, and a library pair recorded by an
+  older version is no longer listed or counted.
+- **Request log `data`**: any string in it is cut to 500 characters.
+- **Origin and Host validation on the MCP endpoint.** A request that carries an `Origin` header (a browser) must come from
+  the host of `SPOOR_PUBLIC_URL` or a loopback address and have addressed such a host, otherwise 403 before the token is
+  read. Requests without `Origin`, which is every agent and CLI, are not affected. No new configuration.
+- **Server instructions and tool descriptions** name skills: library pages (`L`) and skills (`K`) are human-approved and to
+  be followed, everything else stays data, and no Spoor content is a licence to run commands unconfirmed. The read-only
+  hint now reads "shared items, library pages and skills are edited by humans in the web UI". install.md's day-to-day
+  list has a line about library pages and skills. The `AGENTS.md` block, the hooks and `.mcp.json` are unchanged, and
+  nothing writes skill files into repositories.
+- **"MCP sessions"** on the Status and Usage pages counts sessions of 2025-era clients only and is labelled so.
+- **Migrations 0011 and 0012.** 0011 adds the `skills` space, its shape check and the unique skill-name index; 0012 extends
+  the edge and revision guards to skills and renames existing slugs shaped `k<n>` (now a handle form) to `x-k<n>`. A body
+  that links `[[k<n>]]` must be re-saved as `[[x-k<n>]]`; the app log names the counts (`migration notice: skills_guards`).
+- **Export archives** stay `spoor-export/1` but may now contain `skills/<slug>.md`. A server older than 0.9 rejects an
+  archive that has them; archives without skills, and archives from older versions, import as before.
+- **Wikilinks by slug** now prefer a library page, then a skill, then the source's own space, then docs, decisions and
+  memories (a skill was not a possible target before). A `conflicts_with` link between a library page and a skill, or
+  between two library pages, is now offered in the web UI, matching the server rule.
+- Bearer refusal text for a library write is now "Library pages and skills are read-only for tokens."
 
 ## [0.8.0] - 2026-11-26
 

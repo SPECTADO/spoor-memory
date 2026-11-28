@@ -64,7 +64,7 @@ const SECTIONS: { key: ReviewSection; label: string }[] = [
 const SKIP_REASONS: Record<string, string> = {
   not_found: 'not found',
   ambiguous_id: 'ambiguous id',
-  read_only_space: 'read-only here (shared or library)',
+  read_only_space: 'read-only here (shared, library or skill)',
   wrong_space: 'not applicable to this item',
   archived: 'archived (restore it first)',
   already_archived: 'already archived',

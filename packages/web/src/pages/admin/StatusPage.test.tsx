@@ -1,6 +1,7 @@
-import { screen, within } from '@testing-library/react'
+import { screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { describe, expect, it } from 'vitest'
-import { meFixture, mockApi, renderApp } from '../../test/utils'
+import { apiError, meFixture, mockApi, type Reply, renderApp } from '../../test/utils'
 import { bytes } from './StatusPage'
 
 const status = {
@@ -94,6 +95,20 @@ describe('AdminStatusPage', () => {
     expect(screen.getByRole('table', { name: 'Table sizes' })).toHaveTextContent('10 MB')
   })
 
+  it('lists every space in the items table, also one without items', async () => {
+    mockApi({
+      'GET /api/v1/me': [200, meFixture({ is_admin: true })],
+      'GET /api/v1/status': [200, status],
+    })
+    renderApp('/admin/status')
+    const table = await screen.findByRole('table', { name: 'Items by space and lifecycle' })
+    const spaces = within(table)
+      .getAllByRole('row')
+      .slice(1)
+      .map((r) => within(r).getAllByRole('cell')[0]?.textContent)
+    expect(spaces).toEqual(['memories', 'decisions', 'docs', 'library', 'skills'])
+  })
+
   it('shows the latest release next to the version, and links it when it is newer', async () => {
     mockApi({
       'GET /api/v1/me': [200, meFixture({ is_admin: true })],
@@ -159,5 +174,268 @@ describe('AdminStatusPage', () => {
     expect(bytes(512)).toBe('512 B')
     expect(bytes(1536)).toBe('1.5 KB')
     expect(bytes(null)).toBe('—')
+  })
+})
+
+describe('AdminStatusPage: one-click update', () => {
+  const NOTES_092 = 'https://github.com/SPECTADO/spoor-memory/releases/tag/v0.9.2'
+  const BACKUP = '20261128T100100Z-pre-update'
+  const UPDATE = { latest: '0.9.2', available: true, url: NOTES_092 }
+  const running = { ...status, instance: { ...status.instance, version: '0.9.1' }, update: UPDATE }
+  const updater = (over: Record<string, unknown> = {}) => ({
+    configured: true,
+    reachable: true,
+    can_update: true,
+    reason: null,
+    updater_version: '0.9.1',
+    ...over,
+  })
+  const run = (over: Record<string, unknown> = {}) => ({
+    id: '6f1c1a52-6a0e-4c56-9d0c-0c8d3b8a0001',
+    from: '0.9.1',
+    to: '0.9.2',
+    by: 'Ann',
+    state: 'running',
+    phase: 'pulling',
+    updater_phase: null,
+    deadline_at: null,
+    backup_id: null,
+    started_at: '2026-11-28T10:00:00.000Z',
+    finished_at: null,
+    error_code: null,
+    error: null,
+    warnings: [],
+    ...over,
+  })
+  const routes = (update: unknown, more: Record<string, Reply | Reply[]> = {}) =>
+    mockApi({
+      'GET /api/v1/me': [200, meFixture({ is_admin: true })],
+      'GET /api/v1/status': [200, running],
+      'GET /api/v1/status/update': [200, update],
+      ...more,
+    })
+  const button = () => screen.queryByRole('button', { name: 'Update to 0.9.2' })
+
+  it('offers "Update to x.y.z" when the updater can install the release', async () => {
+    routes({ update: UPDATE, updater: updater(), run: null })
+    renderApp('/admin/status')
+    expect(await screen.findByRole('button', { name: 'Update to 0.9.2' })).toBeEnabled()
+    const notice = screen.getByText('Spoor 0.9.2 is available').closest('[role="status"]') as HTMLElement
+    expect(notice).toHaveTextContent('A full backup is made first.')
+    expect(within(notice).getByRole('link', { name: 'Release notes' })).toHaveAttribute('href', NOTES_092)
+    expect(screen.queryByRole('dialog', { hidden: false })).not.toBeInTheDocument()
+  })
+
+  it('keeps the plain notice, without a button, when no updater is set up', async () => {
+    routes({
+      update: UPDATE,
+      updater: updater({ configured: false, reachable: false, can_update: false }),
+      run: null,
+    })
+    const { unmount } = renderApp('/admin/status')
+    const install = await screen.findByRole('region', { name: 'Installation' })
+    expect(within(install).getByRole('link', { name: 'Update available: 0.9.2' })).toHaveAttribute(
+      'href',
+      NOTES_092,
+    )
+    expect(button()).not.toBeInTheDocument()
+    expect(screen.queryByText(/Spoor 0.9.2 is available/)).not.toBeInTheDocument()
+    unmount()
+    // a server older than 0.9 answers without `updater`
+    routes({ update: UPDATE })
+    renderApp('/admin/status')
+    await screen.findByRole('region', { name: 'Installation' })
+    expect(button()).not.toBeInTheDocument()
+    expect(screen.queryByText(/Spoor 0.9.2 is available/)).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ['tag_not_latest', /only while the app runs the ":latest" image tag/],
+    ['repo_not_allowed', /local build or an image from another repository/],
+    ['updater_unreachable', /The updater service does not answer/],
+    ['leftover_previous', /container of an earlier update .* is still there/],
+    ['backups_unavailable', /Backups are not available on this instance/],
+  ])('says why it cannot update instead of the button: %s', async (reason, text) => {
+    routes({
+      update: UPDATE,
+      updater: updater({ can_update: false, reason, reachable: reason !== 'updater_unreachable' }),
+      run: null,
+    })
+    renderApp('/admin/status')
+    const title = await screen.findByText('Spoor 0.9.2 is available, but it cannot be installed from here')
+    const notice = title.closest('[role="status"]') as HTMLElement
+    expect(notice).toHaveTextContent(text)
+    expect(within(notice).getByRole('link', { name: 'operations guide, section 7' })).toBeInTheDocument()
+    expect(within(notice).getByRole('link', { name: 'Release notes' })).toHaveAttribute('href', NOTES_092)
+    expect(button()).not.toBeInTheDocument()
+  })
+
+  it('shows nothing about one-click update when the server is current', async () => {
+    mockApi({
+      'GET /api/v1/me': [200, meFixture({ is_admin: true })],
+      'GET /api/v1/status': [200, status],
+      'GET /api/v1/status/update': [
+        200,
+        {
+          update: { latest: '0.6.1', available: false, url: NOTES },
+          updater: updater({ can_update: false }),
+          run: null,
+        },
+      ],
+    })
+    renderApp('/admin/status')
+    await screen.findByRole('region', { name: 'Installation' })
+    expect(screen.queryByText(/is available/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Update to/ })).not.toBeInTheDocument()
+  })
+
+  it('confirms first, then starts the update and shows its progress', async () => {
+    const api = routes(
+      { update: UPDATE, updater: updater(), run: null },
+      {
+        'POST /api/v1/status/update/start': [202, { run: run() }],
+        'GET /api/v1/status/update/run': [200, { run: run({ phase: 'backing_up' }) }],
+        'GET /healthz': [200, { status: 'ok', version: '0.9.1', checks: {} }],
+      },
+    )
+    renderApp('/admin/status')
+    await userEvent.click(await screen.findByRole('button', { name: 'Update to 0.9.2' }))
+    const confirm = await screen.findByRole('dialog')
+    expect(within(confirm).getByRole('heading', { name: 'Update Spoor to 0.9.2' })).toBeInTheDocument()
+    expect(confirm).toHaveTextContent('This instance runs 0.9.1.')
+    expect(api.find('POST', '/api/v1/status/update/start')).toHaveLength(0)
+    await userEvent.click(within(confirm).getByRole('button', { name: 'Update now' }))
+    expect(await screen.findByRole('heading', { name: 'Updating Spoor to 0.9.2' })).toBeInTheDocument()
+    expect(api.find('POST', '/api/v1/status/update/start')[0]?.body).toEqual({ version: '0.9.2' })
+    await waitFor(() =>
+      expect(screen.getByRole('listitem', { current: 'step' })).toHaveTextContent('Backing up'),
+    )
+    // the notice with the button is gone while the update runs
+    expect(button()).not.toBeInTheDocument()
+  })
+
+  it('cancelling the confirmation starts nothing', async () => {
+    const api = routes({ update: UPDATE, updater: updater(), run: null })
+    renderApp('/admin/status')
+    await userEvent.click(await screen.findByRole('button', { name: 'Update to 0.9.2' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(api.find('POST', '/api/v1/status/update/start')).toHaveLength(0)
+    expect(button()).toBeInTheDocument()
+  })
+
+  it('opens the progress dialog again for a run that is open when the page loads', async () => {
+    const open = run({ phase: 'backing_up' })
+    routes(
+      { update: UPDATE, updater: updater({ can_update: false, reason: 'update_running' }), run: open },
+      {
+        'GET /api/v1/status/update/run': [200, { run: open }],
+        'GET /healthz': [200, { status: 'ok', version: '0.9.1', checks: {} }],
+      },
+    )
+    renderApp('/admin/status')
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByRole('heading', { name: 'Updating Spoor to 0.9.2' })).toBeInTheDocument()
+    expect(dialog).toHaveTextContent('From 0.9.1, started by Ann.')
+    expect(within(dialog).getByRole('listitem', { current: 'step' })).toHaveTextContent('Backing up')
+    expect(within(dialog).queryByRole('button')).not.toBeInTheDocument()
+    expect(screen.queryByText(/cannot be installed from here/)).not.toBeInTheDocument()
+  })
+
+  it('opens it also when only the run route answers (the maintenance gate of the update is on)', async () => {
+    const open = run({ phase: 'applying', updater_phase: 'launching', backup_id: BACKUP })
+    mockApi({
+      'GET /api/v1/me': [200, meFixture({ is_admin: true })],
+      'GET /api/v1/status': apiError(503, 'maintenance', { message: 'An update is running.' }),
+      'GET /api/v1/status/update': apiError(503, 'maintenance', { message: 'An update is running.' }),
+      'GET /api/v1/status/update/run': [200, { run: open }],
+      'GET /healthz': [200, { status: 'ok', version: '0.9.1', checks: {} }],
+    })
+    renderApp('/admin/status')
+    const dialog = await screen.findByRole('dialog', {}, { timeout: 4000 })
+    expect(within(dialog).getByRole('listitem', { current: 'step' })).toHaveTextContent('Restarting')
+  })
+
+  it('does not open a dialog for a finished run, and shows it as the last update', async () => {
+    routes({
+      update: { latest: '0.9.2', available: true, url: NOTES_092 },
+      updater: updater(),
+      run: run({
+        state: 'failed',
+        phase: 'applying',
+        updater_phase: 'rolled_back',
+        backup_id: BACKUP,
+        finished_at: '2026-11-28T10:06:00.000Z',
+        error_code: 'crash_loop',
+        error: 'The new version kept restarting; the previous version is running again.',
+        warnings: ['tag_not_restored'],
+      }),
+    })
+    renderApp('/admin/status')
+    const install = await screen.findByRole('region', { name: 'Installation' })
+    await waitFor(() => expect(install).toHaveTextContent('Last update'))
+    // a failed run shows the updater's warnings too: this one decides what the next compose command does
+    expect(install).toHaveTextContent('Do not run "docker compose up -d" or "docker compose pull" yet')
+    expect(install).toHaveTextContent('failed 0.9.1 → 0.9.2')
+    expect(install).toHaveTextContent('by Ann')
+    expect(install).toHaveTextContent(
+      'The new version kept restarting; the previous version is running again.',
+    )
+    expect(install).toHaveTextContent(`Backup made before it: ${BACKUP}`)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    // the release is still there to try again
+    expect(button()).toBeInTheDocument()
+  })
+
+  it('shows a succeeded last update with the updater warnings', async () => {
+    mockApi({
+      'GET /api/v1/me': [200, meFixture({ is_admin: true })],
+      'GET /api/v1/status': [200, { ...running, instance: { ...running.instance, version: '0.9.2' } }],
+      'GET /api/v1/status/update': [
+        200,
+        {
+          update: { latest: '0.9.2', available: false, url: NOTES_092 },
+          updater: updater({ can_update: false }),
+          run: run({
+            state: 'succeeded',
+            phase: 'applying',
+            finished_at: '2026-11-28T10:06:00.000Z',
+            warnings: ['updater_not_refreshed'],
+          }),
+        },
+      ],
+    })
+    renderApp('/admin/status')
+    const install = await screen.findByRole('region', { name: 'Installation' })
+    await waitFor(() => expect(install).toHaveTextContent('0.9.1 → 0.9.2 on'))
+    expect(install).not.toHaveTextContent('failed')
+    expect(install).toHaveTextContent('The updater service itself still runs the previous image')
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('goes back to the page after a failed update is closed', async () => {
+    const failed = run({
+      state: 'failed',
+      error_code: 'pull_failed',
+      error: 'The new image could not be downloaded. Nothing was changed.',
+    })
+    const api = routes(
+      { update: UPDATE, updater: updater(), run: null },
+      {
+        'POST /api/v1/status/update/start': [202, { run: run() }],
+        'GET /api/v1/status/update/run': [200, { run: failed }],
+      },
+    )
+    renderApp('/admin/status')
+    await userEvent.click(await screen.findByRole('button', { name: 'Update to 0.9.2' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Update now' }))
+    expect(
+      await screen.findByText('The new image could not be downloaded. Nothing was changed.'),
+    ).toBeInTheDocument()
+    const asked = api.find('GET', '/api/v1/status/update').length
+    await userEvent.click(screen.getAllByRole('button', { name: 'Close' })[1] as HTMLElement)
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    await waitFor(() => expect(api.find('GET', '/api/v1/status/update').length).toBeGreaterThan(asked))
+    expect(button()).toBeInTheDocument()
   })
 })

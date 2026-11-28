@@ -7,7 +7,7 @@ describe('graph URL state', () => {
   it('fills the defaults and sends nothing for them', () => {
     const s = parse('')
     expect(s).toMatchObject({
-      spaces: ['memories', 'decisions', 'docs', 'library'],
+      spaces: ['memories', 'decisions', 'docs', 'library', 'skills'],
       lifecycle: ['active', 'stale'],
       superseded: false,
       unlinked: false,
@@ -60,7 +60,7 @@ describe('graph URL state', () => {
   })
 
   it('an empty or unknown list falls back to the default', () => {
-    expect(parse('spaces=').spaces).toHaveLength(4)
+    expect(parse('spaces=').spaces).toHaveLength(5)
     expect(parse('lifecycle=nope').lifecycle).toEqual(['active', 'stale'])
   })
 

@@ -2,6 +2,7 @@
  * `/projects`: the projects the user can see (all of them for an instance admin) with counts, review
  * badge and role, the "Shared knowledge" card, and "New project" for instance admins.
  */
+
 import { descriptionSchema, nameSchema, projectSlugSchema, slugify } from '@spoor/shared'
 import { Globe, Plus } from 'lucide-react'
 import { type FormEvent, useState } from 'react'
@@ -10,6 +11,7 @@ import { isApiError } from '../api/client'
 import { useCreateProject, useMe, useProjects } from '../api/hooks'
 import type { ProjectListItem } from '../api/types'
 import { projectPath, SHARED_SLUG } from '../lib/paths'
+import { ALL_SPACES } from '../lib/spaces'
 import {
   Alert,
   Badge,
@@ -103,8 +105,8 @@ function SharedCard() {
         </Link>
       </h2>
       <p className="mt-1 text-sm text-muted">
-        Org-wide memories, decisions, docs and library pages. Every project can read them; humans edit them
-        here.
+        Org-wide memories, decisions, docs, library pages and skills. Every project can read them; humans edit
+        them here.
       </p>
     </article>
   )
@@ -124,8 +126,8 @@ function ProjectCard({ project: p }: { project: ProjectListItem }) {
       <p className="font-mono text-xs text-muted">{p.slug}</p>
       {p.description && <p className="mt-2 line-clamp-2 text-sm text-muted">{p.description}</p>}
       <div className="mt-auto flex flex-wrap items-end justify-between gap-2 pt-4">
-        <dl className="flex gap-4 text-sm">
-          {(['memories', 'decisions', 'docs', 'library'] as const).map((space) => (
+        <dl className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
+          {ALL_SPACES.map((space) => (
             <div key={space}>
               <dt className="text-xs text-muted capitalize">{space}</dt>
               <dd className="font-medium tabular-nums">{p.counts[space]}</dd>

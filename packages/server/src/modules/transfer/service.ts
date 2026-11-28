@@ -9,6 +9,7 @@
  * run on the request thread, not in a worker thread (a documented deviation, see docs/design/deviations.md
  * I43); their cost is bounded by the zip limits.
  */
+import { isHumanOnlySpace } from '@spoor/shared'
 import type { ServerDeps } from '../../lib/deps.js'
 import { ApiError } from '../../lib/errors.js'
 import { VERSION } from '../../version.js'
@@ -101,11 +102,11 @@ export class TransferService {
     return this.#exclusive(async () => {
       const entries = readZip(input.file, entryAllowed)
       const parsed = parseArchive(entries)
-      // library pages are written by humans with the library right (ADR-0014). `project.transfer` implies it
-      // today; the explicit check keeps the rule if that ever changes.
+      // library pages and skills are written by humans with the library right (ADR-0014, ADR-0044).
+      // `project.transfer` implies it today; the explicit check keeps the rule if that ever changes.
       const spacesIn =
         parsed.kind === 'lossless' ? parsed.items.map((i) => i.m.space) : parsed.files.map((f) => f.space)
-      if (spacesIn.includes('library')) assertLibrary()
+      if (spacesIn.some(isHumanOnlySpace)) assertLibrary()
       const defaultName = parsed.kind === 'lossless' ? parsed.manifest.project.name : 'Imported'
       const outcome = await importArchive(this.deps, {
         parsed,

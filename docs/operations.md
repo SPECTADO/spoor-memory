@@ -6,8 +6,11 @@ For whoever deploys and runs a Spoor instance. The design behind it is [design/d
 
 Two containers from `docker-compose.yml`: `db` (`pgvector/pgvector:0.8.7-pg17`, pinned by digest, volume `spoor-pgdata`) and `app`
 (the Spoor image: Node 22, the API, the MCP endpoint and the web UI on port 3000). An optional third, `caddy`, terminates TLS.
+An optional fourth, `updater` (profile `updater`, the same image started as `node dist/updater.js`, volume `spoor-updater-state`),
+installs a newer release when an instance admin asks for it; it is the only container that holds the Docker socket and it is
+off unless you switch it on (section 7, "One-click update").
 Postgres is the only state of the knowledge; the app keeps nothing else on disk that matters (the embedding model is baked into the image) except in-memory MCP
-sessions, which clients re-create after a restart, and, since 0.8, the backup directory `SPOOR_BACKUP_DIR` (volume `spoor-backups`, section 5). Losing that directory loses backups and pending Markdown zips, not data.
+sessions of 2025-era clients, which those clients re-create after a restart (clients on MCP revision 2026-07-28 have no session), and, since 0.8, the backup directory `SPOOR_BACKUP_DIR` (volume `spoor-backups`, section 5). Losing that directory loses backups and pending Markdown zips, not data.
 
 Two database roles exist on purpose. `spoor` (superuser) is used once at startup for `CREATE EXTENSION`; `spoor_app`
 (`NOSUPERUSER`, created by `deploy/initdb/01-app-role.sh` when the volume is first initialised) owns every table and serves all
@@ -25,7 +28,8 @@ docker compose ps        # app should become "healthy" (start period up to 2 min
   to a version tag (`ghcr.io/spectado/spoor-memory:0.1.0`, owner in lowercase: Docker refuses upper-case repository names) and
   run `docker compose pull && docker compose up -d`. The default `spoor-memory:local` is the tag of the local build. Version tags
   are pushed to GHCR by `.github/workflows/release.yml` when a `v*` tag is pushed (section 10). `latest` is the highest release;
-  `develop` and `sha-<short>` follow every green push to `main` (ADR-0019). Pin a version tag in production.
+  `develop` and `sha-<short>` follow every green push to `main` (ADR-0019). In production pin a version tag, or use
+  `ghcr.io/spectado/spoor-memory:latest` if you enable one-click update, which works with that tag only (section 7).
 - Startup order: the server listens at once and answers 503 `starting` to everything except `/healthz`, then runs migrations
   (forward-only, under a Postgres advisory lock, so two containers never migrate at once), seeds the `_shared` space, creates the
   bootstrap admin if the user table is empty, loads the embedding model (about 5 s) and starts the job scheduler 30 s later.
@@ -46,7 +50,8 @@ secret value) and exits 1.
 |---|---|---|
 | `POSTGRES_PASSWORD` | required | password of the `spoor` superuser (startup only). URL-safe characters only |
 | `POSTGRES_APP_PASSWORD` | required | password of the `spoor_app` runtime role, set when the volume is first created |
-| `SPOOR_IMAGE` | `spoor-memory:local` | app image; the default is the local build, set `ghcr.io/spectado/spoor-memory:<version>` to pull a published one |
+| `SPOOR_IMAGE` | `spoor-memory:local` | image of `app` and `updater`; the default is the local build, set `ghcr.io/spectado/spoor-memory:<version>` to pull a published one, or `ghcr.io/spectado/spoor-memory:latest` for one-click update (section 7) |
+| `COMPOSE_PROFILES` | unset | Docker Compose's own variable: `updater` starts the updater service, `caddy` the proxy; several are separated by commas (`caddy,updater`) |
 | `SPOOR_HTTP_PORT` | `3000` | host port |
 | `SPOOR_HTTP_BIND` | `0.0.0.0` | host address; use `127.0.0.1` behind caddy or another proxy |
 | `SPOOR_DOMAIN` | `localhost` | host name for the caddy profile |
@@ -57,7 +62,7 @@ secret value) and exits 1.
 |---|---|---|
 | `DATABASE_URL` | required | runtime role connection string (`NOSUPERUSER`). Compose builds it |
 | `DATABASE_MIGRATE_URL` | unset | superuser URL used once for `CREATE EXTENSION vector, unaccent` and a `GRANT CREATE`. Unset: the extensions must already exist and the runtime role needs `CREATE` on the database |
-| `SPOOR_PUBLIC_URL` | `http://localhost:3000` | the origin users type, no path. Drives the CSRF origin check, cookie flags (`https` gives `Secure` and `__Host-` cookies), invite and device links and install.md. Never derived from the `Host` header, so a mismatch breaks logins (section 8) |
+| `SPOOR_PUBLIC_URL` | `http://localhost:3000` | the origin users type, no path. Drives the CSRF origin check, the MCP endpoint's `Origin` check (section 7, "Upgrading to 0.9"), cookie flags (`https` gives `Secure` and `__Host-` cookies), invite and device links and install.md. Never derived from the `Host` header, so a mismatch breaks logins (section 8) |
 | `SPOOR_PORT`, `SPOOR_HOST` | `3000`, `0.0.0.0` | listen port and address inside the container |
 | `SPOOR_ADMIN_EMAIL`, `SPOOR_ADMIN_PASSWORD`, `SPOOR_ADMIN_NAME` | required on an empty database; name `Admin` | bootstrap instance admin; password 12 to 256 characters |
 | `LOG_LEVEL` | `info` | `trace` `debug` `info` `warn` `error` `fatal`; JSON lines on stdout, secrets redacted, no request bodies |
@@ -75,11 +80,26 @@ secret value) and exits 1.
 | `SPOOR_UPDATE_URL` | `https://raw.githubusercontent.com/SPECTADO/spoor-memory/main/deploy/latest-release.json` | where the update check reads the latest release (http or https). Point it at a mirror of that file if the server cannot reach GitHub |
 | `SPOOR_BACKUP_DIR` | compose: `/var/lib/spoor/backups` (named volume `spoor-backups`) | the backup directory (ADR-0038): `backups/<id>/` bundles, `exports/` (Markdown zips, safety archives), `.tmp/`. Unset = backups unavailable; the app still runs. A bind mount must be writable by uid 1000 (the image's `node` user). Scheduled backups stay off until an instance admin enables them on `/admin/backups` |
 | `SPOOR_PG_BIN_DIR` | `/usr/lib/postgresql/17/bin` in the image | pg_dump, pg_restore and psql (major 17); unset = PATH. Tools older than the database server make backups unavailable |
+| `SPOOR_UPDATER_SECRET` | unset | switches one-click update on (section 7): the secret the app shows the updater, at least 32 characters (`openssl rand -hex 32`); a shorter one is a configuration error. Compose gives the same value to both services. Unset: the app never calls an updater |
+| `SPOOR_UPDATER_URL` | `http://updater:8765` | where the updater listens (http or https); the default is the compose service on the internal `updater` network. Not passed through by the repository's compose file |
 | `SPOOR_WEB_DIR`, `SPOOR_MIGRATIONS_DIR` | set by the image | only for runs outside the image |
 | `NODE_ENV` | `production` in the image | do not change |
 
 Fixed on purpose: cookie lifetimes (sessions last 30 days, 14 idle), password hashing cost, body caps (1 MB JSON, 50 MB import
 upload), MCP session limits, scheduler cadence.
+
+### Read by the updater
+
+The `updater` service reads three variables of its own and nothing else (it does not know the database). The repository's
+compose file passes only the first; set the other two under `environment:` of the service if you need them.
+
+| variable | default | meaning |
+|---|---|---|
+| `SPOOR_UPDATER_SECRET` | required | the same value as the app's; `SPOOR_UPDATER_SECRET_FILE` works too. Missing or shorter than 32 characters: the updater prints why and exits 1 |
+| `SPOOR_UPDATER_SERVICE` | `app` | the compose service it may replace, in its own compose project |
+| `SPOOR_UPDATER_IMAGE_REPO` | `ghcr.io/spectado/spoor-memory` | the only image repository it pulls from (no tag, lower case) |
+
+Fixed on purpose: port 8765, the state directory `/state`, the Docker socket path `/var/run/docker.sock` and every timeout.
 
 ## 4. TLS
 
@@ -124,7 +144,7 @@ for two layers: the built-in bundles, and a copy of them off the machine, which 
 
 - `database.dump`: `pg_dump -Fc` of schemas `public` and `drizzle`, run by the app with the runtime role and the `postgresql-client-17`
   tools in the image (`SPOOR_PG_BIN_DIR`). It holds users (password hashes), token hashes, embeddings, history and the audit log;
-  it leaves out the contents of sessions, device codes, the request log and resource samples. Treat it as a secret. The web UI
+  it leaves out the contents of sessions, device codes, the request log, resource samples and live agent sessions. Treat it as a secret. The web UI
   has **no download** for it.
 - `projects/<slug>.zip`: one project export (with history) per project, the shared space included. These make a single project
   restorable without touching the rest, and they are plain zips you can import elsewhere.
@@ -133,13 +153,14 @@ for two layers: the built-in bundles, and a copy of them off the machine, which 
 
 A bundle is written to `.tmp/`, verified (sha256 and `pg_restore` reading the dump) and only then renamed into place; `.tmp/`
 older than 24 hours is swept. The directory is the catalog (no database table), so restoring the database never changes the list.
-Kinds: `auto` (the schedule), `manual` ("Back up now") and `pre-restore` (made before every full restore).
+Kinds: `auto` (the schedule), `manual` ("Back up now"), `pre-restore` (made before every full restore) and `pre-update`
+(made before every one-click update, section 7).
 
 **Schedule and retention.** Scheduled backups are **off** until an instance admin enables them on the page; the form is
 prefilled with three daily and two weekly backups at 03:00 UTC. Each tier (`24h`, `48h` or `7d`, keep 1 to 90) keeps the newest
 scheduled backup of each of its last N days, two-day periods or ISO weeks. Pruning runs only after a new scheduled backup was
 made and verified; a failed run never deletes anything. Never deleted automatically: manual backups, pinned ones, the newest
-verified one, and a `pre-restore` younger than 14 days. The status card and the Status page warn when backups are on and the
+verified one, and a `pre-restore` or `pre-update` younger than 14 days. The status card and the Status page warn when backups are on and the
 last good one is older than twice the cadence. Every action is in the instance audit log (`backup.create`, `backup.prune`,
 `backup.delete`, `backup.pin`, `backup.settings`). Disk use is up to roughly (backups kept) times (database size, compressed, plus
 the project zips); the page shows free space, and a backup is refused when the disk looks too small.
@@ -177,7 +198,7 @@ embeddings (embeddings are rebuilt after import), so it moves a project to anoth
 shared space exports from `/shared/settings` (instance admin). Exports and imports run one at a time.
 
 **Markdown zip.** Project Settings, Data, "Prepare Markdown zip" builds in the background a zip with a root `README.md` index and
-one Markdown file per item (`memories/`, `decisions/`, `docs/`, `library/`), without history; it reads well in any editor and
+one Markdown file per item (`memories/`, `decisions/`, `docs/`, `library/`, `skills/`), without history; it reads well in any editor and
 imports again as a folder of Markdown files. The file is kept 24 hours; each user may have three open tasks. An instance admin
 can make the same zip from a project inside a backup (Backups, Projects...).
 
@@ -226,13 +247,77 @@ large project without history (`history=0`) if its zip will not re-import. A pla
 ## 7. Upgrades
 
 1. Back up (section 5): press "Back up now" and wait for it to show as verified, or take the manual dump.
-2. `docker compose pull && docker compose up -d` (or `git pull && docker compose up -d --build`).
+2. Set the new version in `SPOOR_IMAGE` when it is pinned, then `docker compose pull && docker compose up -d` (or
+   `git pull && docker compose up -d --build`).
 3. Watch `docker compose logs -f app` until `/healthz` is `ok`.
 
-Migrations are forward-only. To roll back, restore the dump taken in step 1 and start the older image. CLI users install the version
+With one-click update enabled (below) an instance admin does all three from Admin, Status instead.
+
+Migrations are forward-only. To roll back, restore the dump taken in step 1 and start the older image. Since 0.9 an older
+image started on a database that a newer version migrated refuses to work instead of running silently ("The database is newer
+than this server", below). CLI users install the version
 that matches the server (`npm i -g spoor-memory@<server version>`, as install.md says); the pinned `npx` fallback in the hooks follows
 the server after `spoor init` is rerun and the changed `.claude/settings.json` is committed. Users do not have to watch for
 releases: after the upgrade, every session start whose CLI differs from the server says so in the digest and names both commands.
+
+**Upgrading to 0.9 (MCP SDK 2.x, skills, one-click update).** Back up first, as always; the migrations run at startup.
+Nothing new is required: the only new environment variables, service and volume belong to one-click update, which is
+optional and off.
+
+- *One-click update.* The repository's `docker-compose.yml` gains the `updater` service (it does not start without
+  `COMPOSE_PROFILES=updater`), the internal network `updater`, which `app` now joins, and the volume
+  `spoor-updater-state`. With your own compose file nothing changes until you copy those parts. To switch the feature
+  on see "One-click update" below; an instance already on `:latest` needs only the profile and the secret. From 0.9 on,
+  a server started on a database that a newer version migrated refuses to work instead of running silently.
+
+- *MCP endpoint.* The server moves from `@modelcontextprotocol/sdk` 1.32.1 to `@modelcontextprotocol/server` 2.4.0 (pinned).
+  `/p/<slug>/mcp` now serves two protocol eras on the same URL: revision 2026-07-28 (stateless: no `initialize`, no
+  `Mcp-Session-Id`) and the 2025-era revisions with `initialize` and a session, as before. Existing `.mcp.json` files, tokens
+  and clients keep working unchanged; nobody has to rerun `spoor init`. Two things to know when you run several app
+  containers behind a load balancer: a 2026-07-28 request can land on any container, while a 2025-era session still lives in
+  the memory of the container that created it (as in 0.8: the client re-initializes after a 404).
+- *Live sessions.* Migration 0013 adds the table `live_sessions`. Agent sessions report what they do to the new Live page
+  of each project through Claude Code hooks, so each repo needs one `spoor init` with the 0.9 CLI, committed
+  (`.claude/settings.json` gains five hook entries that run `spoor hook report`); until then its sessions show "activity
+  not reported". The reporter starts one short process per prompt and per tool call on the developer's machine and makes
+  one small request (`POST /p/<slug>/api/live`, 204, not in the request log); it never blocks the agent and stays silent
+  when the server is away. Teammates need the 0.9 CLI as well: an older CLI run by the new hook entries prints its help
+  text to stderr and exits 0, so nothing breaks and nothing is reported. A teammate without the CLI on PATH (only the
+  `npx` fallback of SessionStart runs) reports nothing either and shows up as an MCP client only. Retention needs no setting: the server keeps
+  the running sessions and, of the finished ones, as many as fit into five per project, always at least the newest (a
+  session beyond those that went silent without an end is dropped a day later); the hourly `purge-ephemeral` job and each new session enforce it. The server
+  refuses more than 600 events a minute per token (429) and more than 20 live sessions per person and project, and leaves
+  the table out of backups and exports. A project admin switches reporting off per project (`live.enabled` in the project
+  settings). A 0.9 CLI against an older server gets 404 and stops reporting for an hour at a time.
+- *Node.* The image stays on Node 22 and builds from source still need Node 22 or later (the SDK itself needs 20 or later).
+  Nothing changes for CLI users.
+- *Origin and Host validation.* The MCP endpoint now refuses a **browser** request from another site, as the MCP
+  specification requires: a request that carries an `Origin` header must come from the host of `SPOOR_PUBLIC_URL` or from a
+  loopback address (`localhost`, `127.0.0.1`, `[::1]`, for a local inspector), and the `Host` it addressed must be one of the
+  same; otherwise it gets 403 before the token is looked at. The comparison is by host name, the port does not matter.
+  Requests **without** `Origin`, which is every agent, CLI and server-side client, are not checked, so container DNS names
+  (`http://spoor:3000`) and Host-rewriting proxies keep working for them. Only a browser-based MCP client is affected: keep
+  `SPOOR_PUBLIC_URL` equal to the public origin and let the proxy pass `Host` through (the bundled Caddy profile does).
+- *Stricter request checks.* A POST to the MCP endpoint whose `Content-Type` is not `application/json` now gets 415 before the
+  body is read. A client that calls a tool it is not allowed to see (a viewer token calling a write tool) gets the JSON-RPC
+  error `-32602` instead of an error result. No supported client depended on either.
+- *"MCP sessions"* on Admin, Status and Usage now counts open sessions of 2025-era clients only. A falling number after
+  clients update is expected, not a fault.
+- *Migrations 0011 and 0012 (skills).* 0011 adds the `skills` space, its shape check and a unique index on the skill name;
+  0012 extends the library guards (`SPL01`, `SPL02`) to skills and renames slugs shaped `k<n>` (now reserved for skill
+  handles, `K5`) to `x-k<n>`. As with the Library release, the app log shows one line `migration notice: skills_guards: …`
+  with three counts: items renamed, items not renamed because `x-k<n>` was taken (still reachable by handle or uuid), and
+  items whose body contains `[[k<n>]]`. Open those and re-save them as `[[x-k<n>]]`; bodies are not rewritten.
+- *Who may write skills.* No new right: whoever may write the library (project admins, instance admins, members with the
+  library editor flag; in the shared space instance admins and shared editors) may write skills. Every project gets the new
+  setting `skills.optional` (default empty), which only project admins change.
+- *Export archives.* The format string stays `spoor-export/1`, but an archive, a Markdown zip or a backup's project zip of a
+  project that has skills now contains `skills/<slug>.md` entries and `skills` rows in the manifest. A server older than 0.9
+  rejects such an archive (`invalid_archive`), so upgrade the target instance before moving a project with skills to it.
+  Archives without skills import everywhere as before, and 0.9 imports archives from older versions. An import never changes
+  which optional shared skills a project has switched on.
+- *Rolling back to 0.8.x*: restore the dump taken in step 1 (a 0.8 image does not know migrations 0011 and 0012 and is not
+  supported on a 0.9 database).
 
 **Upgrading to 0.8 (Backups).** Migration 0010 adds `instance_settings`, `export_tasks` and `projects.restored_from`; nothing to
 do apart from the usual backup. The image now carries `postgresql-client-17` (the image is larger). With the repository's
@@ -296,6 +381,297 @@ Other models work by name (`SPOOR_OLLAMA_EMBED_MODEL`, `SPOOR_OLLAMA_EMBED_DIMS`
 model or dimensions later is a model change like any other (re-embed). Speed on CPU-only hosts has not been measured; Docker
 on macOS gives containers no GPU, so run Ollama natively there.
 
+### One-click update
+
+Since 0.9 an instance admin can install a newer release from Admin, Status: one button, a confirmation, and Spoor takes a
+full backup, replaces its own container, checks that the new version is healthy and goes back to the old container when it
+is not. It is **off by default** and you have to opt in on the host, because it needs something Spoor otherwise never has:
+access to Docker.
+
+**What you are trusting.** Whoever can talk to the Docker socket is root on the host: they can start any container with any
+host directory mounted. So the socket is never given to `app`, the container that serves the network, parses uploads and
+holds every dependency. It is mounted into one small extra service, `updater`, which
+
+- runs the same image with another entry point (`node dist/updater.js`): Node's standard library, zod and the version
+  compare, nothing of the web server, and it does not know the database;
+- has no published port and sits only on the compose network `updater`, which is `internal` (not reachable from outside
+  the host); the app is the only other service on it;
+- answers only requests that carry `SPOOR_UPDATER_SECRET`, and takes exactly two inputs from them: a version `x.y.z` and
+  a run id (a UUID). There is no way to hand it an image name, a container name or a command;
+- can do one thing with the socket: pull `<repository>:<x.y.z>` of its configured repository (default
+  `ghcr.io/spectado/spoor-memory`), and replace the single container of its configured service (default `app`) in its own
+  compose project with one made from that image. It refuses unless the pulled image comes from that repository, carries
+  that version in its `org.opencontainers.image.version` label and is newer than the running one. It never downgrades;
+- runs as uid 0 inside its container because the socket belongs to root, with every capability dropped, a read-only root
+  filesystem, `no-new-privileges`, 128 MB of memory and 64 processes.
+
+A compromised app can therefore ask for a newer official release to be installed, and nothing else. A compromised updater
+is a compromised host; that risk is the price of the feature, and the reason it is a separate, optional service. Pulls are
+anonymous and the image is not signature-checked beyond the registry's own digest.
+
+The updater reads the app container's definition (which includes its environment: database URL, admin password, API keys)
+to copy it into the new container. None of it is written to its log, its state file or its answers; those hold fixed codes
+and Spoor's own messages only.
+
+**Requirements.**
+
+- Docker Engine 25.0 or newer (API 1.44; tested on Engine 29) with the normal root daemon, and `docker compose`.
+  **Podman and rootless Docker are not supported**: the socket path and its ownership differ, and nothing was tested
+  there.
+- `SPOOR_IMAGE=ghcr.io/spectado/spoor-memory:latest`. A version tag, a digest, a local build or another repository is
+  refused (below).
+- A working backup directory (section 5): the update does not start without it.
+- One app container on the database. A second Spoor instance connected to it stops the update (`other_instances`).
+- The service must not use anonymous volumes (the repository's compose file has none): they would not follow it into the
+  new container.
+
+**The `:latest` rule.** One-click update works only while the service runs the floating tag `:latest` of the official
+repository. The updater moves the local `:latest` to the release it installed, so the compose file, the running container
+and the image agree afterwards and a later `docker compose up -d` has nothing to do. With `SPOOR_IMAGE` pinned to `x.y.z`
+that cannot work: the compose file would still name the old version, and the next `docker compose up -d` would quietly put
+it back. So a pin turns one-click update off (the Status page says "not `:latest`"), and that is also how you switch it off
+for a while without removing the updater: set `SPOOR_IMAGE` back to a version tag and run `docker compose up -d`.
+
+The known cost of `:latest` is that `docker compose pull && docker compose up -d` installs whatever is newest, with no
+backup taken by Spoor and no rollback; keep taking the backup first when you upgrade by hand (steps 1 to 3 above). What
+used to make a floating tag dangerous, an older image started by accident on a migrated database, is caught since 0.9: such
+a server writes nothing and says so (below, "The database is newer than this server").
+
+**Enable.**
+
+```sh
+# .env
+SPOOR_IMAGE=ghcr.io/spectado/spoor-memory:latest
+COMPOSE_PROFILES=updater                  # with caddy: COMPOSE_PROFILES=caddy,updater
+SPOOR_UPDATER_SECRET=<openssl rand -hex 32>
+```
+
+```sh
+docker compose pull && docker compose up -d
+docker compose ps        # app healthy, updater running
+```
+
+Back up first if this changes your image (from a pin or a local build to `:latest`): it is an ordinary manual upgrade to
+the newest release. `app` is recreated once, because it gets the secret and joins the `updater` network. Then open Admin,
+Status: when a newer release exists, the notice offers "Update to x.y.z", or says why it cannot (the reasons are in the
+table further down). With your own compose file, copy the `updater` service, the `updater` network, the
+`spoor-updater-state` volume and the two lines on `app` (`SPOOR_UPDATER_SECRET` and `networks: [default, updater]`) from
+the repository's `docker-compose.yml`. The updater finds the app through the Compose labels of its own project, so both
+must be services of one compose project.
+
+If the profile is on and the secret is empty or shorter than 32 characters, the updater prints the reason and exits, and
+Docker keeps restarting it; a secret shorter than 32 characters also stops the app with a configuration error.
+
+**Disable.**
+
+```sh
+docker compose rm -sf updater     # stop and remove the container that holds the socket
+# .env: remove `updater` from COMPOSE_PROFILES, empty SPOOR_UPDATER_SECRET, optionally pin SPOOR_IMAGE
+docker compose up -d              # recreates app without the secret
+docker volume rm spoor_spoor-updater-state   # optional: the updater's state file
+```
+
+Taking the profile out of `.env` alone is not enough: `docker compose up -d` leaves a container of a switched-off profile
+running. The `updater` network stays (it is empty and internal).
+
+**What happens when an admin presses "Update now".**
+
+1. *Checks.* The server refuses unless the version is the newest release it knows, backups are available, no other Spoor
+   instance is connected and no backup, restore or other update is running; then the updater runs its own checks
+   (the table below). Nothing has changed so far. The run is written to `update-state.json` in `SPOOR_BACKUP_DIR` and to
+   the audit log (`instance.update_start`).
+2. *Download.* The updater pulls `ghcr.io/spectado/spoor-memory:<x.y.z>` and checks that it is that release. Spoor works
+   as usual meanwhile. A failure here ends the run with nothing changed.
+3. *Quiet.* The scheduler and the export runner stop, MCP sessions are closed, and every request gets 503 `maintenance`
+   ("An update is running"), except `/healthz`, the web app's own files, `GET /api/v1/me` and the update's run: enough
+   for the Status page to load and show the progress when someone reloads it or opens it on another device. Requests in
+   flight get up to 30 seconds. This is where the downtime starts.
+4. *Backup.* A full backup of the now quiet database, kind `pre-update` (kept at least 14 days, listed on Admin, Backups).
+   **If it fails, the update is cancelled** and Spoor goes back to work.
+5. *Swap.* The updater starts a short-lived worker container from the **new** image (so a bug in the swap can be fixed by
+   the release that is being installed). The worker points the local `:latest` at the new image, stops the app container
+   (with its stop grace period), renames it to `<name>_spoor_prev` (`spoor-app-1_spoor_prev`) and creates and starts a new
+   container with the same name, environment, volumes, networks, ports, limits and Compose labels: what `docker compose up`
+   would have made. If any of that fails, it removes the new container, renames the old one back and starts it.
+6. *Health wait.* The worker watches the new container every 2 seconds until Docker reports it healthy and `/healthz`
+   answers `ok` with the new version. It gives up and **rolls back** when the container
+   restarts twice, exits, reports another version, or is not healthy after 10 minutes. The limit moves on, to 60 minutes at
+   most, while the container runs without a restart and `/healthz` still says `starting`, which is what a long migration
+   looks like.
+7. *Afterwards.* The new server finds the open run at its start and records it as succeeded (audit `instance.update`).
+   The worker meanwhile replaces the updater container itself, so it runs the new image too. The old updater is not
+   stopped first: it is renamed and keeps running until the new one answers, so there is always an updater to supervise
+   the worker. If that fails the old updater is put back and the run carries the warning `updater_not_refreshed`. Then
+   the worker deletes the old app container and writes its outcome, with any warnings; the server picks those up within
+   seconds (audit `instance.update_warning` when there are any) and the Status page shows them.
+
+Signed-in people stay signed in. Agents are disconnected for the downtime and reconnect on their own. Expect a few
+minutes: the backup, the stop, and a start of up to two minutes (migrations, model load). The Status page follows the run
+through the restart and shows the outcome, the name of the backup and, on a failure, the reason; the last run stays there.
+`docker compose logs updater` has the whole story, including the worker's lines.
+
+One-click update replaces the image and nothing else. It does not touch `docker-compose.yml`, `.env`, the database
+container or Caddy. When a release's upgrade notes ask for a compose or `.env` change, make it by hand (`git pull`, edit,
+`docker compose up -d`).
+
+**Why the button is not offered.** The Status page shows the reason; `GET /api/v1/status/update` has it as
+`updater.reason`.
+
+| reason | meaning and fix |
+|---|---|
+| `tag_not_latest` | `SPOOR_IMAGE` is a version tag or a digest. Use `:latest`, or keep the pin and upgrade by hand |
+| `repo_not_allowed` | the container does not run an image pulled from the official repository (a local build, `build:`, a mirror). Set `SPOOR_IMAGE`, or `SPOOR_UPDATER_IMAGE_REPO` on the updater for your own mirror |
+| `not_newer`, `version_unknown` | the running image is already that release or newer, or carries no usable version label (a `develop` or `sha-` build) |
+| `leftover_previous` | a container `…_spoor_prev` of an earlier update still exists; see "When it fails" |
+| `multiple_instances`, `not_found` | the updater's compose project has more than one container of the service (`--scale`), or none; `not_found` also when the service is not called `app` (`SPOOR_UPDATER_SERVICE`) |
+| `self_not_found` | the updater cannot find its own container or its Compose project label: it was not started by `docker compose`, or runs with a custom `hostname:` |
+| `no_shared_network` | updater and app share no network; restore `networks: [default, updater]` on `app` |
+| `anonymous_volume` | the app container has an anonymous volume; give it a name or a bind mount |
+| `docker_unreachable`, `docker_too_old` | the socket is not mounted or not answering, or the Engine is older than 25.0 |
+| `updater_unreachable` | the secret is set but the updater does not answer: profile off, container down (`docker compose ps updater`, `docker compose logs updater`), or a secret that differs between the two |
+| `updater_outdated` | the updater speaks another protocol than this server; `docker compose up -d` recreates it from the current image |
+| `backups_unavailable` | no usable backup directory (section 5) |
+| `update_running` | an update is running already |
+
+**When it fails.** The Status page (and `run` in `GET /api/v1/status/update`) names the outcome; the code is in
+`error_code`. Read `docker compose logs updater` first. The cases, from harmless to manual:
+
+- **Nothing was changed** (`pull_failed`, `image_mismatch`, `pull_timeout`, `backup_failed`, `updater_unreachable`,
+  `target_changed`, `worker_failed`, `interrupted`, or one of the reasons above): the old container never
+  stopped, or was only made quiet and went back to work. The image that was downloaded for the attempt is removed again.
+  Fix the cause (registry reachable, disk space for the image and the backup) and press the button again.
+- **Not confirmed** (`apply_timeout`): the server asked the updater to start, then heard nothing useful from it for 5
+  minutes and went back to work. Almost always nothing was changed. If the updater's worker did start after all, Spoor
+  restarts shortly afterwards; the new version then finds the run, asks the updater and records the update as succeeded
+  (or the old one comes back and records the rollback). Anything written in between is not in the `pre-update` backup.
+- **Rolled back** (`crash_loop`, `exited`, `wrong_version`, `health_timeout`, `swap_failed`, `container_gone`): the new
+  version did not come up and the old container runs again, with its data as the new version left it. The failed container
+  was removed, and its log with it; before that, its last 40 log lines were copied into the updater's log (the lines
+  starting with `  | ` in `docker compose logs updater`), which is where to read why it failed. The `pre-update` backup
+  named in the run is there if you need it, and the image of the failed release is removed from the host. The local
+  `:latest` points at the old image again (if the run carries the warning `tag_not_restored` it does not: see the table
+  of warnings before you run any compose command), but the registry's does not: a
+  `docker compose pull` would fetch the failed release, so do not pull until a fixed release is out (or pin `SPOOR_IMAGE`
+  to the running version).
+- **The database is newer than this server.** The new version ran its migrations, then failed, and was rolled back. The old
+  version finds a database it does not know and refuses to touch it: it migrates nothing, writes nothing, runs no jobs,
+  and answers only `/healthz` (503, `"status":"unhealthy"`, `"checks":{"schema":"newer"}`), 503 `schema_newer` on the API
+  and a plain page with these two ways out on every other path. It does not exit, so there is no restart loop. The
+  restore built into Spoor is not available in this state. Choose:
+
+  1. *Go forward: start the newer version again.* Nothing is lost. Right when the failure was a slow start or something
+     you have fixed since.
+
+     ```sh
+     docker compose pull app && docker compose up -d
+     docker compose logs -f app
+     ```
+
+  2. *Go back: load the `pre-update` backup into an emptied database.* Everything written after that backup is lost (the
+     backup was taken with Spoor already quiet, so that is normally nothing). The name is on the Status page before the
+     restart, in `update-state.json` and in the directory listing below.
+
+     ```sh
+     docker compose exec app ls /var/lib/spoor/backups/backups          # find <id>, e.g. 20261128T101500Z-pre-update
+     docker compose cp app:/var/lib/spoor/backups/backups/<id>/database.dump ./database.dump
+     docker compose stop app
+
+     # empty the database: drop everything the runtime role owns, give it its rights and the migration schema back
+     docker compose exec -T db psql -v ON_ERROR_STOP=1 -U spoor -d spoor <<'SQL'
+     DROP OWNED BY spoor_app;
+     GRANT CONNECT, TEMPORARY ON DATABASE spoor TO spoor_app;
+     GRANT USAGE, CREATE ON SCHEMA public TO spoor_app;
+     CREATE SCHEMA drizzle AUTHORIZATION spoor_app;
+     SQL
+
+     # load the dump in one transaction: it succeeds as a whole or changes nothing
+     docker compose exec -T db pg_restore -U spoor -d spoor --no-owner --role=spoor_app \
+       -n public -n drizzle --single-transaction --exit-on-error < ./database.dump
+
+     docker compose start app
+     ```
+
+     `DROP OWNED` removes the tables of both schemas, including the ones the newer version added; the extensions belong to
+     the superuser and stay. The `--clean` restore of section 6 is not enough here, because it leaves the newer version's
+     new tables in place. Everyone signs in again (sessions are not in a backup). Delete `./database.dump` afterwards: it
+     holds password hashes and token hashes. As after any rollback, do not `docker compose pull` until a fixed release is out.
+
+- **Outcome not known** (`unknown`, `deadline_passed`, `not_restarted`): the server that answers is the previous version
+  and went back to work, but it could not learn from the updater how the run ended (after a restart the updater did not
+  answer for two minutes, or it did not finish in time). Look at `docker compose ps` and the updater's log, then treat it
+  as one of the cases here.
+- **Stuck** (`rollback_failed`, `resume_exhausted`, `worker_failed` on a run that had started the swap): the swap stopped
+  half-way and the updater could not put the old container back. A worker that dies is resumed by the updater twice
+  before it gives up, and while a run is open without a worker the updater looks again every 15 seconds, so a Docker
+  daemon that was restarting or briefly refused a call does not end here (it gives up when Docker refused to start a
+  worker ten times in a row). After that it is your turn. Look first:
+
+  ```sh
+  docker ps -a --filter label=com.docker.compose.project=spoor --filter label=com.docker.compose.service=app
+  docker compose exec updater cat /state/update-state.json     # phase, error_code, container and image ids
+  ```
+
+  (The names here assume the compose project `spoor`, as in the repository's file; with another project name the
+  containers are `<project>-app-1` and so on.) `spoor-app-1_spoor_prev` is the old container, stopped and complete;
+  `spoor-app-1`, if it exists, is the new one. **Do
+  not run `docker compose up -d` while a `_spoor_prev` container exists**: Compose takes it for a second container of the
+  service and starts it next to the other one. To go back to the old version:
+
+  ```sh
+  docker rm -f spoor-app-1                                # the new container, if there is one
+  docker rename spoor-app-1_spoor_prev spoor-app-1
+  docker start spoor-app-1
+  # point the local tag at the image the old container runs, so the next `docker compose up -d` keeps it
+  docker tag "$(docker inspect -f '{{.Image}}' spoor-app-1)" ghcr.io/spectado/spoor-memory:latest
+  ```
+
+  To keep the new version instead, when `spoor-app-1` is healthy and only the cleanup failed:
+
+  ```sh
+  docker rm spoor-app-1_spoor_prev
+  ```
+
+  Either way finish with `docker compose restart updater`, which removes leftover worker containers. If the old version
+  then shows "The database is newer than this server", continue there.
+
+Warnings on a finished run, none of which stops Spoor:
+
+| warning | meaning and fix |
+|---|---|
+| `previous_not_removed` | the update succeeded but `spoor-app-1_spoor_prev` is still there. It blocks the next update (`leftover_previous`), and a `docker compose up -d` would start it next to the new container. Remove it first: `docker rm spoor-app-1_spoor_prev` (or `docker compose restart updater`, which removes it) |
+| `tag_not_restored` | rolled back, but the local `:latest` still names the image of the release that failed, so the next `docker compose up -d` would install it, without a backup and without the health watch. Shown on the Status page with the failed run. Before any compose command, run the `docker tag` line above (it points `:latest` at the image the running container uses); do not `docker compose pull`, which fetches the failed release again |
+| `updater_not_refreshed` | the app is updated, the updater still runs the old image. `docker compose up -d` recreates it |
+
+The updater replaces itself without a gap: the old one keeps running (as `spoor-updater-1_spoor_prev`) until the new one
+answers, and if the worker dies in the middle, whichever updater is left tidies up within 15 seconds (the new one removes
+the old; an old one whose successor never started takes its name back). So a `spoor-updater-1_spoor_prev` container
+should not stay. If one does, or no updater is running at all, remove what is left **before** `docker compose up -d`,
+which would otherwise start the leftover as a second updater on the same state volume:
+`docker rm -f spoor-updater-1_spoor_prev; docker compose up -d`. A worker container that was never cleaned up shows in
+`docker ps -a --filter label=spoor.updater.worker` and can be removed.
+
+**After an update.**
+
+- *A one-time restart is possible.* The new container is built to be what Compose would have created, so
+  `docker compose up -d` afterwards normally reports it as up to date. That was verified on Docker Engine 29 with Compose
+  5.6; another Compose version may compare differently and recreate `app` once, and it will whenever `docker-compose.yml`
+  or `.env` changed in the meantime. That restart is harmless: same image, same data.
+- *Old images stay on disk.* Each successful update leaves the previous image behind, untagged, about as large as the new
+  one. Nothing removes it for you: `docker image prune` deletes untagged images once no container uses them (all untagged
+  images on the host, not only Spoor's). The image of an attempt that failed, was rolled back or was replaced by a newer
+  request is removed by the updater itself.
+- *A value you set to the image's own default follows the image.* The updater rebuilds the container from what Docker
+  reports, and there a variable the compose file sets to exactly the old image's default looks like that default. The
+  repository's compose file has one such line, `SPOOR_PG_BIN_DIR`. After a one-click update the container has the **new**
+  image's default for it; a container Compose creates later has the compose file's value. They differ only when a release
+  changes that default, and then the image's value is the one that fits the image. If you need a fixed value, set one
+  that differs from the image default.
+- *CLI users* still install the matching CLI (`npm i -g spoor-memory@<server version>`); every session start says so
+  when the versions differ, as after any upgrade.
+
+Not part of this: automatic or scheduled updates, downgrades, a pinned tag, several app containers, private registries,
+image signature checks, updating Postgres or Caddy, and restoring the database for you after a failed migration.
+
 ### Update check
 
 The server tells instance admins when a newer Spoor release exists. This is the only outbound call it makes on its own
@@ -306,7 +682,7 @@ The server tells instance admins when a newer Spoor release exists. This is the 
   it reads at most 8 KiB of the reply and treats anything longer as a failure.
 - What it sends: nothing about you. No version, host name, instance id, user or project data; the User-Agent is `spoor`.
 - What it shows: "Update available: X.Y.Z" in the sidebar footer and on `/admin/status`, for instance admins only, linking to the
-  release notes on GitHub. The CLI's session digest prints one line a day ("Spoor X.Y.Z is available; this server runs A.B.C. Ask
+  release notes on GitHub. With one-click update enabled (above) the Status page can also install that release. The CLI's session digest prints one line a day ("Spoor X.Y.Z is available; this server runs A.B.C. Ask
   your instance admin to update."); it learns this from the server, never from GitHub itself.
 - When it fails (no network, a proxy, a bad file) nothing is shown and nothing breaks. No request waits on it.
 - Switch it off: `SPOOR_UPDATE_CHECK=off` in `.env`, then `docker compose up -d`. Air-gapped hosts can instead serve a copy of the
@@ -319,7 +695,8 @@ and image versions equal `version`, and a `url` on `https://github.com/SPECTADO/
 
 **Health.** `GET /healthz` returns `{"status":"ok","version":"…","checks":{"db","migrations","embedding"}}`. 503 `starting` means a
 check is still `pending` or `loading` (normal for the first minute); `embedding: failed` means the default provider could not load
-(wrong `SPOOR_MODEL_DIR`, a missing API key for the configured default); 503 `unhealthy` means the database is unreachable. The app
+(wrong `SPOOR_MODEL_DIR`, a missing API key for the configured default); 503 `unhealthy` means the database is unreachable, or, with `"schema":"newer"` among the checks, that a newer Spoor migrated the
+database (section 7, "When it fails"). The app
 retries startup steps every 2 s up to 30 times, then exits and Docker restarts it.
 
 **Logs.** `docker compose logs -f app` (JSON, pino). Each request line carries a request id; the same id appears in `internal` error
@@ -335,14 +712,19 @@ responses (`request_id`) and in the UI's error panels, so a user report maps to 
 | Admin, Backups says "unavailable" | the reason is on the status card: `no_backup_dir` (set `SPOOR_BACKUP_DIR`), `dir_not_writable` (a bind mount must be writable by uid 1000), `pg_tools_missing` (`SPOOR_PG_BIN_DIR` wrong or an image without `postgresql-client-17`) or `pg_version_mismatch` (the client tools are older than the Postgres server: use a client of the server's major version) |
 | backup or restore answers 503 `busy` | another backup, verify or restore (possibly in another container) holds the lock, or an import or export is running; retry in a minute |
 | restore refused: `other_instances` | another Spoor app container is connected to the database (its `application_name` starts with `spoor:`); stop it, then prepare again. `backup_too_new` means the backup has migrations this image does not know: run the newer image first |
-| every page answers 503 `maintenance` | a full restore is running (`/healthz` stays 200); the web UI shows its progress. If it stays after a failure (the dialog says "Spoor could not finish the restore": the failure came after the commit), restart the app container; `restore-state.json` in `SPOOR_BACKUP_DIR` and the `instance.restore` audit row tell what happened |
+| every page answers 503 `maintenance` | a full restore or a one-click update is running (the message says which; `/healthz` stays 200); the web UI shows its progress. An update that does not end: section 7, "When it fails". If it stays after a failed restore (the dialog says "Spoor could not finish the restore": the failure came after the commit), restart the app container; `restore-state.json` in `SPOOR_BACKUP_DIR` and the `instance.restore` audit row tell what happened |
+| every page says "The database is newer than this server", `/healthz` has `"schema":"newer"` | an older image runs on a database a newer Spoor migrated, usually after a one-click update that was rolled back; nothing was written. Two ways out in section 7, "When it fails" |
+| Admin, Status offers no "Update to x.y.z" | one-click update is not enabled, or the page names the reason (`tag_not_latest`, `updater_unreachable`, …): the table in section 7, "One-click update" |
+| the `updater` container restarts in a loop | `SPOOR_UPDATER_SECRET` is empty or shorter than 32 characters while the `updater` profile is on; its log says which |
 | login works in `curl` but the browser shows 403 `forbidden_origin` | `SPOOR_PUBLIC_URL` differs from the URL in the address bar (scheme, host or port), or a proxy rewrites `Origin` |
 | cannot log in over plain http after setting an https `SPOOR_PUBLIC_URL` | cookies are `Secure` for https origins; use the https URL |
 | device approval page shows the proxy's address | set `SPOOR_TRUST_PROXY` (section 4) |
 | `spoor login` says the settings file is tracked by git | `.claude/settings.local.json` must never be committed; `git rm --cached` it or rerun with `--untrack` |
 | agent sees 401 `invalid_token` | the token was revoked, has expired (device tokens last 90 days) or belongs to another server; run `spoor login` again |
 | agent sees 403 `token_project_mismatch` | the token is for a different project than the URL |
-| write fails with `read_only_space` | writes to the shared space are human-only by design |
+| write fails with `read_only_space` | writes to the shared space, to library pages and to skills are human-only by design |
+| a browser-based MCP client gets 403 `Forbidden: Origin not allowed` or `Host not allowed` from `/p/<slug>/mcp` | the page's origin, or the `Host` the request reached the app with, is neither the host of `SPOOR_PUBLIC_URL` nor loopback. Fix `SPOOR_PUBLIC_URL` or let the proxy pass `Host` through. Agents send no `Origin` and are never refused this way |
+| an agent does not see the project's skills as `spoor:<name>` | the client needs MCP skills support and a 2026-07-28 connection; every other client finds them in the digest (`## Skills`) and reads them with `spoor_get K<n>`. An optional shared skill must be switched on in the project (Skills page) |
 | `revision_conflict` | someone changed the item since it was read; re-read and retry (the web editor offers a compare dialog) |
 | `pushed_over_spoor_edit` | a mirrored ADR or doc was edited in the web UI; align the file or push with `--force` (needs a terminal) |
 | search says `vector search unavailable (re-embedding)` | expected during a model change (section 7); it ends at cut-over |
@@ -365,7 +747,7 @@ responses (`request_id`) and in the UI's error panels, so a user report maps to 
   weights are fetched at image build time, not at runtime.
 - Scaling out is not a goal: one container per client is the intended shape. Backups add disk use in `SPOOR_BACKUP_DIR` and a short CPU and I/O burst while `pg_dump` runs (it takes a consistent snapshot without blocking writers); the job runs at the configured UTC time.
 - Watch them on `/admin/usage` (instance admins). The `resource-sample` job records process CPU, load average, RSS, heap,
-  event-loop delay, database size and connections, app pool use, open MCP sessions and pending embeddings every 5 minutes into
+  event-loop delay, database size and connections, app pool use, open MCP sessions (2025-era clients) and pending embeddings every 5 minutes into
   `resource_samples`; `purge-ephemeral` deletes rows older than 14 days (about 4,000 small rows at most). The page draws them
   for 24 hours or 14 days, next to agent traffic from the request log. The job runs only with `SPOOR_JOBS=on`; with several
   containers the one that holds the job's lease takes the sample, and the page names its host. A failed sample shows on

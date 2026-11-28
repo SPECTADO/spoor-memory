@@ -32,8 +32,7 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { serve } from '@hono/node-server'
-import { Client as McpClient } from '@modelcontextprotocol/sdk/client/index.js'
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { Client as McpClient, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
 import { pino } from 'pino'
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest'
 import { type AppModules, createApp, createAppModules } from '../../src/app.js'
@@ -484,7 +483,17 @@ describe('DoD 2: admin sets up a project and a user; the user logs in from the r
       hooks: Record<string, unknown[]>
     }
     expect(settings.permissions.allow).toContain('mcp__spoor')
-    expect(Object.keys(settings.hooks).sort()).toEqual(['PostToolUse', 'SessionStart', 'Stop'])
+    // all but PostToolUse, SessionStart and Stop run the live-session reporter (cli-and-hooks.md 5.5)
+    expect(Object.keys(settings.hooks).sort()).toEqual([
+      'Notification',
+      'PostToolUse',
+      'PreToolUse',
+      'SessionEnd',
+      'SessionStart',
+      'Stop',
+      'SubagentStop',
+      'UserPromptSubmit',
+    ])
     for (const f of ['.mcp.json', '.claude/settings.json'])
       expect(readFileSync(join(repo, f), 'utf8')).not.toContain(token)
 
@@ -765,10 +774,12 @@ describe('DoD 3: from Claude Code', () => {
     const resolved = Object.fromEntries(
       Object.entries(headers).map(([k, v]) => [k, v.replace(/\$\{SPOOR_TOKEN\}/g, token)]),
     )
-    const client = new McpClient(MCP_CLIENT)
+    // a negotiating client: against this server it lands on revision 2026-07-28 (stateless, no session)
+    const client = new McpClient(MCP_CLIENT, { versionNegotiation: { mode: 'auto' } })
     await client.connect(
       new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: resolved } }),
     )
+    expect(client.getProtocolEra()).toBe('modern')
     try {
       const r = await client.callTool({
         name: 'spoor_decide',

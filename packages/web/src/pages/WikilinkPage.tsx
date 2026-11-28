@@ -1,14 +1,15 @@
 /**
  * `…/w/:ref` (web-ui.md §2): resolves wikilink text the way stored edges do (`GET …/resolve`), then replaces
  * itself with the item page. A miss shows "No item called …" with "Create doc" for editors, or, for a link from a
- * library page (`?from=library`), "Create library page" for holders of the library right: only a library page
- * can resolve a library page's dangling link (ADR-0014).
+ * library page or a skill (`?from=library`, `?from=skills`), "Create library page" for holders of the library
+ * right: only a human-only item can resolve their dangling links (ADR-0014).
  */
 import { Navigate, useParams, useSearchParams } from 'react-router'
 import { isApiError } from '../api/client'
 import { useResolve } from '../api/hooks'
 import { useCan } from '../components/RequireRole'
 import { projectPath, useProjectSlug } from '../lib/paths'
+import { humanOnly } from '../lib/spaces'
 import { ButtonLink, EmptyState, ErrorState, PageHeader, SkeletonRows } from '../ui'
 import { summaryPath } from './item/common'
 
@@ -17,7 +18,7 @@ export function WikilinkPage() {
   const ref = useParams().ref ?? ''
   const from = useSearchParams()[0].get('from') ?? undefined
   const resolved = useResolve(slug, ref, from)
-  const fromLibrary = from === 'library'
+  const fromLibrary = humanOnly(from)
   const editor = useCan(fromLibrary ? 'library' : 'editor')
 
   if (resolved.isPending) return <SkeletonRows rows={3} />

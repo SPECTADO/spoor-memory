@@ -4,7 +4,13 @@
  * - bearer (`/p/:slug/api`): `GET /context` for the SessionStart hook, `GET /recall` for the UserPromptSubmit hook.
  * None of them bumps `last_used_at`.
  */
-import { ANCHOR_MAX_LENGTH, MEMORY_MODE_HEADER, SERVER_VERSION_HEADER, spaces } from '@spoor/shared'
+import {
+  ANCHOR_MAX_LENGTH,
+  LIVE_HEADER,
+  MEMORY_MODE_HEADER,
+  SERVER_VERSION_HEADER,
+  spaces,
+} from '@spoor/shared'
 import type { Context } from 'hono'
 import { Hono } from 'hono'
 import { z } from 'zod'
@@ -84,6 +90,8 @@ async function contextResponse(c: Context<AppEnv>, services: SearchRouteServices
   c.header(MEMORY_MODE_HEADER, res.memoryExclusive ? 'exclusive' : 'shared')
   // and tells the user when the installed CLI differs from this version (cli-and-hooks.md section 5.1)
   c.header(SERVER_VERSION_HEADER, VERSION)
+  // and whether its live-session reporter should send (cli-and-hooks.md section 5.5): `off` pauses it for an hour
+  c.header(LIVE_HEADER, res.liveEnabled ? 'on' : 'off')
   if (q.format === 'json') {
     return c.json({
       text: res.text,

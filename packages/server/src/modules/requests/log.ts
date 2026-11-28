@@ -13,6 +13,8 @@ import { loggableError } from '../../lib/errors.js'
 export const REQUEST_QUERY_MAX = 200
 export const REQUEST_HANDLES_MAX = 50
 const DATA_LIST_MAX = 20
+/** The longest string kept in `data`, at any depth; a longer one is cut and ends with `…`. */
+export const DATA_STRING_MAX = 500
 
 /** What a handler adds to its row; every field is optional. */
 export interface RequestNote {
@@ -42,13 +44,29 @@ function clip(s: string | null | undefined, max: number): string | null {
   return line === '' ? null : line
 }
 
-/** `data` with long lists cut to 20 entries (digest file lists can hold 200). */
-function boundedData(data: Record<string, unknown> | undefined): Record<string, unknown> {
+/** A `data` value with long strings cut to 500 characters and long lists to 20 entries, at any depth. */
+function bounded(v: unknown, depth = 0): unknown {
+  if (typeof v === 'string') return v.length > DATA_STRING_MAX ? `${v.slice(0, DATA_STRING_MAX)}…` : v
+  if (v === null || typeof v !== 'object') return v
+  if (depth >= 4) return '…'
+  if (Array.isArray(v)) {
+    const head = v.slice(0, DATA_LIST_MAX).map((x) => bounded(x, depth + 1))
+    return v.length > DATA_LIST_MAX ? [...head, '…'] : head
+  }
+  const entries = Object.entries(v).filter(([, x]) => x !== undefined)
+  return Object.fromEntries(entries.slice(0, DATA_LIST_MAX).map(([k, x]) => [k, bounded(x, depth + 1)]))
+}
+
+/**
+ * `data` as it is stored: long lists cut to 20 entries (digest file lists can hold 200) and long strings to
+ * 500 characters, so no caller-supplied value makes a row large.
+ */
+export function boundedData(data: Record<string, unknown> | undefined): Record<string, unknown> {
   if (!data) return {}
   const out: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(data)) {
     if (v === undefined) continue
-    out[k] = Array.isArray(v) && v.length > DATA_LIST_MAX ? [...v.slice(0, DATA_LIST_MAX), '…'] : v
+    out[k] = bounded(v, 1)
   }
   return out
 }

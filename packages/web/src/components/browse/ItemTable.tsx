@@ -1,7 +1,9 @@
+import type { ReactNode } from 'react'
 import { Link } from 'react-router'
 import type { ItemSummary, Space } from '../../api/types'
 import { fromNow } from '../../lib/format'
 import { itemPath } from '../../lib/paths'
+import { humanOnly } from '../../lib/spaces'
 import { cx, Table, TBody, Td, THead, Th, Tr } from '../../ui'
 import { ItemBadges } from './ItemBadges'
 import { ItemQuickActions } from './ItemQuickActions'
@@ -17,14 +19,23 @@ export function ItemTable({
   items,
   canWrite,
   onTagClick,
+  rowBadge,
 }: {
   slug: string
   space: Space
   items: ItemSummary[]
   canWrite: boolean
   onTagClick?: (tag: string) => void
+  /** An extra badge after a row's own (a shared skill's required or optional). */
+  rowBadge?: (item: ItemSummary) => ReactNode
 }) {
-  const label = { memories: 'Memories', decisions: 'Decisions', docs: 'Docs', library: 'Library' }[space]
+  const label = {
+    memories: 'Memories',
+    decisions: 'Decisions',
+    docs: 'Docs',
+    library: 'Library',
+    skills: 'Skills',
+  }[space]
   return (
     <Table caption={label}>
       <THead>
@@ -33,7 +44,7 @@ export function ItemTable({
           <Th>Title</Th>
           <Th className="hidden md:table-cell">Tags</Th>
           <Th>Updated</Th>
-          {space !== 'library' && <Th className="hidden lg:table-cell">Verified</Th>}
+          {!humanOnly(space) && <Th className="hidden lg:table-cell">Verified</Th>}
           {space === 'memories' && <Th className="hidden lg:table-cell">Expires</Th>}
           {canWrite && <Th>Actions</Th>}
         </tr>
@@ -46,8 +57,9 @@ export function ItemTable({
               <Link to={itemPath(slug, item.handle)} className="font-medium text-accent hover:underline">
                 {item.title}
               </Link>
-              <div className="mt-1">
+              <div className="mt-1 flex flex-wrap items-center gap-1">
                 <ItemBadges item={item} />
+                {rowBadge?.(item)}
               </div>
             </Td>
             <Td className="hidden md:table-cell">
@@ -76,7 +88,7 @@ export function ItemTable({
                 {fromNow(item.updated_at)}
               </time>
             </Td>
-            {space !== 'library' && (
+            {!humanOnly(space) && (
               <Td className="hidden whitespace-nowrap lg:table-cell">
                 <time dateTime={item.last_verified_at} title={item.last_verified_at}>
                   {fromNow(item.last_verified_at)}

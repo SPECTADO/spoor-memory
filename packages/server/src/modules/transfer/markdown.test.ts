@@ -204,7 +204,7 @@ describe('markdownZip', () => {
       items: 7,
       active: 5,
       inactive: 2,
-      bySpace: { memories: 3, decisions: 2, docs: 1, library: 1 },
+      bySpace: { memories: 3, decisions: 2, docs: 1, library: 1, skills: 0 },
     })
   })
 

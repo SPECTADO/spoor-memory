@@ -67,6 +67,12 @@ describe('GET /api/v1/projects/:slug/dashboard', () => {
       .set({ lifecycle: 'archived', archivedAt: sql`now()`, archiveReason: 'manual' })
       .where(eq(items.id, libArchived.id))
     expect(lib.id).toBeTruthy()
+    await createItem(db(), { projectId: s.acme.id, space: 'skills' })
+    const skillArchived = await createItem(db(), { projectId: s.acme.id, space: 'skills' })
+    await db()
+      .update(items)
+      .set({ lifecycle: 'archived', archivedAt: sql`now()`, archiveReason: 'manual' })
+      .where(eq(items.id, skillArchived.id))
     expect((await ed.post(`${P}/items/${fact.id}/archive`)).status).toBe(200)
     await db().update(items).set({ lifecycle: 'stale', staleSince: sql`now()` }).where(eq(items.id, stale.id))
 
@@ -76,6 +82,7 @@ describe('GET /api/v1/projects/:slug/dashboard', () => {
       decisions: { active: 1, stale: 0, archived: 0 },
       docs: { active: 1, stale: 0, archived: 0 },
       library: { active: 1, stale: 0, archived: 1 },
+      skills: { active: 1, stale: 0, archived: 1 },
     })
     expect(d.review).toEqual({
       stale: 1,

@@ -257,17 +257,80 @@ export interface UpdatePort {
   current(): UpdateInfo | null
 }
 
+// ---- one-click update (operations.md section 7) --------------------------------------------------------
+
+/** `run` of the updater's `GET /v1/status`: the one update run it knows, open or finished. */
+export interface UpdaterRun {
+  update_id: string
+  from: string
+  to: string
+  /** `pulling`, `pulled`, `launching`, `stopping`, `starting`, `waiting`, then an outcome. */
+  phase: string
+  error_code?: string
+  warnings?: string[]
+  started_at: string
+  deadline_at?: string
+  finished_at?: string
+}
+
+export interface UpdaterStatus {
+  updater_version: string
+  run: UpdaterRun | null
+}
+
+/** Why a call to the updater failed. `refused` carries the updater's reason (a fixed code of its own). */
+export type UpdaterErrorKind = 'unreachable' | 'outdated' | 'refused' | 'failed'
+
+export class UpdaterError extends Error {
+  constructor(
+    readonly kind: UpdaterErrorKind,
+    /** `refused`: the updater's reason; `failed`: its error code or `http_<status>`. */
+    readonly reason: string | null = null,
+  ) {
+    super(reason ? `updater ${kind}: ${reason}` : `updater ${kind}`)
+    this.name = 'UpdaterError'
+  }
+}
+
+/**
+ * The optional `updater` compose service, which alone holds the Docker socket. Every call throws
+ * `UpdaterError`: `unreachable` (no answer in time), `outdated` (a protocol this server does not speak),
+ * `refused` (its own checks said no) or `failed` (any other answer).
+ */
+export interface UpdaterPort {
+  /** `false` without `SPOOR_UPDATER_SECRET`: the feature is off and no call is made. */
+  readonly enabled: boolean
+  status(): Promise<UpdaterStatus>
+  /** Every check of the updater, without side effects. */
+  preflight(version: string): Promise<{ ok: true } | { ok: false; reason: string }>
+  /** Start pulling `version` as run `updateId`; the run is then read with `status()`. */
+  pull(version: string, updateId: string): Promise<UpdaterRun>
+  /** Replace the container with the pulled image. */
+  apply(updateId: string): Promise<UpdaterRun>
+}
+
 export interface Ports {
   embeddings: EmbeddingRegistry
   search: SearchPort
   jobs: JobsPort
   updates: UpdatePort
+  updater: UpdaterPort
 }
 
 // ---- placeholder ----------------------------------------------------------------------------------------
 
 /** The update check switched off: the placeholder for tests and for `SPOOR_UPDATE_CHECK=off`. */
 export const NO_UPDATES: UpdatePort = { enabled: false, current: () => null }
+
+const noUpdater = () => Promise.reject(new UpdaterError('unreachable'))
+/** No updater configured (`SPOOR_UPDATER_SECRET` unset): the placeholder for tests too. */
+export const NO_UPDATER: UpdaterPort = {
+  enabled: false,
+  status: noUpdater,
+  preflight: noUpdater,
+  pull: noUpdater,
+  apply: noUpdater,
+}
 
 /** No chunks, no dedupe: the SearchPort before the search module is bound (src/runtime.ts) and in tests. */
 export class NoopSearchPort implements SearchPort {

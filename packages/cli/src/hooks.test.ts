@@ -133,11 +133,16 @@ describe('hook session-start', () => {
 
   it('prints nothing on resume and fork', async () => {
     const repo = makeRepo({ local: localEnv(srv.url) })
+    srv.on('POST /p/acme/api/live', { status: 204 })
     for (const source of ['resume', 'fork']) {
       const r = await hook('session-start', repo, { session_id: 's', source })
       expect(r.out).toBe('')
     }
-    expect(srv.requests).toHaveLength(0)
+    // no digest is asked for; only the live-session event goes out (cmd/live.ts)
+    expect(srv.requests.map((q) => `${q.method} ${q.path}`)).toEqual([
+      'POST /p/acme/api/live',
+      'POST /p/acme/api/live',
+    ])
   })
 
   it('keeps the marker on compact, rewrites it on clear', async () => {

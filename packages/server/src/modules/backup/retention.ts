@@ -9,7 +9,8 @@
  *
  * Keep set = per tier the newest bundle of each of the newest `keep` buckets that hold an auto bundle (a
  * verified one when the bucket has one) + the newest verified bundle of any kind (always) + pinned + ALL
- * manual + pre-restore younger than 14 days. Only auto bundles and older pre-restore bundles are ever deleted.
+ * manual + pre-restore and pre-update younger than 14 days. Only auto bundles and older pre-restore and
+ * pre-update bundles are ever deleted.
  */
 import {
   BACKUP_TIER_HOURS,
@@ -39,6 +40,7 @@ export type KeepReason =
   | 'pinned'
   | 'manual'
   | 'pre_restore_recent'
+  | 'pre_update_recent'
   /** Created after `now` (clock skew): never touched. */
   | 'future'
 
@@ -96,6 +98,9 @@ export function protectedReasons(b: RetentionBundle, newestGoodId: string | null
   if (b.kind === 'pre-restore' && now.getTime() - b.createdAt.getTime() < PRE_RESTORE_KEEP_DAYS * DAY_MS) {
     r.push('pre_restore_recent')
   }
+  if (b.kind === 'pre-update' && now.getTime() - b.createdAt.getTime() < PRE_RESTORE_KEEP_DAYS * DAY_MS) {
+    r.push('pre_update_recent')
+  }
   return r
 }
 
@@ -117,7 +122,7 @@ export function planRetention(
   const good = newestGood(bundles)?.id ?? null
   for (const b of bundles) for (const r of protectedReasons(b, good, now)) add(b.id, r)
   const del = bundles
-    .filter((b) => !keep.has(b.id) && (b.kind === 'auto' || b.kind === 'pre-restore'))
+    .filter((b) => !keep.has(b.id) && b.kind !== 'manual')
     .sort((a, b) => -byNewest(a, b))
     .map((b) => b.id)
   return { keep, delete: del }

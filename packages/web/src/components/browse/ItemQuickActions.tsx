@@ -1,6 +1,7 @@
 import { Archive, ArchiveRestore, Pin, PinOff, ShieldCheck } from 'lucide-react'
 import { useItemAction, useRestoreItem } from '../../api/hooks'
 import type { ItemAction, ItemSummary } from '../../api/types'
+import { humanOnly } from '../../lib/spaces'
 import { IconButton, useToast } from '../../ui'
 
 /**
@@ -26,8 +27,8 @@ export function ItemQuickActions({
       { onSuccess: () => toast.success(`${done} ${item.handle}`), onError: (e) => toast.error(e) },
     )
 
-  if (item.space === 'library') {
-    // library pages have no pin or verify; the caller gates the row on the library right
+  if (humanOnly(item.space)) {
+    // library pages and skills have no pin or verify; the caller gates the row on the library right
     return (
       <span className="inline-flex gap-0.5">
         {archived ? (

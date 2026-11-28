@@ -1,8 +1,11 @@
 /**
  * Item view `…/i/:ref` (web-ui.md §4.2): header with handle, title and badges; banners (new-item warnings,
  * stale, archived, superseded, expiring, mirrored, push refused); rendered Markdown; the details panel;
- * links and backlinks; actions by role. Reading never bumps `last_used_at`.
+ * links and backlinks; actions by role. A skill shows its name and description above the body, and in
+ * `_shared` whether it is required. Reading never bumps `last_used_at`.
  */
+
+import { skillMetaOf } from '@spoor/shared'
 import { CheckCheck, Pencil, Pin, PinOff } from 'lucide-react'
 import { useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router'
@@ -19,6 +22,7 @@ import type { ItemAction, ItemJson, ItemWarning } from '../../api/types'
 import { useCan } from '../../components/RequireRole'
 import { dateTime, fromNow, plural } from '../../lib/format'
 import { isShared, itemPath, projectPath, useProjectSlug } from '../../lib/paths'
+import { humanOnly, wikilinkFrom } from '../../lib/spaces'
 import {
   Alert,
   Badge,
@@ -62,10 +66,11 @@ const isExpired = (item: ItemJson) =>
 
 function ItemView({ slug, item, refetch }: { slug: string; item: ItemJson; refetch: () => void }) {
   const location = useLocation()
-  const isLibrary = item.space === 'library'
+  const isLibrary = humanOnly(item.space)
+  const skill = item.space === 'skills' ? skillMetaOf(item.extra) : null
   const canEdit = useCan('editor').allowed
   const canLibrary = useCan('library').allowed
-  // library pages are gated by the library right (never by the editor role)
+  // library pages and skills are gated by the library right (never by the editor role)
   const canWrite = isLibrary ? canLibrary : canEdit
   const isAdmin = useCan('admin').allowed
   // shared space: IA or shared editor (both pass the editor gate there); projects: project admin
@@ -86,7 +91,18 @@ function ItemView({ slug, item, refetch }: { slug: string; item: ItemJson; refet
         </p>
         <h1 className="text-xl font-semibold break-words">{item.title}</h1>
         <ItemBadges item={item} />
-        {isLibrary && <Badge>Library · human-maintained</Badge>}
+        {isLibrary && (
+          <div className="flex flex-wrap gap-1.5">
+            <Badge>{item.space === 'skills' ? 'Skill' : 'Library'} · human-maintained</Badge>
+            {item.space === 'skills' &&
+              isShared(slug) &&
+              (skill?.required ? (
+                <Badge tone="accent">required in every project</Badge>
+              ) : (
+                <Badge>optional · projects switch it on</Badge>
+              ))}
+          </div>
+        )}
       </header>
 
       <ItemActions slug={slug} item={item} canWrite={canWrite} canDelete={canDelete} refetch={refetch} />
@@ -116,7 +132,8 @@ function ItemView({ slug, item, refetch }: { slug: string; item: ItemJson; refet
         )}
         {isLibrary && !canWrite && (
           <Alert tone="info">
-            You can read this page. Editing needs the library right; ask a project admin.
+            You can read this {item.space === 'skills' ? 'skill' : 'page'}. Editing needs the library right;
+            ask a project admin.
           </Alert>
         )}
         <Banners slug={slug} item={item} canWrite={canWrite} />
@@ -124,13 +141,23 @@ function ItemView({ slug, item, refetch }: { slug: string; item: ItemJson; refet
 
       <div className="mt-4 grid gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]">
         <div className="min-w-0 space-y-6">
+          {skill && (
+            <section aria-label="Skill" className="rounded-md border border-border bg-surface px-4 py-3">
+              <dl className="space-y-2 text-sm">
+                <div>
+                  <dt className="text-xs text-muted">Name</dt>
+                  <dd className="font-mono break-all">{skill.name}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted">Description</dt>
+                  <dd className="break-words whitespace-pre-line">{skill.description}</dd>
+                </div>
+              </dl>
+            </section>
+          )}
           <section aria-label="Body" className="min-w-0">
             {item.body.trim() ? (
-              <MarkdownView
-                source={item.body}
-                slug={slug}
-                from={item.space === 'library' ? 'library' : undefined}
-              />
+              <MarkdownView source={item.body} slug={slug} from={wikilinkFrom(item.space)} />
             ) : (
               <p className="text-sm text-muted">This item has no body.</p>
             )}
@@ -302,7 +329,7 @@ function ItemActions({
               Accept
             </Button>
           )}
-          {item.space !== 'library' && (
+          {!humanOnly(item.space) && (
             <Button
               size="sm"
               disabled={busy}
@@ -323,7 +350,7 @@ function ItemActions({
               {item.pinned ? 'Unpin' : 'Pin'}
             </Button>
           )}
-          {!archived && item.space !== 'library' && (
+          {!archived && !humanOnly(item.space) && (
             <Button
               size="sm"
               disabled={busy}

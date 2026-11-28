@@ -190,3 +190,105 @@ after a restart (client re-initializes on 404 anyway). Register tools with `regi
 return text content, and signal all expected failures (viewer write, revision conflict, not found) as
 `isError: true` results. Defer MCP OAuth (PRM + AS) to phase 2; static bearer headers via `${SPOOR_TOKEN}` in
 `.mcp.json` work today in Claude Code.
+
+## Update 2026-11-28: SDK 2.x, revision 2026-07-28, the skills extension
+
+Everything above describes `@modelcontextprotocol/sdk` 1.32.1 and stays as the record of the 0.1 choice. Spoor 0.9 moved
+to the 2.x line (ADR-0043). Verified the same way: the npm registry JSON, the `.d.ts` files of the installed 2.4.0 packages,
+the official pages named below, and the integration tests in `packages/server/src/modules/mcp/`. Where a page and the
+installed types disagreed, the types won.
+
+### Versions (npm registry, 2026-11-28)
+
+| package | version | released | note |
+|---|---|---|---|
+| @modelcontextprotocol/server | 2.4.0 | 2026-10-23 | pinned; 2.0.0 stable on 2026-07-27; node >=20; `zod ^4.2.0` |
+| @modelcontextprotocol/client | 2.4.0 | 2026-10-23 | pinned, devDependency: tests and scripts only |
+| @modelcontextprotocol/core | 2.4.0 | 2026-10-23 | dependency of both |
+| @modelcontextprotocol/node, /express, /hono | 2.1.2, 2.0.2, 2.0.2 | 2026-10 | not used: Hono hands the handler `c.req.raw` directly |
+| @modelcontextprotocol/sdk (v1) | 1.32.2 | 2026-10-23 | fixes "for at least six months after the v2 release", so until about late January 2027 |
+
+Both pins are 36 days old on the day they were chosen, well past the three-day rule.
+
+### "MCP v2" is two things
+
+1. **The TypeScript SDK 2.x** (migration guide: https://ts.sdk.modelcontextprotocol.io/v2/migration/upgrade-to-v2). What
+   changed for Spoor:
+   - Packages split: `McpServer` and `WebStandardStreamableHTTPServerTransport` come from `@modelcontextprotocol/server`.
+   - Handler context: `extra` became `ctx`; the auth info is `ctx.http?.authInfo`, the request `ctx.http?.req`.
+   - Errors: `McpError` is `ProtocolError`. A call of an unknown tool is the JSON-RPC error `-32602`, no longer an
+     `isError` result. Input validation failures are still `isError` results, with a new text.
+   - HTTP: a `Content-Type` other than `application/json` is 415. Experimental tasks left the core, so `tools/list`
+     entries no longer carry `execution.taskSupport`; `$schema` is JSON Schema 2020-12.
+   - Zod must be `^4.2.0` (Spoor pins 4.6.7).
+2. **Protocol revision 2026-07-28** (https://modelcontextprotocol.io/specification/2026-07-28/changelog). Upgrading the
+   SDK alone does not serve it: the classic transports serve 2025-era clients only.
+   - Stateless: no `initialize`, no `Mcp-Session-Id`. Every request carries `_meta` with
+     `io.modelcontextprotocol/{protocolVersion,clientCapabilities,clientInfo}`; `clientInfo` is a SHOULD.
+   - `server/discover` is mandatory and is where `instructions` now live.
+   - Headers `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` on POST; a mismatch with the body is 400 `-32020`, an
+     unsupported version 400 `-32022`, an unknown method 404 `-32601`.
+   - List, read and discover results carry `ttlMs` and `cacheScope`.
+   - `capabilities.extensions` exists; Origin validation is a MUST.
+   - One endpoint may serve both eras: `initialize` selects the legacy semantics, the `_meta` envelope the modern ones.
+
+### Serving both eras (what Spoor does, verified by tests)
+
+- `createMcpHandler(factory, { legacy })` builds a server per request and serves 2026-07-28. `legacy: 'stateless'` (the
+  default) would also serve 2025-era clients without sessions; `'reject'` makes it modern-only.
+- `isLegacyRequest(request)` is the SDK's classifier. Spoor routes with it: modern requests go to
+  `createMcpHandler(…, { legacy: 'reject' })`, legacy ones to the unchanged session path (`SessionStore` over
+  `WebStandardStreamableHTTPServerTransport`), because only a session keeps the `clientInfo` of `initialize` for the write
+  provenance (section 1 above still holds for the legacy lane in 2.x).
+- On the modern lane the client name is read from the request's `_meta`; the SDK refuses a malformed `clientInfo` with
+  400 `-32602`.
+- `createMcpHandler` checks neither `Host` nor `Origin` (stated in the migration guide), and never derives `authInfo`
+  from headers: bearer auth and the Origin check stay in Spoor's own code in front. The SDK exports
+  `validateOriginHeader` and `localhostAllowedOrigins`, which Spoor uses.
+- `responseMode: 'json'` makes `createMcpHandler` warn at construction; the default `auto` already answers plain JSON
+  when no tool sends notifications.
+- `McpServer` advertises `tools.listChanged` (and `resources.listChanged`) as `true` unless the capability is
+  declared `false` first, and `createMcpHandler` serves `subscriptions/listen` streams itself, capped per handler
+  (default 1024), with the token checked only when a stream opens. Spoor publishes nothing, so it declares both
+  `false` and its route answers `subscriptions/listen` with 404 `-32601` before the SDK.
+
+### Skills extension
+
+- `io.modelcontextprotocol/skills`, SEP-2640: Final, merged 2026-09-13; the extension is at the **Beta** stage ("a Beta
+  revision may make breaking changes"). Spec: https://modelcontextprotocol.io/extensions/skills/overview.md and
+  `specification/beta/skills.mdx` in https://github.com/modelcontextprotocol/ext-skills.
+- Written against revision 2026-07-28 or later and negotiated through `server/discover`: the server declares `resources`
+  and `capabilities.extensions["io.modelcontextprotocol/skills"]` (`{}` or `{directoryRead: true}`).
+- Methods: `skills/list` and `skills/get` (required); file bytes through `resources/read`. An entry is
+  `{ uri, frontmatter, resources }`, where `resources` is the manifest `{ uri, digest: "sha256:…", size }` per file, or
+  `"dynamic"`. URIs are `skill://<name>/SKILL.md`; the last segment of the skill path must equal the frontmatter `name`.
+- No `list_changed` for skills: freshness is `ttlMs` and re-listing. To a client without the extension, `skill://`
+  resources are ordinary resources.
+- SKILL.md follows https://agentskills.io/specification: `name` 1 to 64 characters of a-z, 0-9 and hyphens with no
+  leading, trailing or double hyphen; `description` 1 to 1024 characters. Spoor validates stored skills against exactly
+  these two rules and serves a single file per skill (no bundled files, ADR-0020).
+- SDK: `@modelcontextprotocol/server/ext/skills` in 2.4.0 (beta; `attach` is marked experimental). Spoor uses
+  `new SkillsExtension({ source })` with a `SkillSource` whose `list`, `get` and `read` receive the request context, so
+  the answer is per project. `skillEntry` builds the entry and its manifest from the file bytes; `listResources` is the
+  optional hook that also lists the skills as plain resources. The SDK says skills work on both protocol versions; the
+  cache hint applies to 2026-07-28 only. `SkillsClient` (`@modelcontextprotocol/client/ext/skills`) verifies digest and
+  size; the tests use it in both lanes.
+
+### Clients (as documented on 2026-11-28; not verified by us against a real client)
+
+- **Claude Code**: MCP skills are a public beta. The docs (https://code.claude.com/docs/en/mcp) say v2.1.331 or later;
+  the changelog entry is under 2.1.332 ("Added skills from MCP servers (beta). They show as `server:skill` in the `/`
+  menu"). It needs the server connection itself at revision 2026-07-28 or later, so the SDK's "both protocol versions"
+  does not help there. Not available in `claude -p`, the Agent SDK, GitHub Actions and several login kinds; at most 100
+  skills are shown per server. Server instructions are cut at 4,096 characters (2,048 before v2.1.296).
+- **Others**, per the community-kept implementations list of ext-skills: VS Code beta since 1.147, claude.ai beta for
+  connectors, ChatGPT and Codex planned (an import feature was rolled back in November 2026), Cursor and Gemini CLI not
+  listed. The official client matrix lags that list.
+- Hence the second delivery path: the digest's Skills section plus `spoor_get K<n>` and the server instructions
+  (mcp.md §9). Codex and ChatGPT read `instructions`; OpenAI recommends the key points in the first 512 characters.
+
+### Open points
+
+- The extension is Beta and `attach` experimental: an SDK minor may change the wiring.
+- Spoor's implementation is tested with the SDK's own client only, not with Claude Code 2.1.331 or later.
+- Which clients already send 2026-07-28 requests was not measured; the legacy lane stays for as long as any do not.

@@ -2,7 +2,7 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it } from 'vitest'
 import { projectFixture, summary } from '../test/browseFixtures'
-import { meFixture, mockApi, renderApp } from '../test/utils'
+import { apiError, json, meFixture, mockApi, renderApp } from '../test/utils'
 
 const base = (role: 'viewer' | 'editor' | 'admin', extra: Record<string, never> = {}) => ({
   'GET /api/v1/me': [
@@ -214,5 +214,317 @@ describe('SpaceListPage library', () => {
     renderApp('/projects/acme/library')
     expect(await screen.findByText(/Write the guides agents must follow/)).toBeInTheDocument()
     expect(screen.getAllByRole('link', { name: 'New page' }).length).toBeGreaterThan(0)
+  })
+})
+
+describe('SpaceListPage skills', () => {
+  const empty = { items: [], next_cursor: null }
+  const entry = (
+    name: string,
+    over: Partial<{
+      origin: 'project' | 'shared'
+      required: boolean
+      enabled: boolean
+      hidden_by: string | null
+      n: number
+    }> = {},
+  ) => {
+    const origin = over.origin ?? 'shared'
+    const n = over.n ?? 1
+    const required = over.required ?? false
+    const enabled = over.enabled ?? false
+    const hidden_by = over.hidden_by ?? null
+    return {
+      item: summary({
+        id: `${origin}-${name}`,
+        handle: origin === 'shared' ? `S:K${n}` : `K${n}`,
+        project: origin === 'shared' ? '_shared' : 'acme',
+        space: 'skills',
+        number: n,
+        title: `Title of ${name}`,
+        type: null,
+      }),
+      name,
+      description: `What ${name} does and when to use it.`,
+      origin,
+      required,
+      enabled,
+      active: origin === 'project' || (hidden_by === null && (required || enabled)),
+      hidden_by,
+    }
+  }
+  const catalog = (optional: string[], can_configure: boolean, hidden = false) => ({
+    skills: [
+      ...(hidden ? [entry('write-adr', { origin: 'project', n: 4 })] : []),
+      entry('house-style', { required: true, n: 1 }),
+      entry('review-pr', { enabled: optional.includes('review-pr'), n: 2 }),
+      entry('write-adr', {
+        enabled: optional.includes('write-adr'),
+        hidden_by: hidden ? 'K4' : null,
+        n: 3,
+      }),
+    ],
+    optional,
+    can_configure,
+  })
+  const row = (name: string) => screen.getByRole('link', { name }).closest('li') as HTMLElement
+
+  it('shows the subtitle and the empty state without the right, with no pin or stale filters', async () => {
+    mockApi({
+      ...base('editor'),
+      'GET /api/v1/projects/acme/spaces/skills/items': [200, empty],
+      'GET /api/v1/projects/acme/skills': [200, { skills: [], optional: [], can_configure: false }],
+    })
+    renderApp('/projects/acme/skills')
+    expect(await screen.findByRole('heading', { name: 'Skills' })).toBeInTheDocument()
+    expect(screen.getByText(/Only people with the library right can change them/)).toBeInTheDocument()
+    expect(await screen.findByText('No skills yet')).toBeInTheDocument()
+    expect(screen.getByText('A project admin or a library editor can add skills here.')).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'New skill' })).not.toBeInTheDocument()
+    const options = within(screen.getByLabelText('Lifecycle')).getAllByRole('option')
+    expect(options.map((o) => o.textContent)).toEqual(['Active', 'Archived'])
+    expect(screen.queryByLabelText('Pinned only')).not.toBeInTheDocument()
+    expect(await screen.findByText('No shared skills yet.')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /Shared → Skills/ })).toHaveAttribute('href', '/shared/skills')
+  })
+
+  it('offers New skill and Archive/Restore to a viewer holding the library right', async () => {
+    mockApi({
+      'GET /api/v1/me': [
+        200,
+        meFixture({}, [{ project: { id: 'p-acme', slug: 'acme', name: 'Acme' }, role: 'viewer' }]),
+      ],
+      'GET /api/v1/projects/acme': [200, projectFixture('acme', 'viewer', { can_edit_library: true })],
+      'GET /api/v1/projects/acme/skills': [200, { skills: [], optional: [], can_configure: false }],
+      'GET /api/v1/projects/acme/spaces/skills/items': [
+        200,
+        {
+          items: [
+            summary({ id: 'k1', handle: 'K1', space: 'skills', number: 1, title: 'Review a PR' }),
+            summary({
+              id: 'k2',
+              handle: 'K2',
+              space: 'skills',
+              number: 2,
+              title: 'Old skill',
+              lifecycle: 'archived',
+            }),
+          ],
+          next_cursor: null,
+        },
+      ],
+    })
+    renderApp('/projects/acme/skills')
+    expect(await screen.findByRole('link', { name: 'Review a PR' })).toHaveAttribute(
+      'href',
+      '/projects/acme/i/K1',
+    )
+    expect(screen.getByRole('link', { name: 'New skill' })).toHaveAttribute(
+      'href',
+      '/projects/acme/skills/new',
+    )
+    expect(screen.getByRole('button', { name: 'Archive K1' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Restore K2' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Pin / })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Verify / })).not.toBeInTheDocument()
+    expect(screen.queryByRole('columnheader', { name: 'Verified' })).not.toBeInTheDocument()
+  })
+
+  it('lists shared skills: required always on, optional with a switch a project admin flips', async () => {
+    const m = mockApi({
+      ...base('admin'),
+      'GET /api/v1/projects/acme': [200, projectFixture('acme', 'admin')],
+      'GET /api/v1/projects/acme/spaces/skills/items': [200, empty],
+      'GET /api/v1/projects/acme/skills': [
+        [200, catalog(['gone-skill'], true)],
+        [200, catalog(['gone-skill', 'review-pr'], true)],
+      ],
+      'PATCH /api/v1/projects/acme': [200, projectFixture('acme', 'admin')],
+    })
+    renderApp('/projects/acme/skills')
+    const panel = await screen.findByRole('region', { name: 'Shared skills' })
+    const required = await within(panel).findByRole('switch', { name: 'Use house-style in this project' })
+    expect(required).toBeChecked()
+    expect(required).toBeDisabled()
+    expect(within(row('house-style')).getByText('required')).toBeInTheDocument()
+    expect(within(row('house-style')).getByText('Always on')).toBeInTheDocument()
+    expect(within(row('house-style')).getByText('S:K1')).toBeInTheDocument()
+    expect(within(row('house-style')).getByText('What house-style does and when to use it.')).toBeVisible()
+    expect(screen.getByRole('link', { name: 'house-style' })).toHaveAttribute('href', '/shared/i/K1')
+
+    const optional = within(panel).getByRole('switch', { name: 'Use review-pr in this project' })
+    expect(optional).not.toBeChecked()
+    expect(optional).toBeEnabled()
+    expect(within(row('review-pr')).getByText('optional')).toBeInTheDocument()
+    await userEvent.click(optional)
+    // the whole list is sent, with the stored name no live shared skill carries
+    await waitFor(() =>
+      expect(m.find('PATCH', '/api/v1/projects/acme')[0]?.body).toEqual({
+        settings: { skills: { optional: ['gone-skill', 'review-pr'] } },
+      }),
+    )
+    await waitFor(() =>
+      expect(within(panel).getByRole('switch', { name: 'Use review-pr in this project' })).toBeChecked(),
+    )
+    expect(await screen.findByText('review-pr is on in this project')).toBeInTheDocument()
+  })
+
+  it('switching an optional skill off drops its name from the list', async () => {
+    const m = mockApi({
+      ...base('admin'),
+      'GET /api/v1/projects/acme': [200, projectFixture('acme', 'admin')],
+      'GET /api/v1/projects/acme/spaces/skills/items': [200, empty],
+      'GET /api/v1/projects/acme/skills': [200, catalog(['review-pr', 'write-adr'], true)],
+      'PATCH /api/v1/projects/acme': [200, projectFixture('acme', 'admin')],
+    })
+    renderApp('/projects/acme/skills')
+    const on = await screen.findByRole('switch', { name: 'Use review-pr in this project' })
+    expect(on).toBeChecked()
+    await userEvent.click(on)
+    await waitFor(() =>
+      expect(m.find('PATCH', '/api/v1/projects/acme')[0]?.body).toEqual({
+        settings: { skills: { optional: ['write-adr'] } },
+      }),
+    )
+  })
+
+  it('a second switch flipped before the catalog reloads keeps the first one', async () => {
+    // the server as it behaves: the PATCH answers the stored list, the catalog GET is slow
+    let stored: string[] = []
+    let releaseRefetch: () => void = () => {}
+    let gets = 0
+    const m = mockApi({
+      ...base('admin'),
+      'GET /api/v1/projects/acme': [200, projectFixture('acme', 'admin')],
+      'GET /api/v1/projects/acme/spaces/skills/items': [200, empty],
+      'GET /api/v1/projects/acme/skills': async () => {
+        const answer = catalog([...stored], true)
+        if (++gets > 1) await new Promise<void>((r) => (releaseRefetch = r))
+        return json(200, answer)
+      },
+      'PATCH /api/v1/projects/acme': (req) => {
+        stored = [
+          ...(req.body as { settings: { skills: { optional: string[] } } }).settings.skills.optional,
+        ].sort()
+        const project = projectFixture('acme', 'admin')
+        return json(200, { ...project, settings: { ...project.settings, skills: { optional: stored } } })
+      },
+    })
+    renderApp('/projects/acme/skills')
+    const sw = (name: string) => screen.getByRole('switch', { name: `Use ${name} in this project` })
+    await userEvent.click(await screen.findByRole('switch', { name: 'Use review-pr in this project' }))
+    // on at once, from the PATCH answer, while the catalog reload is still on its way
+    await waitFor(() => expect(sw('review-pr')).toBeChecked())
+    await waitFor(() => expect(sw('write-adr')).toBeEnabled())
+    await userEvent.click(sw('write-adr'))
+    await waitFor(() => expect(m.find('PATCH', '/api/v1/projects/acme')).toHaveLength(2))
+    expect(m.find('PATCH', '/api/v1/projects/acme')[1]?.body).toEqual({
+      settings: { skills: { optional: ['review-pr', 'write-adr'] } },
+    })
+    await waitFor(() => expect(sw('write-adr')).toBeChecked())
+    expect(sw('review-pr')).toBeChecked()
+    expect(stored).toEqual(['review-pr', 'write-adr'])
+    releaseRefetch()
+  })
+
+  it('a refused change says so and leaves the switch as it was', async () => {
+    const m = mockApi({
+      ...base('admin'),
+      'GET /api/v1/projects/acme': [200, projectFixture('acme', 'admin')],
+      'GET /api/v1/projects/acme/spaces/skills/items': [200, empty],
+      'GET /api/v1/projects/acme/skills': [200, catalog([], true)],
+      'PATCH /api/v1/projects/acme': apiError(403, 'forbidden_role', { message: 'Project admins only.' }),
+    })
+    renderApp('/projects/acme/skills')
+    const off = await screen.findByRole('switch', { name: 'Use review-pr in this project' })
+    await userEvent.click(off)
+    expect(await screen.findByText(/Project admins only/)).toBeInTheDocument()
+    expect(screen.queryByText('review-pr is on in this project')).not.toBeInTheDocument()
+    const after = screen.getByRole('switch', { name: 'Use review-pr in this project' })
+    expect(after).not.toBeChecked()
+    await waitFor(() => expect(after).toBeEnabled())
+    expect(m.find('GET', '/api/v1/projects/acme/skills')).toHaveLength(1)
+  })
+
+  it('shows the state read-only to someone who cannot configure the project', async () => {
+    mockApi({
+      ...base('editor'),
+      'GET /api/v1/projects/acme/spaces/skills/items': [200, empty],
+      'GET /api/v1/projects/acme/skills': [200, catalog(['review-pr'], false)],
+    })
+    renderApp('/projects/acme/skills')
+    const on = await screen.findByRole('switch', { name: 'Use review-pr in this project' })
+    expect(on).toBeChecked()
+    expect(on).toBeDisabled()
+    const off = screen.getByRole('switch', { name: 'Use write-adr in this project' })
+    expect(off).not.toBeChecked()
+    expect(off).toBeDisabled()
+    expect(within(row('review-pr')).getByText('On')).toBeInTheDocument()
+    expect(within(row('write-adr')).getByText('Off')).toBeInTheDocument()
+    expect(screen.getByText(/A project admin switches optional skills on or off/)).toBeInTheDocument()
+  })
+
+  it('says when a project skill of the same name replaces a shared one', async () => {
+    mockApi({
+      ...base('admin'),
+      'GET /api/v1/projects/acme': [200, projectFixture('acme', 'admin')],
+      'GET /api/v1/projects/acme/spaces/skills/items': [200, empty],
+      'GET /api/v1/projects/acme/skills': [200, catalog(['write-adr'], true, true)],
+    })
+    renderApp('/projects/acme/skills')
+    const panel = await screen.findByRole('region', { name: 'Shared skills' })
+    const note = await within(panel).findByText(/has the same name and replaces it/)
+    expect(note).toHaveTextContent('Not used here: this project’s own skill K4 has the same name')
+    expect(within(note).getByRole('link', { name: 'K4' })).toHaveAttribute('href', '/projects/acme/i/K4')
+    // the project's own skills are not repeated in the shared block
+    expect(within(panel).getAllByRole('listitem')).toHaveLength(3)
+  })
+
+  it('on /shared marks each skill required or optional and has no shared block', async () => {
+    const m = mockApi({
+      'GET /api/v1/me': [200, meFixture({ is_admin: true })],
+      'GET /api/v1/projects/_shared': [200, projectFixture('_shared', 'admin')],
+      'GET /api/v1/projects/_shared/spaces/skills/items': [
+        200,
+        {
+          items: [
+            summary({ id: 'shared-house-style', handle: 'K1', space: 'skills', title: 'House style' }),
+            summary({ id: 'shared-review-pr', handle: 'K2', space: 'skills', title: 'Review a PR' }),
+          ],
+          next_cursor: null,
+        },
+      ],
+      'GET /api/v1/projects/_shared/skills': [
+        200,
+        {
+          skills: [
+            { ...entry('house-style', { required: true, n: 1 }), origin: 'project' },
+            { ...entry('review-pr', { n: 2 }), origin: 'project' },
+          ],
+          optional: [],
+          can_configure: true,
+        },
+      ],
+    })
+    renderApp('/shared/skills')
+    const first = (await screen.findByRole('link', { name: 'House style' })).closest('tr') as HTMLElement
+    expect(await within(first).findByText('required')).toBeInTheDocument()
+    const second = screen.getByRole('link', { name: 'Review a PR' }).closest('tr') as HTMLElement
+    expect(within(second).getByText('optional')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'New skill' })).toHaveAttribute('href', '/shared/skills/new')
+    expect(screen.queryByRole('region', { name: 'Shared skills' })).not.toBeInTheDocument()
+    expect(screen.getByText(/A required skill is given to the agents of every project/)).toBeInTheDocument()
+    expect(m.find('GET', '/api/v1/projects/_shared/skills')).toHaveLength(1)
+  })
+
+  it('does not ask for the catalog on other spaces', async () => {
+    const m = mockApi({
+      ...base('viewer'),
+      'GET /api/v1/projects/acme/spaces/library/items': [200, empty],
+    })
+    renderApp('/projects/acme/library')
+    expect(await screen.findByText('No library pages yet')).toBeInTheDocument()
+    expect(m.find('GET', '/api/v1/projects/acme/skills')).toHaveLength(0)
+    expect(screen.queryByRole('region', { name: 'Shared skills' })).not.toBeInTheDocument()
   })
 })

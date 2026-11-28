@@ -26,6 +26,12 @@ describe('parseHandle', () => {
     expect(parseHandle('S:L3')).toEqual({ kind: 'library', number: 3, shared: true })
     expect(parseHandle('S:l3')).toEqual({ kind: 'library', number: 3, shared: true })
   })
+  it('parses skill handles in either case', () => {
+    expect(parseHandle('K5')).toEqual({ kind: 'skill', number: 5, shared: false })
+    expect(parseHandle('k5')).toEqual({ kind: 'skill', number: 5, shared: false })
+    expect(parseHandle('S:K5')).toEqual({ kind: 'skill', number: 5, shared: true })
+    expect(parseHandle('S:k5')).toEqual({ kind: 'skill', number: 5, shared: true })
+  })
   it('rejects non handles', () => {
     for (const x of [
       '',
@@ -35,6 +41,9 @@ describe('parseHandle', () => {
       'M3',
       'D3',
       's:L3',
+      's:K3',
+      'K',
+      'K3x',
       'L',
       'L3x',
       'lab',
@@ -57,9 +66,11 @@ describe('formatHandle', () => {
     expect(formatHandle('doc', 2, true)).toBe('S:d2')
     expect(formatHandle('library', 3)).toBe('L3')
     expect(formatHandle('library', 3, true)).toBe('S:L3')
+    expect(formatHandle('skill', 5)).toBe('K5')
+    expect(formatHandle('skill', 5, true)).toBe('S:K5')
   })
   it('round-trips with parseHandle', () => {
-    for (const h of ['m1', 'd99', 'ADR-0012', 'S:m4', 'S:ADR-0003', 'L3', 'S:L12']) {
+    for (const h of ['m1', 'd99', 'ADR-0012', 'S:m4', 'S:ADR-0003', 'L3', 'S:L12', 'K5', 'S:K40']) {
       const p = parseHandle(h)
       expect(p && formatHandle(p.kind, p.number, p.shared)).toBe(h)
     }
@@ -79,6 +90,10 @@ describe('canonicalRef', () => {
     expect(canonicalRef('L3')).toBe('l3')
     expect(canonicalRef('l3')).toBe('l3')
   })
+  it('lower-cases skill handles', () => {
+    expect(canonicalRef('K5')).toBe('k5')
+    expect(canonicalRef('k5')).toBe('k5')
+  })
 })
 
 describe('space and handle tables', () => {
@@ -86,6 +101,7 @@ describe('space and handle tables', () => {
     expect(refHandle('memories', 42, null)).toBe('m42')
     expect(refHandle('docs', 7, null)).toBe('d7')
     expect(refHandle('library', 3, null)).toBe('l3')
+    expect(refHandle('skills', 5, null)).toBe('k5')
     expect(refHandle('decisions', 12, 7)).toBe('adr-7')
   })
   it('the two tables are inverse and cover every space', () => {

@@ -76,6 +76,13 @@ export const commands: Command[] = [
     hook: true,
   },
   {
+    path: ['hook', 'report'],
+    summary:
+      'Claude Code hooks: report what the session does to the Live page (always exits 0, prints nothing)',
+    usage: 'spoor hook report',
+    hook: true,
+  },
+  {
     path: ['hook', 'post-tool-use'],
     summary: 'Claude Code PostToolUse hook (always exits 0)',
     usage: 'spoor hook post-tool-use',

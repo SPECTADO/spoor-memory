@@ -35,7 +35,7 @@
  */
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { PassThrough, pipeline, Transform, Writable } from 'node:stream'
 import {
@@ -53,7 +53,6 @@ import {
 } from '@spoor/shared'
 import { eq, sql } from 'drizzle-orm'
 import { z } from 'zod'
-import { appApplicationName } from '../../db/client.js'
 import { instanceSettings, users } from '../../db/schema.js'
 import { actorLabel } from '../../lib/auth-context.js'
 import type { ServerDeps } from '../../lib/deps.js'
@@ -61,11 +60,12 @@ import { ApiError, loggableError } from '../../lib/errors.js'
 import { VERSION } from '../../version.js'
 import { PasswordHasher, type UserContext } from '../auth/index.js'
 import { readDumpThroughPgRestore } from './bundle.js'
-import { type BundleEntry, DUMP_FILE, FILE_MODE } from './catalog.js'
+import { type BundleEntry, DUMP_FILE } from './catalog.js'
 import type { HeldLock } from './lock.js'
 import { MaintenanceGate } from './maintenance.js'
 import { currentMigration } from './migrations.js'
-import { PgToolError, type PgTools } from './pgtools.js'
+import type { PgTools } from './pgtools.js'
+import { assertNoOtherInstances, type BackgroundHost, shortError, writeJsonFileAtomic } from './quiet.js'
 import type { BackupService } from './service.js'
 import {
   BACKUP_SETTINGS_KEY,
@@ -98,15 +98,9 @@ export const RESTORE_PG_RESTORE_ARGS: readonly string[] = [
 export const RESTORE_PSQL_ARGS: readonly string[] = ['-X', '-q', '-v', 'ON_ERROR_STOP=1']
 
 /** What the restore needs from the rest of the app (wired in src/app.ts). */
-export interface RestoreHost {
-  /** Stop the scheduler and the export task runner (each waits for its running work). */
-  stopBackground(): Promise<void>
-  /** Close every MCP session. */
-  closeSessions(): void
+export interface RestoreHost extends BackgroundHost {
   /** The startup steps again: migrations, `_shared`, job lock rows, bootstrap admin, embedding targets. */
   startupSteps(): Promise<void>
-  /** Start the scheduler (when it ran before) and the export task runner again. */
-  startBackground(): Promise<void>
 }
 
 export interface RestoreServiceOptions {
@@ -457,22 +451,6 @@ export async function runRestoreTransaction(
 
 // ---- the service ----------------------------------------------------------------------------------------
 
-/** A short, safe message for the status (no stack, at most one line of a tool's stderr). */
-function shortError(err: unknown): string {
-  // psql: the server's ERROR line, not the CONTEXT line that follows it
-  if (err instanceof PgToolError) {
-    const line = /^(?:psql:[^\n]*?)?ERROR:\s+(.+)$/m.exec(err.stderr)?.[1]
-    if (line) return `${err.tool}: ${line}`.slice(0, 300)
-  }
-  const msg =
-    err instanceof ApiError
-      ? (err.publicMessage ?? err.message)
-      : err instanceof Error
-        ? err.message
-        : String(err)
-  return (msg.split('\n')[0] ?? '').slice(0, 300)
-}
-
 export class RestoreService {
   readonly gate = new MaintenanceGate()
   readonly #hasher = new PasswordHasher()
@@ -523,20 +501,8 @@ export class RestoreService {
   }
 
   /** 409 `other_instances` when another Spoor process is connected to this database. */
-  async #assertAlone(): Promise<void> {
-    const res = await this.deps.db.execute<{ n: number }>(
-      sql`SELECT count(*)::int AS n FROM pg_stat_activity
-          WHERE datname = current_database() AND pid <> pg_backend_pid()
-            AND application_name LIKE 'spoor:%' AND application_name <> ${appApplicationName()}`,
-    )
-    const n = Number(res.rows[0]?.n ?? 0)
-    if (n > 0) {
-      throw new ApiError('other_instances', {
-        message: `Other Spoor instances are connected to the database (${n} connection(s)).`,
-        hint: 'Stop every other Spoor container first; the restore needs the database to itself.',
-        details: { count: n },
-      })
-    }
+  #assertAlone(): Promise<void> {
+    return assertNoOtherInstances(this.deps.db)
   }
 
   #sweepTokens(now: number) {
@@ -796,7 +762,7 @@ export class RestoreService {
 
     // 2. the gate; 3. quiet the process
     await this.#setPhase(root, state, 'maintenance')
-    this.gate.enable()
+    this.gate.enable('restore')
     let restarted = false
     const reopen = async () => {
       if (!restarted) {
@@ -1054,16 +1020,6 @@ export async function readStateFile(root: string): Promise<RestoreStateFile | nu
 }
 
 /** Atomic: a sibling temp file (0600), then rename. */
-export async function writeStateFile(root: string, state: RestoreStateFile): Promise<void> {
-  const tmp = join(root, `.${RESTORE_STATE_FILE}.${randomBytes(6).toString('hex')}`)
-  try {
-    await writeFile(tmp, `${JSON.stringify(stateFileSchema.parse(state), null, 2)}\n`, {
-      mode: FILE_MODE,
-      flag: 'wx',
-    })
-    await rename(tmp, join(root, RESTORE_STATE_FILE))
-  } catch (err) {
-    await rm(tmp, { force: true })
-    throw err
-  }
+export function writeStateFile(root: string, state: RestoreStateFile): Promise<void> {
+  return writeJsonFileAtomic(root, RESTORE_STATE_FILE, stateFileSchema.parse(state))
 }

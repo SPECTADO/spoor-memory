@@ -64,7 +64,7 @@ describe('startup', () => {
       },
     })
     expect(migrated).toBe(true)
-    expect(state).toEqual({ db: 'ok', migrations: 'ok', embedding: 'ok', ready: true })
+    expect(state).toEqual({ db: 'ok', migrations: 'ok', embedding: 'ok', ready: true, schemaNewer: false })
     const after = await healthz(app)
     expect(after).toEqual({
       status: 200,
@@ -103,7 +103,13 @@ describe('startup', () => {
     }
     const { rt, state, app, clock } = build(provider)
     await expect(startup(rt, state, { migrate: async () => {} })).rejects.toThrow('model files missing')
-    expect(state).toEqual({ db: 'ok', migrations: 'ok', embedding: 'failed', ready: false })
+    expect(state).toEqual({
+      db: 'ok',
+      migrations: 'ok',
+      embedding: 'failed',
+      ready: false,
+      schemaNewer: false,
+    })
     const h = await healthz(app)
     expect(h.status).toBe(503)
     expect(h.body.checks.embedding).toBe('failed')

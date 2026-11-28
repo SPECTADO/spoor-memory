@@ -311,3 +311,89 @@ describe('library item view', () => {
     expect(kind().map((o) => o.textContent)).not.toContain('conflicts with')
   })
 })
+
+describe('skill item view', () => {
+  const skill = (over = {}) =>
+    itemFixture({
+      id: 'id-k3',
+      handle: 'K3',
+      space: 'skills',
+      number: 3,
+      type: null,
+      confidence: null,
+      slug: 'review-pr',
+      title: 'Review a PR',
+      body: 'Follow [[house-rules]].\n',
+      extra: { name: 'review-pr', description: 'Review a pull request. Use when asked to.', license: 'MIT' },
+      ...over,
+    })
+  const routes = (role: 'viewer' | 'editor' | 'admin', can: boolean, slug = 'acme', item = skill()) => ({
+    ...baseRoutes(role, slug, { can_edit_library: can }),
+    [`GET /api/v1/projects/${slug}/items/K3`]: [200, item] as [number, unknown],
+    [`GET /api/v1/projects/${slug}/items/K3/edges`]: noEdges,
+  })
+
+  it('shows the name and description above the body, and no Pin, Verify or Supersede', async () => {
+    mockApi(routes('editor', true))
+    renderApp('/projects/acme/i/K3')
+    await screen.findByRole('heading', { level: 1, name: 'Review a PR' })
+    expect(screen.getByText('Skill · human-maintained')).toBeInTheDocument()
+    const meta = screen.getByRole('region', { name: 'Skill' })
+    expect(within(meta).getByText('review-pr')).toBeInTheDocument()
+    expect(within(meta).getByText('Review a pull request. Use when asked to.')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Edit' })).toHaveAttribute('href', '/projects/acme/i/K3/edit')
+    expect(screen.getByRole('button', { name: 'Archive' })).toBeInTheDocument()
+    for (const n of ['Pin', 'Unpin', 'Verify', 'Supersede', 'Accept'])
+      expect(screen.queryByRole('button', { name: n })).not.toBeInTheDocument()
+    expect(screen.queryByText('Last verified')).not.toBeInTheDocument()
+    // a project's own skill is neither required nor optional
+    expect(screen.queryByText(/required in every project|projects switch it on/)).not.toBeInTheDocument()
+    // only the keys that are not the skill's own count as extra metadata
+    expect(screen.getByText(/Extra metadata \(1\)/)).toBeInTheDocument()
+  })
+
+  it('an editor without the library right can only read, and is told so', async () => {
+    mockApi(routes('editor', false))
+    renderApp('/projects/acme/i/K3')
+    await screen.findByRole('heading', { level: 1, name: 'Review a PR' })
+    expect(screen.getByText(/You can read this skill\. Editing needs the library right/)).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Edit' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Archive' })).not.toBeInTheDocument()
+  })
+
+  it('in /shared says whether the skill is required or optional', async () => {
+    mockApi(routes('admin', true, '_shared', skill({ extra: { ...skill().extra, required: true } })))
+    const first = renderApp('/shared/i/K3')
+    expect(await screen.findByText('required in every project')).toBeInTheDocument()
+    first.unmount()
+    mockApi(routes('admin', true, '_shared'))
+    renderApp('/shared/i/K3')
+    expect(await screen.findByText('optional · projects switch it on')).toBeInTheDocument()
+  })
+
+  it('wikilinks resolve with from=skills', async () => {
+    mockApi(routes('viewer', false))
+    renderApp('/projects/acme/i/K3')
+    expect(await screen.findByRole('link', { name: 'house-rules' })).toHaveAttribute(
+      'href',
+      '/projects/acme/w/house-rules?from=skills',
+    )
+  })
+
+  it('the Add link picker offers the Skills space', async () => {
+    mockApi({
+      ...routes('viewer', true),
+      'GET /api/v1/projects/acme/spaces/memories/items': [200, { items: [], next_cursor: null }],
+    })
+    renderApp('/projects/acme/i/K3')
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: 'Add link' }))
+    const dialog = await screen.findByRole('dialog')
+    const spaces = within(dialog)
+      .getAllByRole('option')
+      .map((o) => o.textContent)
+    expect(spaces).toEqual(expect.arrayContaining(['Memories', 'Decisions', 'Docs', 'Library', 'Skills']))
+    const kinds = within(within(dialog).getByLabelText('Kind')).getAllByRole('option')
+    expect(kinds.map((o) => o.textContent)).toEqual(['refines', 'supports', 'depends on'])
+  })
+})

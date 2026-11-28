@@ -1,12 +1,14 @@
 /**
  * `/projects/:slug` and `/shared`: counts per space, the status overview (14-day activity and basic numbers),
- * the review queue summary, the last 15 changes from the audit log, the digest preview, the latest agent
+ * the number of agent sessions live right now, the review queue summary, the last 15 changes from the audit
+ * log, the digest preview, the latest agent
  * activity (the last read and write for everyone, the newest requests for admins), and how to connect a
  * repository, a teammate or a new project (api.md §4.1, §7.1, §11.1, ADR-0018).
  *
  * The dashboard query refetches every minute while the tab is visible (`useDashboard`); each refetch also
  * refreshes the project (name and description in the header). A refetch keeps the page on screen.
  */
+
 import { isReleaseVersion, REVIEW_SECTIONS, type ReviewSection } from '@spoor/shared'
 import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef } from 'react'
@@ -17,6 +19,7 @@ import type { DashboardJson, DashboardRequestJson, LastRequestJson, Space } from
 import { useCan } from '../components/RequireRole'
 import { dayLabel, fromNow } from '../lib/format'
 import { graphPath, isShared, itemPath, projectPath, useProjectSlug } from '../lib/paths'
+import { humanOnly } from '../lib/spaces'
 import { useNow } from '../lib/useNow'
 import {
   Badge,
@@ -37,6 +40,7 @@ const SPACES: { space: Space; label: string }[] = [
   { space: 'decisions', label: 'Decisions' },
   { space: 'docs', label: 'Docs' },
   { space: 'library', label: 'Library' },
+  { space: 'skills', label: 'Skills' },
 ]
 
 export const REVIEW_LABEL: Record<ReviewSection, string> = {
@@ -106,7 +110,7 @@ export function DashboardPage() {
             onRetry={() => dash.refetch()}
           />
           <Counts slug={slug} counts={dash.data.counts} links={dash.data.links} />
-          <Status shared={shared} data={dash.data} />
+          <Status slug={slug} shared={shared} data={dash.data} />
           <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_22rem]">
             <Recent slug={slug} recent={dash.data.recent} />
             <div className="min-w-0 space-y-8">
@@ -202,7 +206,7 @@ function Counts({
                 <span className="ml-1 text-sm font-normal text-muted">active</span>
               </p>
               <p className="mt-1 flex gap-3 text-sm text-muted">
-                <span>{space === 'library' ? 'never stale' : `${c.stale} stale`}</span>
+                <span>{humanOnly(space) ? 'never stale' : `${c.stale} stale`}</span>
                 <span>{c.archived} archived</span>
               </p>
             </li>
@@ -393,10 +397,19 @@ function LastRequest({ r }: { r: LastRequestJson | null }) {
 
 const num = (n: number) => n.toLocaleString('en')
 
-function Tile({ label, value, hint }: { label: string; value: string; hint?: string }) {
+/** `to` makes the label a link to the page behind the number. */
+function Tile({ label, value, hint, to }: { label: string; value: string; hint?: string; to?: string }) {
   return (
     <div className="min-w-0 rounded-md border border-border bg-bg p-3">
-      <dt className="text-xs text-muted">{label}</dt>
+      <dt className="text-xs text-muted">
+        {to ? (
+          <Link to={to} className="text-accent underline">
+            {label}
+          </Link>
+        ) : (
+          label
+        )}
+      </dt>
       <dd className="mt-1 text-xl font-semibold tabular-nums">{value}</dd>
       {hint && <dd className="text-xs text-muted">{hint}</dd>}
     </div>
@@ -406,9 +419,10 @@ function Tile({ label, value, hint }: { label: string; value: string; hint?: str
 /**
  * Activity overview and basic numbers for every member (counts only). Active, stale and review totals come
  * from the payload's counts, so they show even when an older server sends no `stats`. On `_shared` only the
- * audit-based parts show: it has no request log.
+ * audit-based parts show: it has no request log and no live sessions. "Agents live now" links to the Live
+ * page; the server sends its numbers from 0.9 on and only while the project has live reporting on.
  */
-function Status({ shared, data }: { shared: boolean; data: DashboardJson }) {
+function Status({ slug, shared, data }: { slug: string; shared: boolean; data: DashboardJson }) {
   const st = data.stats
   const lifecycle = Object.values(data.counts)
   const active = lifecycle.reduce((n, c) => n + c.active, 0)
@@ -425,6 +439,14 @@ function Status({ shared, data }: { shared: boolean; data: DashboardJson }) {
         Status
       </h2>
       <dl aria-label="Project numbers" className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+        {!shared && data.live_sessions !== undefined && (
+          <Tile
+            label="Agents live now"
+            value={num(data.live_sessions)}
+            hint={`${num(data.live_working ?? 0)} working`}
+            to={projectPath(slug, 'live')}
+          />
+        )}
         {req && (
           <>
             <Tile label="Agent requests today" value={num(req.today)} hint="UTC day" />

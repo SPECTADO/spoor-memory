@@ -32,7 +32,14 @@ import { edges, items } from '../../db/schema.js'
 import { withTx } from '../../lib/db.js'
 import type { ServerDeps } from '../../lib/deps.js'
 import { ApiError, apiErrorResponse, errorResponse } from '../../lib/errors.js'
-import { type EmbeddingProvider, JobError, LeaseLostError, NO_UPDATES, NoopSearchPort } from '../../ports.js'
+import {
+  type EmbeddingProvider,
+  JobError,
+  LeaseLostError,
+  NO_UPDATER,
+  NO_UPDATES,
+  NoopSearchPort,
+} from '../../ports.js'
 import type { AppEnv } from '../../types.js'
 import { VERSION } from '../../version.js'
 import { createAuthModule } from '../auth/index.js'
@@ -73,6 +80,7 @@ function setup(providers: EmbeddingProvider[] = [provider, other]) {
       search: new NoopSearchPort(),
       jobs: new MemoryJobsPort(),
       updates: NO_UPDATES,
+      updater: NO_UPDATER,
     },
   }
   const mod = createSearchModule(deps)
@@ -730,6 +738,61 @@ describe('digest (context.build)', () => {
     const def = await w.mod.context.build({ projectId: w.p.id })
     expect(def.budget).toBe(300)
     expect(estimateTokens(def.text)).toBeLessThanOrEqual(300)
+  })
+})
+
+// ---- skills space (ADR-0044) ---------------------------------------------------------------------------
+
+describe('skills space', () => {
+  it('skills are found by default and by the space filter; a shared skill only where it is active', async () => {
+    const { mod } = setup()
+    const p = await project({ slug: 'acme' })
+    const shared = await createSharedProject(db())
+    await db().execute(sql`UPDATE projects SET embedding_model = ${provider.tag} WHERE id = ${shared.id}`)
+    const add = async (projectId: string, name: string, required?: boolean) =>
+      (
+        await addItem(mod, {
+          projectId,
+          space: 'skills',
+          slug: name,
+          title: `Deploy checklist ${name}`,
+          body: 'Run the deploy checklist before a release.',
+          extras: { name, description: 'Deploy checklist.', ...(required === undefined ? {} : { required }) },
+        })
+      ).item
+    const own = await add(p.id, 'own-deploy')
+    const required = await add(shared.id, 'org-deploy', true)
+    const optional = await add(shared.id, 'extra-deploy')
+    const hidden = await add(shared.id, 'own-deploy', true)
+    const base = { projectId: p.id, limit: 20, includeShared: true, includeInactive: false }
+    const found = async (more: object = {}) =>
+      (await mod.search.search({ ...base, query: 'deploy checklist', ...more })).hits.map((h) => h.id)
+    const all = await found()
+    expect(all).toEqual(expect.arrayContaining([own.id, required.id]))
+    expect(all).not.toContain(optional.id)
+    expect(all).not.toContain(hidden.id)
+    const hits = await mod.search.search({ ...base, query: 'deploy checklist', spaces: ['skills'] })
+    expect(hits.hits.every((h) => h.space === 'skills')).toBe(true)
+    expect(hits.hits.find((h) => h.id === required.id)).toMatchObject({
+      shared: true,
+      number: required.number,
+    })
+    // asked for, they are there
+    expect(await found({ includeInactive: true })).toEqual(
+      expect.arrayContaining([own.id, required.id, optional.id, hidden.id]),
+    )
+    // switched on in the project: the optional one is found; the hidden one stays hidden
+    await db().execute(
+      sql`UPDATE projects SET settings = '{"skills":{"optional":["extra-deploy"]}}'::jsonb WHERE id = ${p.id}`,
+    )
+    const on = await found()
+    expect(on).toContain(optional.id)
+    expect(on).not.toContain(hidden.id)
+    // inside `_shared` every shared skill is its own
+    const inShared = (
+      await mod.search.search({ ...base, projectId: shared.id, query: 'deploy checklist' })
+    ).hits.map((h) => h.id)
+    expect(inShared).toEqual(expect.arrayContaining([required.id, optional.id, hidden.id]))
   })
 })
 

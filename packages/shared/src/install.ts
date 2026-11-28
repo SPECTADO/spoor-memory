@@ -61,9 +61,32 @@ export const recallHookGroup = () => ({
 })
 
 /**
- * cli-and-hooks.md section 7.2: the `.claude/settings.json` block (merged by `spoor init`). `recall: true` adds the
- * UserPromptSubmit hook; `false` renders the event with no entry, which makes the merge remove an older one;
- * left out (the server's install doc) the event is not mentioned.
+ * A live-session reporter entry (`spoor hook report`, cli-and-hooks.md section 5.5). `async`: Claude Code does not
+ * wait for it, so a tool call is never held up. Only event names every supported Claude Code knows are rendered,
+ * because the file is committed and shared.
+ */
+export const reportHookGroup = () => ({
+  hooks: [{ type: 'command', async: true, timeout: 5, command: spoorHookCommand('report', 'exit 0') }],
+})
+
+/** The SessionEnd reporter entry: not `async`, because a `-p` session kills async hooks when it tears down. */
+export const reportEndHookGroup = () => ({
+  hooks: [{ type: 'command', timeout: 3, command: spoorHookCommand('report', 'exit 0') }],
+})
+
+/** The hook events whose groups run `spoor hook report`. */
+export const REPORT_HOOK_EVENTS = [
+  'UserPromptSubmit',
+  'PreToolUse',
+  'SubagentStop',
+  'Notification',
+  'SessionEnd',
+] as const
+
+/**
+ * cli-and-hooks.md section 7.2: the `.claude/settings.json` block (merged by `spoor init`). UserPromptSubmit always
+ * holds the reporter; `recall: true` adds the prompt-recall hook after it, and without it the merge removes an older
+ * recall entry (the merge replaces every Spoor handler of a rendered event).
  */
 export function settingsJsonBlock(v: InstallBlockValues, opts: { recall?: boolean } = {}) {
   const { version } = checkInstallBlockValues(v)
@@ -87,7 +110,12 @@ export function settingsJsonBlock(v: InstallBlockValues, opts: { recall?: boolea
         },
       ],
       Stop: [{ hooks: [{ type: 'command', timeout: 15, command: spoorHookCommand('stop', 'exit 0') }] }],
-      ...(opts.recall === undefined ? {} : { UserPromptSubmit: opts.recall ? [recallHookGroup()] : [] }),
+      UserPromptSubmit: [reportHookGroup(), ...(opts.recall ? [recallHookGroup()] : [])],
+      PreToolUse: [reportHookGroup()],
+      SubagentStop: [reportHookGroup()],
+      // a permission dialog or the idle prompt: the session waits for the user, which no other hook says
+      Notification: [reportHookGroup()],
+      SessionEnd: [reportEndHookGroup()],
     },
   }
 }

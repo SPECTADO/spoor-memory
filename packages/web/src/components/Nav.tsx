@@ -1,6 +1,6 @@
 /**
  * Sidebar navigation. `ProjectNav` is role-aware: Request log, Members and Settings only for project admins
- * (Settings on the shared space: instance admins), Tokens, Request log and Members never on the shared space. The Review entry shows
+ * (Settings on the shared space: instance admins), Live, Tokens, Request log and Members never on the shared space. The Review entry shows
  * the open review count as text, not just a colour.
  */
 import {
@@ -12,6 +12,7 @@ import {
   DatabaseBackup,
   FileText,
   Gauge,
+  GraduationCap,
   History,
   KeyRound,
   LayoutDashboard,
@@ -19,6 +20,7 @@ import {
   type LucideIcon,
   Mail,
   Network,
+  Radio,
   Scale,
   Search,
   Settings,
@@ -85,10 +87,13 @@ export function ProjectNav({ slug }: { slug: string }) {
   const p = (rest: string) => projectPath(slug, rest)
   const entries: Entry[] = [
     { to: p(''), label: 'Dashboard', icon: LayoutDashboard, end: true },
+    // live agent sessions: never on the shared space, no agent works there
+    ...(shared ? [] : [{ to: p('live'), label: 'Live', icon: Radio }]),
     { to: p('memories'), label: 'Memories', icon: StickyNote },
     { to: p('decisions'), label: 'Decisions', icon: Scale },
     { to: p('docs'), label: 'Docs', icon: BookOpen },
     { to: p('library'), label: 'Library', icon: Library },
+    { to: p('skills'), label: 'Skills', icon: GraduationCap },
     { to: p('graph'), label: 'Map', icon: Network },
     { to: p('search'), label: 'Search', icon: Search },
     { to: p('review'), label: 'Review', icon: ClipboardCheck, badge: reviewTotal },

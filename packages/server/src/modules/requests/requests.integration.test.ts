@@ -1,8 +1,7 @@
 // The agent request log (ADR-0018, api.md 10.3) through the assembled app: MCP tool calls and CLI calls are
 // recorded with actor, token, agent, operation, space, type, handles, query and outcome; admins read the log,
 // other members get 403; every member sees the last read and write on the dashboard.
-import { Client as McpClient } from '@modelcontextprotocol/sdk/client/index.js'
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { Client as McpClient, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
 import type { DashboardResponse, RequestRowJson } from '@spoor/shared'
 import { and, eq } from 'drizzle-orm'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -48,12 +47,16 @@ afterEach(async () => {
   for (const c of open.splice(0)) await c.close().catch(() => {})
 })
 
-async function connect(token: string) {
+/** `modern`: revision 2026-07-28 (stateless) instead of the 2025 handshake and its session. */
+async function connect(token: string, modern = false) {
   const transport = new StreamableHTTPClientTransport(new URL(`${TEST_ORIGIN}/p/acme/mcp`), {
     fetch: async (url, init) => s.app.request(String(url), init),
     requestInit: { headers: { authorization: `Bearer ${token}` } },
   })
-  const client = new McpClient({ name: 'claude-code', version: '2.1.303' })
+  const client = new McpClient(
+    { name: 'claude-code', version: '2.1.303' },
+    modern ? { versionNegotiation: { mode: { pin: '2026-07-28' } } } : undefined,
+  )
   await client.connect(transport)
   open.push(client)
   return client
@@ -103,6 +106,46 @@ describe('recording', () => {
       memory_type: 'fact',
       query: 'sessions',
       outcome: 'ok',
+    })
+    expect(get).toMatchObject({ kind: 'read', operation: 'spoor_get', handles: [], outcome: 'not_found' })
+  })
+
+  it('records the tool calls of a 2026-07-28 client the same way, labelled from each request', async () => {
+    const mcp = await connect(s.token.secret, true)
+    expect(mcp.getProtocolEra()).toBe('modern')
+    const created = text(
+      await mcp.callTool({ name: 'spoor_remember', arguments: { title: 'Sessions live in Postgres' } }),
+    )
+    const handle = /OK created (m\d+)/.exec(created)?.[1] as string
+    await mcp.callTool({ name: 'spoor_search', arguments: { query: 'sessions', type: 'fact' } })
+    await mcp.callTool({ name: 'spoor_get', arguments: { ids: ['m999'] } })
+    // discover and tools/list are protocol traffic, not agent requests
+    await mcp.listTools()
+
+    const rows = await list()
+    expect(rows).toHaveLength(3)
+    const [get, search, remember] = rows
+    expect(remember).toMatchObject({
+      kind: 'write',
+      surface: 'mcp',
+      operation: 'spoor_remember',
+      actor: {
+        user_id: s.editor.id,
+        label: 'dev@example.com',
+        token: { id: s.token.id, name: 'laptop', prefix: s.token.prefix },
+        client_name: 'claude-code/2.1.303',
+      },
+      space: 'memories',
+      memory_type: 'fact',
+      handles: [handle],
+      outcome: 'ok',
+    })
+    expect(search).toMatchObject({
+      kind: 'read',
+      operation: 'spoor_search',
+      query: 'sessions',
+      outcome: 'ok',
+      actor: { client_name: 'claude-code/2.1.303' },
     })
     expect(get).toMatchObject({ kind: 'read', operation: 'spoor_get', handles: [], outcome: 'not_found' })
   })

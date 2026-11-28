@@ -1,11 +1,13 @@
 /**
  * The `purge-ephemeral` job (cleanup-and-jobs.md section 4): deletes rows past fixed cutoffs from tables
  * that are not append-only, the agent request log among them (14 days, ADR-0018), and the host resource
- * samples of the usage page (14 days, ADR-0033). Nothing else in Spoor
+ * samples of the usage page (14 days, ADR-0033), and the live agent sessions no project keeps any more
+ * (`livePruneStatement`: finished sessions beyond the few shown, lost ones after a day). Nothing else in Spoor
  * deletes automatically; content (items, revisions, audit) is never touched here.
  */
 import { REQUEST_LOG_KEEP_DAYS, RESOURCE_SAMPLE_KEEP_DAYS } from '@spoor/shared'
 import { sql } from 'drizzle-orm'
+import { livePruneStatement } from '../live/prune.js'
 import { type JobContext, type JobStats, throwIfAborted } from './types.js'
 
 /** auth-and-security.md section 3 (sessions: absolute `expires_at`, idle 14 days after `last_seen_at`). */
@@ -30,6 +32,7 @@ const STATEMENTS = {
     WHERE at < now() - make_interval(days => ${REQUEST_LOG_KEEP_DAYS}::int)`,
   resource_samples: sql`DELETE FROM resource_samples
     WHERE at < now() - make_interval(days => ${RESOURCE_SAMPLE_KEEP_DAYS}::int)`,
+  live_sessions: livePruneStatement(),
 } as const
 
 export async function runPurgeEphemeral(ctx: JobContext): Promise<JobStats> {
@@ -40,6 +43,7 @@ export async function runPurgeEphemeral(ctx: JobContext): Promise<JobStats> {
     job_runs: 0,
     request_log: 0,
     resource_samples: 0,
+    live_sessions: 0,
   }
   for (const key of Object.keys(STATEMENTS) as (keyof typeof STATEMENTS)[]) {
     throwIfAborted(ctx.signal)

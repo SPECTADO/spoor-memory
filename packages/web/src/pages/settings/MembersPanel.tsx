@@ -26,7 +26,7 @@ import {
 import { InviteDialog } from '../admin/InviteDialog'
 
 const LEAVING_ADMIN_NOTICE =
-  'Library editing is not kept after leaving admin; tick Library editor to grant it.'
+  'Library and skill editing is not kept after leaving admin; tick Library editor to grant it.'
 
 const ROLE_OPTIONS = PROJECT_ROLES.map((r) => ({ value: r, label: r }))
 
@@ -113,7 +113,11 @@ export function MembersPanel({ slug }: { slug: string }) {
                       type="checkbox"
                       className="size-4 accent-[var(--c-accent)]"
                       aria-label={`Library editor ${m.user.email}`}
-                      title={m.role === 'admin' ? 'Admins can always edit the library' : undefined}
+                      title={
+                        m.role === 'admin'
+                          ? 'Admins can always edit the library and skills'
+                          : 'May write library pages and skills'
+                      }
                       checked={m.role === 'admin' || m.library_editor === true}
                       disabled={m.role === 'admin'}
                       onChange={(e) => {
@@ -221,6 +225,7 @@ function AddMember({
           <Checkbox
             className="mb-2"
             label="Library editor"
+            hint="May write library pages and skills."
             checked={libraryEditor}
             onChange={(e) => setLibraryEditor(e.target.checked)}
           />

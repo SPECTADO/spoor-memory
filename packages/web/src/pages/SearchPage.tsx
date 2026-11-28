@@ -3,12 +3,14 @@
  * results stay visible while the next load. Filters: space, include inactive (archived, superseded, deprecated).
  * Stale and archived results carry a text badge; snippets are plain text.
  */
+
 import { type FormEvent, useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router'
 import { useSearch } from '../api/hooks'
 import type { SearchHit, Space } from '../api/types'
 import { ItemBadges } from '../components/browse/ItemBadges'
 import { useProjectSlug } from '../lib/paths'
+import { ALL_SPACES } from '../lib/spaces'
 import { useSearchParamsState } from '../lib/useSearchParamsState'
 import {
   Alert,
@@ -23,7 +25,6 @@ import {
 } from '../ui'
 import { summaryPath } from './item/common'
 
-const SPACES: Space[] = ['memories', 'decisions', 'docs', 'library']
 export const SEARCH_DEBOUNCE_MS = 250
 
 export function SearchPage() {
@@ -31,7 +32,7 @@ export function SearchPage() {
   const [params, updateParams] = useSearchParamsState()
   const q = params.get('q') ?? ''
   const spaceParam = params.get('space') as Space | null
-  const space = spaceParam && SPACES.includes(spaceParam) ? spaceParam : undefined
+  const space = spaceParam && ALL_SPACES.includes(spaceParam) ? spaceParam : undefined
   const includeInactive = params.get('inactive') === '1'
 
   const [draft, setDraft] = useState(q)
@@ -96,6 +97,7 @@ export function SearchPage() {
             { value: 'decisions', label: 'Decisions' },
             { value: 'docs', label: 'Docs' },
             { value: 'library', label: 'Library' },
+            { value: 'skills', label: 'Skills' },
           ]}
         />
         <Checkbox
@@ -108,7 +110,7 @@ export function SearchPage() {
       </form>
 
       {q.trim() === '' ? (
-        <EmptyState>Type a query to search memories, decisions, docs and the library.</EmptyState>
+        <EmptyState>Type a query to search memories, decisions, docs, the library and skills.</EmptyState>
       ) : search.isPending ? (
         <SkeletonRows rows={5} />
       ) : search.isError ? (

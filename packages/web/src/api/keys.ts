@@ -25,6 +25,9 @@ export const qk = {
   projects: () => ['projects'] as const,
   project: (slug: string) => ['project', slug] as const,
   dashboard: (slug: string) => ['dashboard', slug] as const,
+  live: (slug: string) => ['live', slug] as const,
+  /** The skill catalog of a project; `qk.skills()` covers every project (a shared skill shows in all). */
+  skills: (slug?: string) => (slug === undefined ? (['skills'] as const) : (['skills', slug] as const)),
   context: (slug: string, params?: ContextParams) =>
     params ? (['context', slug, params] as const) : (['context', slug] as const),
   members: (slug: string) => ['members', slug] as const,
@@ -74,6 +77,9 @@ export const qk = {
   adminStatus: () => ['admin-status'] as const,
   adminUsage: (range: string) => ['admin-usage', range] as const,
   adminUpdate: () => ['admin-update'] as const,
+  /** The run of a one-click update, polled by its dialog. */
+  updateRun: () => ['update-run'] as const,
+  health: () => ['health'] as const,
   /** The backups page: status, settings and the list; prefix of everything below. */
   backups: () => ['backups'] as const,
   backupProjects: (id: string) => ['backups', 'projects', id] as const,

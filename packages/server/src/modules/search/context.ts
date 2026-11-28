@@ -1,15 +1,22 @@
 /**
  * The digest's candidate queries (docs/design/search-and-digest.md section 7, deviation I11): six bounded
- * queries plus at most one `embedQuery` (tier 4), then the pure builder in digest.ts. Nothing here bumps
+ * queries, the project's active skills (ADR-0044) and at most one `embedQuery` (tier 4), then the pure
+ * builder in digest.ts. Nothing here bumps
  * `last_used_at` (cleanup-and-jobs.md section 3).
  */
 import { estimateTokens, normalizeFiles, scoreAnchors } from '@spoor/shared'
 import { type SQL, sql } from 'drizzle-orm'
 import type { ServerDeps } from '../../lib/deps.js'
 import type { Space } from '../../ports.js'
-import { itemHandle } from '../items/index.js'
+import { type ActiveSkill, activeSkills, itemHandle } from '../items/index.js'
 import { resolveSettings } from '../projects/index.js'
-import { buildDigest, type DigestCandidate, type DigestResult, orderLibrary, type TierId } from './digest.js'
+import {
+  buildDigest,
+  type DigestCandidate,
+  type DigestInput,
+  type DigestResult,
+  orderLibrary,
+} from './digest.js'
 import type { SearchService } from './service.js'
 import { DIGEST_ELIGIBLE, inList, type ProjectModels, projectModels, sharedProjectModels } from './sql.js'
 
@@ -33,6 +40,15 @@ export function capAnchored<T extends { id: string }>(
   return ordered.filter((r) => inTier0.has(r.id) || slots-- > 0)
 }
 
+/**
+ * The order of the digest's Skills tier: 0 a required shared skill, 1 the project's own, 2 an optional shared
+ * one the project switched on. (`required` on a project's own skill means nothing.)
+ */
+export function skillPriority(k: Pick<ActiveSkill, 'origin'> & { meta: { required?: boolean } }): 0 | 1 | 2 {
+  if (k.origin === 'project') return 1
+  return k.meta.required === true ? 0 : 2
+}
+
 export interface ContextParams {
   projectId: string
   budget?: number
@@ -41,9 +57,13 @@ export interface ContextParams {
   includeShared?: boolean
 }
 
-/** The digest plus the project's `memory.exclusive` setting, which the bearer route sends as a header (ADR-0015). */
+/**
+ * The digest plus two project settings the bearer route sends as headers: `memory.exclusive` (ADR-0015) and
+ * `live.enabled` (whether the CLI's live-session reporter should send at all).
+ */
 export interface ContextResult extends DigestResult {
   memoryExclusive: boolean
+  liveEnabled: boolean
 }
 
 type Row = {
@@ -127,9 +147,29 @@ export class ContextService {
       })),
       files,
     )
-    // 1. pinned (project + shared, never library): decisions, docs, memories; then updated_at desc
+    // skills: the active ones (own, required shared, switched-on optional shared; an own skill hides a shared
+    // one of its name). Required shared ones come first (the organisation wants them in every project, so
+    // they are the last to lose their line), then own, then optional shared; each group by name.
+    // `include_shared: false` leaves the shared ones out.
+    const skills: DigestCandidate[] = (await activeSkills(this.deps.db, project.id))
+      .filter((k) => k.origin === 'project' || shared !== undefined)
+      .sort((a, b) => skillPriority(a) - skillPriority(b))
+      .map((k) => ({
+        id: k.row.id,
+        handle: itemHandle(k.row, k.origin === 'shared'),
+        agent: false,
+        space: 'skills' as const,
+        type: null,
+        status: k.row.status,
+        title: `${k.meta.name}: ${k.meta.description}`,
+        name: k.meta.name,
+        confidence: null,
+        decidedOn: null,
+        expiresAt: null,
+      }))
+    // 1. pinned (project + shared, never library or skills): decisions, docs, memories; then updated_at desc
     const pinned = await this.#rows(
-      sql`i.project_id IN ${inList(scopeIds)} AND i.pinned AND i.space <> 'library'`,
+      sql`i.project_id IN ${inList(scopeIds)} AND i.pinned AND i.space NOT IN ('library', 'skills')`,
       sql`CASE i.space WHEN 'decisions' THEN 0 WHEN 'docs' THEN 1 ELSE 2 END, i.updated_at DESC, i.id`,
       CAP.pinned,
     )
@@ -185,15 +225,16 @@ export class ContextService {
         expiresAt: h.expiresAt,
       }))
     }
-    // 5. recently verified (project only, every space but library)
+    // 5. recently verified (project only, every space but library and skills, which are never verified)
     const verified = await this.#rows(
-      sql`i.project_id = ${project.id} AND i.space <> 'library'`,
+      sql`i.project_id = ${project.id} AND i.space NOT IN ('library', 'skills')`,
       sql`i.last_verified_at DESC, i.id`,
       CAP.verified,
     )
 
-    const tiers: Record<TierId, DigestCandidate[]> = {
+    const tiers: DigestInput['tiers'] = {
       0: library,
+      skills,
       1: pinned.map((r) => toCandidate(r)),
       2: decisions.map((r) => toCandidate(r)),
       3: anchored,
@@ -205,6 +246,6 @@ export class ContextService {
       // cannot happen (buildDigest guarantees it); logged loudly if it ever does
       this.deps.logger.error({ budget }, 'digest exceeded its budget')
     }
-    return { ...result, memoryExclusive: settings.memory.exclusive }
+    return { ...result, memoryExclusive: settings.memory.exclusive, liveEnabled: settings.live.enabled }
   }
 }

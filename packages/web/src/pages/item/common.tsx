@@ -1,9 +1,11 @@
 /** Small pieces shared by the item view, the editor and the history page. */
+
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router'
 import type { ItemSummary, Space } from '../../api/types'
 import { fromNow } from '../../lib/format'
 import { itemPath } from '../../lib/paths'
+import { ALL_SPACES, humanOnly } from '../../lib/spaces'
 import { Badge, type BadgeTone } from '../../ui'
 
 export const SPACE_LABEL: Record<Space, string> = {
@@ -11,14 +13,16 @@ export const SPACE_LABEL: Record<Space, string> = {
   decisions: 'decision',
   docs: 'doc',
   library: 'library page',
+  skills: 'skill',
 }
 export const SPACE_TITLE: Record<Space, string> = {
   memories: 'Memories',
   decisions: 'Decisions',
   docs: 'Docs',
   library: 'Library',
+  skills: 'Skills',
 }
-export const SPACES: readonly Space[] = ['memories', 'decisions', 'docs', 'library']
+export const SPACES: readonly Space[] = ALL_SPACES
 export const isSpace = (s: string | undefined): s is Space => !!s && (SPACES as readonly string[]).includes(s)
 
 /** Path of an item seen in a list or an edge: its own project (an `S:` handle lives under /shared). */
@@ -63,7 +67,7 @@ export function ItemBadges({ item, showSpace = true }: { item: ItemSummary; show
       {showSpace && <Badge>{SPACE_LABEL[item.space]}</Badge>}
       {item.type && <Badge>{item.type}</Badge>}
       {item.confidence && <Badge>confidence: {item.confidence}</Badge>}
-      {(item.space !== 'docs' && item.space !== 'library') || item.status !== 'active' ? (
+      {(item.space !== 'docs' && !humanOnly(item.space)) || item.status !== 'active' ? (
         <Badge tone={statusTone(item.status)}>{item.status}</Badge>
       ) : null}
       {life && <Badge tone={item.lifecycle === 'stale' ? 'warning' : 'danger'}>{life}</Badge>}

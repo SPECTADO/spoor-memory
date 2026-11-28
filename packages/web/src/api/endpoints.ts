@@ -26,6 +26,7 @@ import type {
   ExportTaskResponse,
   GraphParams,
   GraphResponse,
+  HealthJson,
   ImportResult,
   InstanceJobsJson,
   InstanceJson,
@@ -44,6 +45,7 @@ import type {
   ItemSummary,
   ItemsOf,
   ItemWriteResponse,
+  LiveResponse,
   LoginBody,
   MemberJson,
   MeResponse,
@@ -76,6 +78,7 @@ import type {
   RunJobResult,
   SearchParams,
   SearchResponse,
+  SkillsResponse,
   Space,
   SupersedeBody,
   SupersedeResponse,
@@ -83,7 +86,9 @@ import type {
   TokenCreateResponse,
   TokenJson,
   UndraftedDecisionsResponse,
-  UpdateInfoJson,
+  UpdateRunResponse,
+  UpdateStartedResponse,
+  UpdateStatusJson,
   UsageJson,
   UsageRange,
   UserFilters,
@@ -143,6 +148,10 @@ export const patchProject = (slug: string, body: ProjectPatchRequest) =>
 export const deleteProject = (slug: string) =>
   api<void>(P(slug), { method: 'DELETE', query: { confirm: slug } })
 export const getDashboard = (slug: string, o: Sig = {}) => api<DashboardJson>(`${P(slug)}/dashboard`, o)
+/** The live agent sessions of a project (api.md §7.4); never on `_shared`. */
+export const getLive = (slug: string, o: Sig = {}) => api<LiveResponse>(`${P(slug)}/live`, o)
+/** The skills a project sees: its own and the shared ones, with what makes each active there (ADR-0044). */
+export const getSkills = (slug: string, o: Sig = {}) => api<SkillsResponse>(`${P(slug)}/skills`, o)
 /** Digest preview (cookie twin of the hook endpoint), always as JSON. */
 export const getContextPreview = (slug: string, params: ContextParams = {}, o: Sig = {}) =>
   api<ContextPreview>(`${P(slug)}/context`, { query: { ...params, format: 'json' } as QueryParams, ...o })
@@ -292,7 +301,30 @@ export const getInstanceJobs = (o: Sig = {}) => api<InstanceJobsJson>('/jobs', o
 export const getInstanceStatus = (o: Sig = {}) => api<InstanceStatusJson>('/status', o)
 export const getInstanceUsage = (range: UsageRange, o: Sig = {}) =>
   api<UsageJson>('/status/usage', { query: { range }, ...o })
-export const getUpdateInfo = (o: Sig = {}) => api<{ update: UpdateInfoJson | null }>('/status/update', o)
+export const getUpdateInfo = (o: Sig = {}) => api<UpdateStatusJson>('/status/update', o)
+export const startUpdate = (version: string) =>
+  api<UpdateStartedResponse>('/status/update/start', { body: { version } })
+export const getUpdateRun = (o: Sig = {}) => api<UpdateRunResponse>('/status/update/run', o)
+
+/**
+ * `GET /healthz` (outside `/api/v1`, no session): null when nothing that looks like Spoor answered (a network
+ * error, a proxy's 502). Never throws, apart from an abort.
+ */
+export async function getHealth(o: Sig = {}): Promise<HealthJson | null> {
+  try {
+    const res = await fetch('/healthz', { cache: 'no-store', credentials: 'same-origin', signal: o.signal })
+    const body = (await res.json()) as { status?: unknown; version?: unknown; checks?: { schema?: unknown } }
+    if (typeof body?.status !== 'string') return null
+    return {
+      status: body.status,
+      version: typeof body.version === 'string' ? body.version : null,
+      schemaNewer: body.checks?.schema === 'newer',
+    }
+  } catch (e) {
+    if ((e as Error)?.name === 'AbortError') throw e
+    return null
+  }
+}
 export const runJob = (name: string) => api<RunJobResult>(`/jobs/${seg(name)}/run`, { method: 'POST' })
 
 // ---- 13. backups, restore, export tasks (IA, cookie only) ---------------------------------------------

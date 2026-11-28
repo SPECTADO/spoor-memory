@@ -1,6 +1,6 @@
 /** `spoor whoami`, `spoor status`, `spoor context` (cli-and-hooks.md sections 4.5, 4.7, 4.10). */
 
-import { isNewerRelease, isReleaseVersion, LATEST_VERSION_HEADER } from '@spoor/shared'
+import { isNewerRelease, isReleaseVersion, LATEST_VERSION_HEADER, LIVE_HEADER } from '@spoor/shared'
 import {
   api,
   authProblem,
@@ -17,6 +17,7 @@ import { offlineUntil } from '../http.js'
 import { unfinishedImports } from '../import-queue.js'
 import { orphans } from '../mirror.js'
 import { readState } from '../state.js'
+import { applyLiveHeader, LIVE_NOT_REPORTED, livePausedUntil, reportHooksInstalled } from './live.js'
 
 export interface WhoamiResponse {
   project: { slug: string; name: string; next_adr_number: number }
@@ -89,6 +90,17 @@ export async function cmdStatus(ctx: Ctx, o: { remote?: boolean }): Promise<numb
   const until = offlineUntil({ repoRoot: ctx.root, now: ctx.rt.now })
   out.push(
     `breaker  ${until ? `open until ${new Date(until).toISOString()} (hooks skip the network)` : 'closed (hooks use the network)'}`,
+  )
+  // live sessions (section 5.5): an older hook block reports only session start and turn end
+  const paused = livePausedUntil(ctx.root, ctx.rt.now())
+  out.push(
+    `live     ${
+      !reportHooksInstalled(ctx.root)
+        ? LIVE_NOT_REPORTED
+        : paused
+          ? `paused until ${new Date(paused).toISOString()}`
+          : 'reporting'
+    }`,
   )
 
   if (state.conflicts.length > 0) {
@@ -217,6 +229,8 @@ export async function cmdContext(ctx: Ctx, o: ContextOpts): Promise<number> {
     ctx.rt.err(`${failureNotice(ctx, r)}\n`)
     return o.strict ? failureExit(r) : 0
   }
+  // the digest says whether the project takes live-session events: the reporter's pause follows it
+  applyLiveHeader(ctx, r.headers?.get(LIVE_HEADER))
   const text = typeof r.body === 'string' ? r.body : JSON.stringify(r.body, null, 2)
   ctx.rt.out(text.endsWith('\n') ? text : `${text}\n`)
   return 0

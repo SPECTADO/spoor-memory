@@ -76,6 +76,17 @@ describe('SearchPage', () => {
     })
   })
 
+  it('offers the Skills space', async () => {
+    const m = mockApi(routes({ items: [], notes: [] }))
+    renderApp('/projects/acme/search?q=review')
+    await screen.findByText('No results for "review"')
+    await userEvent.selectOptions(screen.getByLabelText('Space'), 'skills')
+    await waitFor(() => {
+      const last = m.find('GET', '/api/v1/projects/acme/search').at(-1)
+      expect(last?.url.searchParams.get('space')).toBe('skills')
+    })
+  })
+
   it('debounces typing into the URL query', async () => {
     const m = mockApi(routes({ items: [], notes: [] }))
     const { router } = renderApp('/projects/acme/search')

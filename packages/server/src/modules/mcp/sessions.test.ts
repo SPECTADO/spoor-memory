@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { clientLabel, readCapped } from './routes.js'
+import { clientLabel, envelopeClientInfo, originRejection, readCapped } from './routes.js'
 import { type McpSession, SessionStore } from './sessions.js'
 
 /** U+202E RIGHT-TO-LEFT OVERRIDE, built at runtime so the source holds no bidi control. */
@@ -96,6 +96,83 @@ describe('clientLabel', () => {
     )
     expect(clientLabel({ name: '\u0007' }, undefined)).toBeNull()
     expect(clientLabel(undefined, undefined)).toBeNull()
+  })
+})
+
+describe('envelopeClientInfo', () => {
+  const KEY = 'io.modelcontextprotocol/clientInfo'
+  const req = (meta: unknown) => ({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { _meta: meta } })
+
+  it('reads name and version from the per-request _meta envelope', () => {
+    expect(
+      envelopeClientInfo(req({ [KEY]: { name: 'claude-code', version: '3.0', title: 'Claude' } })),
+    ).toEqual({
+      name: 'claude-code',
+      version: '3.0',
+    })
+    expect(envelopeClientInfo(req({ [KEY]: { name: 'cursor' } }))).toEqual({ name: 'cursor' })
+    expect(
+      clientLabel(envelopeClientInfo(req({ [KEY]: { name: `a${RLO}b`, version: '1' } })), 'curl/8'),
+    ).toBe('ab/1')
+  })
+
+  it('ignores anything that is not a clientInfo object with a string name', () => {
+    for (const body of [
+      undefined,
+      null,
+      'text',
+      [req({ [KEY]: { name: 'batch' } })],
+      { method: 'tools/list' },
+      { params: [] },
+      req(undefined),
+      req({}),
+      req({ [KEY]: 'claude' }),
+      req({ [KEY]: { name: 42, version: '1' } }),
+      req({ clientInfo: { name: 'wrong-key' } }),
+    ]) {
+      expect(envelopeClientInfo(body), JSON.stringify(body)).toBeUndefined()
+    }
+    expect(envelopeClientInfo(req({ [KEY]: { name: 'x', version: 2 } }))).toEqual({ name: 'x' })
+  })
+})
+
+describe('originRejection', () => {
+  const PUBLIC = 'https://spoor.example.com'
+  const req = (headers: Record<string, string>, url = 'https://spoor.example.com/p/acme/mcp') =>
+    new Request(url, { method: 'POST', headers })
+
+  it('passes every request without an Origin, whatever host it names', () => {
+    expect(originRejection(req({}), PUBLIC)).toBeUndefined()
+    expect(originRejection(req({ origin: '' }), PUBLIC)).toBeUndefined()
+    expect(
+      originRejection(req({ host: 'spoor:3000' }, 'http://spoor:3000/p/acme/mcp'), PUBLIC),
+    ).toBeUndefined()
+  })
+
+  it('passes the public origin and loopback origins on the public or a loopback host', () => {
+    expect(originRejection(req({ origin: PUBLIC, host: 'spoor.example.com' }), PUBLIC)).toBeUndefined()
+    expect(
+      originRejection(req({ origin: 'http://localhost:6274', host: 'localhost:3000' }), PUBLIC),
+    ).toBeUndefined()
+    expect(originRejection(req({ origin: 'http://127.0.0.1:5173' }), PUBLIC)).toBeUndefined()
+  })
+
+  it('403 for a foreign, opaque or unparsable origin, and for a foreign host behind an allowed origin', async () => {
+    for (const origin of ['https://evil.example', 'https://spoor.example.com.evil.example', 'null', 'x y']) {
+      const res = originRejection(req({ origin }), PUBLIC)
+      expect(res?.status, origin).toBe(403)
+      expect(await res?.json()).toEqual({
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Forbidden: Origin not allowed' },
+        id: null,
+      })
+    }
+    const rebind = originRejection(
+      req({ origin: 'http://localhost:6274', host: 'evil.example:3000' }),
+      PUBLIC,
+    )
+    expect(rebind?.status).toBe(403)
+    expect(await rebind?.json()).toMatchObject({ error: { message: 'Forbidden: Host not allowed' } })
   })
 })
 

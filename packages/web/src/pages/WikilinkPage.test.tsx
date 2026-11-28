@@ -65,4 +65,18 @@ describe('WikilinkPage', () => {
     expect(await screen.findByText(/No item called/)).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Create doc' })).toBeNull()
   })
+
+  it('a link from a skill is claimed by a library page too, and keeps from=skills for the lookup', async () => {
+    const m = mockApi({
+      ...base('viewer'),
+      'GET /api/v1/projects/acme': [200, projectFixture('acme', 'viewer', { can_edit_library: true })],
+      'GET /api/v1/projects/acme/resolve': apiError(404, 'not_found'),
+    })
+    renderApp('/projects/acme/w/house-rules?from=skills')
+    expect(await screen.findByRole('link', { name: 'Create library page' })).toHaveAttribute(
+      'href',
+      '/projects/acme/library/new?title=house-rules',
+    )
+    expect(m.find('GET', '/api/v1/projects/acme/resolve')[0]?.url.searchParams.get('from')).toBe('skills')
+  })
 })

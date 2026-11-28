@@ -1,9 +1,10 @@
 /**
- * One `McpServer` per session (docs/design/mcp.md section 3): the server `instructions`, and the tools the
- * session's role may use. A viewer (or read-only token) session registers only the three read tools, which
- * keeps its tool list small; writers get all nine. Handlers still check the role on every call.
+ * One `McpServer` per serving unit (docs/design/mcp.md section 3): a session of a 2025-era client, or one
+ * request of a 2026-07-28 client. It carries the server `instructions` and the tools the caller's role may
+ * use: a viewer (or read-only token) gets only the three read tools, which keeps its tool list small;
+ * writers get all nine. Handlers still check the role on every call.
  */
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { McpServer } from '@modelcontextprotocol/server'
 import type { ProjectRole } from '@spoor/shared'
 import type { z } from 'zod'
 import { roleAtLeast } from '../../lib/auth-context.js'
@@ -53,7 +54,9 @@ export function buildMcpServer(
     { name: 'spoor', version: VERSION },
     {
       instructions: instructionsFor(roleAtLeast(role, 'editor'), memoryExclusive),
-      capabilities: { tools: {} },
+      // the tool list of a server never changes, and Spoor publishes no change notices: say so, so that a
+      // 2026-07-28 client has no reason to hold a `subscriptions/listen` stream open (the route refuses one)
+      capabilities: { tools: { listChanged: false } },
     },
   )
   for (const name of toolsFor(role)) {

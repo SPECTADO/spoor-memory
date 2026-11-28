@@ -67,13 +67,15 @@ useful. No tokens, SQL, stack traces or other users' emails. Validation failures
 |---|---|
 | 400 | `invalid_input`, `invalid_grant`, `authorization_pending`, `slow_down`, `access_denied`, `expired_token` (device), `unsupported_grant_type` |
 | 401 | `unauthenticated` (cookie routes), `invalid_credentials`, `invalid_token` (bearer routes) |
-| 403 | `forbidden`, `forbidden_role`, `forbidden_origin`, `read_only_space`, `token_project_mismatch`, `confirmation_failed` (0.8: a restore confirmation with a wrong password, phrase or typed slug, or a used-up prepare token, §13) |
-| 404 | `not_found`, `user_not_found` |
-| 409 | `revision_conflict`, `revision_required` (a 400), `slug_taken`, `ambiguous_id`, `pushed_over_spoor_edit`, `already_drafted`, `source_path_taken`, `last_admin`, `promote_required`, `edge_not_editable`, `project_not_empty`, `id_collision`, `already_exists`, `mirrored_item` (MCP only), `backup_too_new`, `other_instances`, `backups_unavailable` (0.8, §13) |
+| 403 | `forbidden`, `forbidden_role`, `forbidden_origin`, `read_only_space`, `token_project_mismatch`, `confirmation_failed` (0.8: a restore confirmation with a wrong password, phrase or typed slug, or a used-up prepare token, §13), `live_disabled` (0.9: a live event for a project whose `live.enabled` is off, §7.4) |
+| 404 | `not_found`, `user_not_found`, `not_configured` (0.9: one-click update without an updater, §10.4) |
+| 409 | `revision_conflict`, `revision_required` (a 400), `slug_taken`, `ambiguous_id`, `pushed_over_spoor_edit`, `already_drafted`, `source_path_taken`, `last_admin`, `promote_required`, `edge_not_editable`, `project_not_empty`, `id_collision`, `already_exists`, `mirrored_item` (MCP only), `backup_too_new`, `other_instances`, `backups_unavailable` (0.8, §13), `stale_version`, `update_running`, `updater_refused` (0.9: one-click update, §10.4) |
 | 413 | `payload_too_large`, `zip_limits`, `too_large` (an item body over 200,000 characters after normalisation, `details.limit`; REST and MCP) |
 | 422 | `invalid_archive` |
-| 503 | `busy` (no database connection could be had: the request did nothing and carries `Retry-After: 5`; password hash queue; an import or export already running; the push limit: too many of `push`, `adr/push`, `docs/push` and `adr/import` are in flight, with `Retry-After: 5`, §7.2), `too_many_pending` (device codes), `starting` (before the server is ready), `maintenance` (0.8: a full restore is running; every route except `/healthz` and `GET /api/v1/backups/restore-status`, with `Retry-After: 5`, §13) |
+| 429 | `rate_limited` (0.9: more than 600 live events from one token within a minute, §7.4) |
+| 503 | `busy` (no database connection could be had: the request did nothing and carries `Retry-After: 5`; password hash queue; an import or export already running; the push limit: too many of `push`, `adr/push`, `docs/push` and `adr/import` are in flight, with `Retry-After: 5`, §7.2), `too_many_pending` (device codes), `starting` (before the server is ready), `maintenance` (0.8: a full restore is running; every route except `/healthz` and `GET /api/v1/backups/restore-status`, with `Retry-After: 5`, §13. 0.9: also while a one-click update runs, then with `GET /api/v1/status/update/run` let through instead, §10.4), `schema_newer` (0.9: the database was migrated by a newer Spoor than this image; every `/api/*` and `/p/*` route, §11.2) |
 | 500 | `internal` |
+| 502 | `updater_unreachable` (0.9: the updater service did not answer, §10.4) |
 
 MCP codes (`wrong_space`, `mirrored_item`, `not_found`, …) keep their meaning on REST; `wrong_space` is 400,
 `mirrored_item` is not raised on REST (web edits of mirrored items are allowed and return a warning, §5.2).
@@ -86,6 +88,15 @@ only the library flag acting on a non-library item, and for a library editor who
 refused edge (`conflicts_with` with a non-library item, `supersedes` or `drafted_from` into a library page); `invalid_input` for
 `pinned: true` on a library page. A slug read naming both an own item and a `_shared` library page is 409 `ambiguous_id`. The DB
 backstops map `SPL01` to `wrong_space` and `SPL02` to `read_only_space`.
+
+Skills (ADR-0044, 0.9) are the fifth space, `:space = skills`, handle `K<n>`. Every library rule above applies to a skill with the
+same codes and the same right (`library.write`; `can_edit_library` in the project JSON gates both), and library and skills count as
+one side of the edge rule. A skill's `name`, `description` and, in `_shared`, `required` travel in `extra` on create and PATCH
+([data-model.md](data-model.md) §5; a PATCH `extra` replaces the whole set). Their own errors: 400 `invalid_input` with issue path
+`extra.name`, `extra.description` or `extra.required` (a missing or malformed key; `required: true` on a project's own skill),
+and 409 `already_exists` with `details.name`, `handle` and `revision` when another skill of the project that is not archived
+carries the name (on create, rename and restore). Renaming a live `_shared` skill rewrites the name in every project's
+`skills.optional` in the same transaction.
 
 ### 0.5 Pagination and lists
 
@@ -189,12 +200,14 @@ Only pending, unexpired codes can be looked up, approved or denied. Every 404 of
 
 | method | path | role | request | response |
 |---|---|---|---|---|
-| GET | `/api/v1/projects` | any | | 200 `{items:[{slug,name,description,role,counts:{memories,decisions,docs,library}, review_total}]}`. Members only; IA sees all. Not paginated. `counts` are items that are not archived; `review_total` is the sum of the review sections of [cleanup-and-jobs.md](cleanup-and-jobs.md) §6 (stale, archived in the last 30 days, observations expiring within 48 h, open conflicts, open possible duplicates, push conflicts); library pages are never counted in it |
+| GET | `/api/v1/projects` | any | | 200 `{items:[{slug,name,description,role,counts:{memories,decisions,docs,library,skills}, review_total}]}`. Members only; IA sees all. Not paginated. `counts` are items that are not archived; `review_total` is the sum of the review sections of [cleanup-and-jobs.md](cleanup-and-jobs.md) §6 (stale, archived in the last 30 days, observations expiring within 48 h, open conflicts, open possible duplicates, push conflicts); library pages are never counted in it |
 | POST | `/api/v1/projects` | IA | `{slug, name, description?, settings?}` | 201 project. 409 `slug_taken`. Slug rules in [data-model.md](data-model.md) §6. `settings` is a partial object as in PATCH; without `embedding.provider` the instance default provider is stored. Audited as the instance-level `project.create`. The creator gets no membership (an IA is project admin everywhere) |
 | GET | `/api/v1/projects/:slug` | member; any for `_shared` | | 200 `{id, slug, name, description, kind, settings, role, can_edit_library, embedding:{model, target, remaining}, created_at}`. `can_edit_library` is the server's answer to `can('library.write')` (IA, PA, a member with the flag; on `_shared` IA and SE); the SPA gates every library control on it and never recomputes it. `settings` has every default filled in. `role` is the effective role (`admin` for IA); on `_shared` it is `admin` for IA, `editor` for SE and `viewer` for everyone else, for the SPA's role gates. `remaining` is the count of items without target chunks while a re-embed runs |
 | PATCH | `/api/v1/projects/:slug` | PA, IA (`_shared`: IA) | `{name?, description?, settings?}` | 200 project. `settings` is a partial object deep-merged and validated ([data-model.md](data-model.md) §2.1); issues are reported under `settings.…`. Changing `embedding.provider` sets `embedding_target` (response `embedding.target`) and nudges the `reembed` job; choosing the active model's provider again clears it; a provider not enabled on the instance is 400. `dedupe.related_min_cos` (0.40–0.90) is accepted even at or above `dedupe.threshold`; reads clamp it below the threshold (§5.7). `dedupe.refuse_threshold` is 0.80–1.0 or `null` (off); when the stored settings hold both it and `dedupe.threshold`, it must not be lower (400 `invalid_input`, issue `settings.dedupe.refuse_threshold`); reads raise it to the threshold. The slug is immutable (sending it is 400). Audited as `project.update` (`data.fields`) and `project.settings` (`data.changed`, the patch) |
+| GET | `/api/v1/projects/:slug/skills` | member; any for `_shared` | | 200 `SkillsResponse` (`@spoor/shared`): `{skills:[{item:ItemSummary, name, description, origin:"project"\|"shared", required, enabled, active, hidden_by}], optional:[name], can_configure}`. Every live skill the project can see: its own first, then those of `_shared`, each by name. `required` and `enabled` (the name is in `settings.skills.optional`) apply to shared skills; `active` is what the project's agents are given (own skills always; a shared one when required or enabled and not hidden); `hidden_by` is the handle of the own skill of the same name that replaces a shared one. `optional` is the stored list, inert names included. `can_configure` is the caller's right to change it (PA, IA; false on `_shared`). On `_shared`: its own skills with their `required` flag. The opt-in itself is `PATCH /api/v1/projects/:slug` with `settings.skills.optional` (the whole list, stored sorted without repeats; 400 `invalid_input` on `_shared`) |
 | DELETE | `/api/v1/projects/:slug` | IA | `?confirm=<slug>` | 204. The shared project cannot be deleted (403 `forbidden`). One purge transaction: everything of the project cascades and its audit rows are removed with it; an instance-level `project.delete` row remains ([data-model.md](data-model.md) §4) |
-| GET | `/api/v1/projects/:slug/dashboard` | member; any for `_shared` | | 200 `{counts:{memories:{active,stale,archived},decisions:{…},docs:{…},library:{…}}, review:{stale,archived,expiring,conflicts,duplicates,push_conflicts}, recent:[{item:ItemSummary, change, actor:Actor, at}], last_requests:{read, write}, links, stats?, activity?}` (`DashboardResponse` in `@spoor/shared`). `counts`: items per lifecycle, archived included (`library` is only ever active or archived). `review`: the same numbers as `GET …/review` (all six sections, cleanup-and-jobs.md §6; a client reads a section an older server does not send as 0). `recent`: the last 15 content or lifecycle changes of items that still exist, newest first, read from the audit log; `change` is `create`, `update`, `supersede` (this item became superseded), `push`, `stale`, `archive`, `expire` or `restore` (verify and pin are not listed); `item` is the item as it is now. `last_requests`: the newest agent read and write of the request log (§10.3), each `{at, surface, operation, actor:{label, client_name}}` or null; any member sees them (ADR-0018). `links:{unlinked_items, dangling_refs}` (link health, ADR-0021): `unlinked_items` = items of the project that are `active` or `stale`, not `superseded` or `deprecated`, with no edge of any kind in either direction (a dangling outgoing wikilink counts as a link); `dangling_refs` = distinct `dst_ref` of dangling wikilinks written in such items. On `_shared`, incoming edges from every project count, whatever the viewer's memberships (deviations.md M3); for a regular project the numbers equal the default map's `meta.unlinked_count` and `meta.dangling_count` (§5.6). `stats` (every member, counts only; `DashboardStatsJson`): `window:{days:14, from, to}` (UTC days, `to` = today), `per_day:[{day, reads, writes, changes}]` (14 rows, oldest first; `reads`/`writes` = agent requests of the request log, `changes` = audit rows with the `recent` actions, items deleted since included), `requests:{today, last_7_days, agents_14_days}` (today = the current UTC day, 7 days = the last 7 UTC days with today, agents = distinct token and client pairs; `null` on `_shared`, which has no request log), `people_14_days` (distinct people or service tokens with a request or a non-system item change in the window), `items_changed_7_days` (distinct items with a `recent` change), `last_cleanup_at` (the instance's `cleanup` job, null if never). Two queries per call (per day and totals) on `request_log_project_idx` and `audit_project_idx`. `activity` (`DashboardRequestJson[]`): the newest 8 rows of the request log, `{id, at, kind, surface, operation, actor:{label, client_name, token_name}, outcome}`, no query, handles or token ids; only for viewers who may read the request log (project admins and IA, ADR-0018): the field is left out for editors and viewers and on `_shared`. Both fields are optional: a client treats a missing `stats` or `activity` as not available, as older servers do not send them |
+| GET | `/api/v1/projects/:slug/dashboard` | member; any for `_shared` | | 200 `{counts:{memories:{active,stale,archived},decisions:{…},docs:{…},library:{…},skills:{…}}, review:{stale,archived,expiring,conflicts,duplicates,push_conflicts}, recent:[{item:ItemSummary, change, actor:Actor, at}], last_requests:{read, write}, links, stats?, activity?}` (`DashboardResponse` in `@spoor/shared`). `counts`: items per lifecycle, archived included (`library` is only ever active or archived). `review`: the same numbers as `GET …/review` (all six sections, cleanup-and-jobs.md §6; a client reads a section an older server does not send as 0). `recent`: the last 15 content or lifecycle changes of items that still exist, newest first, read from the audit log; `change` is `create`, `update`, `supersede` (this item became superseded), `push`, `stale`, `archive`, `expire` or `restore` (verify and pin are not listed); `item` is the item as it is now. `last_requests`: the newest agent read and write of the request log (§10.3), each `{at, surface, operation, actor:{label, client_name}}` or null; any member sees them (ADR-0018). `links:{unlinked_items, dangling_refs}` (link health, ADR-0021): `unlinked_items` = items of the project that are `active` or `stale`, not `superseded` or `deprecated`, with no edge of any kind in either direction (a dangling outgoing wikilink counts as a link); `dangling_refs` = distinct `dst_ref` of dangling wikilinks written in such items. On `_shared`, incoming edges from every project count, whatever the viewer's memberships (deviations.md M3); for a regular project the numbers equal the default map's `meta.unlinked_count` and `meta.dangling_count` (§5.6). `stats` (every member, counts only; `DashboardStatsJson`): `window:{days:14, from, to}` (UTC days, `to` = today), `per_day:[{day, reads, writes, changes}]` (14 rows, oldest first; `reads`/`writes` = agent requests of the request log, `changes` = audit rows with the `recent` actions, items deleted since included), `requests:{today, last_7_days, agents_14_days}` (today = the current UTC day, 7 days = the last 7 UTC days with today, agents = distinct token and client pairs; `null` on `_shared`, which has no request log), `people_14_days` (distinct people or service tokens with a request or a non-system item change in the window), `items_changed_7_days` (distinct items with a `recent` change), `last_cleanup_at` (the instance's `cleanup` job, null if never). Two queries per call (per day and totals) on `request_log_project_idx` and `audit_project_idx`. `activity` (`DashboardRequestJson[]`): the newest 8 rows of the request log, `{id, at, kind, surface, operation, actor:{label, client_name, token_name}, outcome}`, no query, handles or token ids; only for viewers who may read the request log (project admins and IA, ADR-0018): the field is left out for editors and viewers and on `_shared`. `live_sessions` and `live_working` (0.9): how many agent sessions are live on the project right now and how many of them work, the numbers of `GET …/live` (§7.4); both are left out on `_shared` and while `live.enabled` is off (nothing is reported then, and a 0 would read as "no agent runs"). All four fields are optional: a client treats a missing one as not available, as older servers do not send them |
+| GET | `/api/v1/projects/:slug/live` | member (never `_shared`: 403) | | 200 `LiveResponse`, `Cache-Control: no-store` (§7.4) |
 | GET | `/api/v1/projects/:slug/context` | member; any for `_shared` | same query as §7.1 | the digest, so admins can preview what agents get (cookie twin of the bearer endpoint) |
 
 ### 4.2 Memberships
@@ -226,7 +239,7 @@ All under `/api/v1/projects/:slug`. Reads need `V` (or `any` for `_shared`), wri
 
 | method | path | notes |
 |---|---|---|
-| GET | `/spaces/:space/items` | `:space` is `memories`, `decisions`, `docs` or `library`. Filters: `type=fact,procedure`, `status=`, `lifecycle=active,stale` (default `active,stale`; `all`), `tag=` (repeat for AND), `pinned=true`, `anchor=<path>` (items whose anchors match that file, same matcher as the digest), `q_title=` (case-insensitive substring, for pickers), `sort=updated|created|verified|number` with `dir=asc|desc` (default `updated desc`). Returns `{items:ItemSummary[], next_cursor}` |
+| GET | `/spaces/:space/items` | `:space` is `memories`, `decisions`, `docs`, `library` or `skills`. Filters: `type=fact,procedure`, `status=`, `lifecycle=active,stale` (default `active,stale`; `all`), `tag=` (repeat for AND), `pinned=true`, `anchor=<path>` (items whose anchors match that file, same matcher as the digest), `q_title=` (case-insensitive substring, for pickers), `sort=updated|created|verified|number` with `dir=asc|desc` (default `updated desc`). Returns `{items:ItemSummary[], next_cursor}` |
 | POST | `/spaces/:space/items` | create. Body below. 201 `{item, warnings}` |
 
 Create body (all spaces): `title`, `body?` (≤ 200,000 chars), `tags?`, `anchors?`, `pinned?`, `slug?`, `extra?`,
@@ -310,7 +323,7 @@ are edges. Implementation: `modules/items/graph.ts`; query schema `graphQuery` i
 
 | param | form | default | notes |
 |---|---|---|---|
-| `spaces` | csv of `memories,decisions,docs,library` | all four | |
+| `spaces` | csv of `memories,decisions,docs,library,skills` | all five | |
 | `kinds` | csv of the seven edge kinds (`refines,supports,depends_on,conflicts_with,supersedes,drafted_from,wikilink`) | all seven | only these kinds count anywhere below (walk, degree, unlinked, dangling) |
 | `lifecycle` | csv of `active,stale,archived` | `active,stale` | |
 | `include_superseded` | `true` \| `false` | `false` | `false` hides status `superseded` and `deprecated` |
@@ -375,7 +388,7 @@ Semantics:
 9. **`meta`**: `truncated`; `node_cap` (1500); `total_nodes` = core plus ghost nodes before the cap; `unlinked_count` = core
    nodes with degree 0, before the cap; `dangling_count` = distinct `dst_ref` among the kept dangling wikilinks, before the cap.
    On `_shared` both counts depend on the viewer's memberships (step 2); the dashboard's do not (§4.1).
-10. **Order**: core nodes first, then ghosts; within each by space (memories, decisions, docs, library), then number, then
+10. **Order**: core nodes first, then ghosts; within each by space (memories, decisions, docs, library, skills), then number, then
     id. Edges by `created_at`, then `id`.
 
 The whole-project query reads every visible edge of the project; `edges_project_idx` on `edges(project_id)` (migration
@@ -397,7 +410,7 @@ Response 200 (`RelatedResponse`), not paginated:
     { "item": { "handle": "S:d2", "project": "_shared", "title": "Auth overview", "…": "…" }, "cos": 0.744 } ] }
 ```
 - `cos` is the best-chunk cosine, rounded to 3 decimals. Order: `cos` desc, then `updated_at` desc, then `id`; at most `limit`.
-- **Candidates**: all four spaces of the item's project; plus `_shared` items when the item is in a regular project and
+- **Candidates**: all five spaces of the item's project; plus `_shared` items when the item is in a regular project and
   `_shared`'s active embedding model tag equals the project's. For an item in `_shared` (also when opened from a project as
   `S:…`), only `_shared` items. Shared candidates seen from a project carry `S:` handles.
 - **Excluded**: the item itself; every item joined to it by an edge of any kind in either direction (resolved edges); lifecycle
@@ -421,8 +434,8 @@ Response 200 (`RelatedResponse`), not paginated:
 |---|---|---|
 | GET | `/api/v1/projects/:slug/search?q=…` | V, or `any` for `_shared` |
 
-Query: `q` (1–500 chars, required), `space=` (`memories|decisions|docs|library`), `type=`, `tag=` (repeat, max 5), `limit` (1–50, default 20),
-`include_shared` (default true; ignored on `_shared`), `include_inactive` (default false). Without `space`, all four spaces are searched.
+Query: `q` (1–500 chars, required), `space=` (`memories|decisions|docs|library|skills`), `type=`, `tag=` (repeat, max 5), `limit` (1–50, default 20),
+`include_shared` (default true; ignored on `_shared`), `include_inactive` (default false). Without `space`, all five spaces are searched; a `_shared` skill that is not active in the project is left out unless `include_inactive` is set (search-and-digest.md §4).
 Response, not paginated:
 ```json
 { "items": [ { "item": ItemSummary, "score": 0.0328, "snippet": "…sliding on last_seen_at…" } ],
@@ -450,6 +463,8 @@ checks the repo's `AGENTS.md` block against it ([cli-and-hooks.md](cli-and-hooks
 and sends the header too. The bearer route also sends `Spoor-Server-Version: <server version>`; the hook compares it with the
 CLI's own version ([cli-and-hooks.md](cli-and-hooks.md) §5.1 step 9). When the server's update check is on and knows a newer stable
 release, the bearer route (not the cookie twin) adds `Spoor-Latest-Version: <x.y.z>`, and so does `GET /p/:slug/api/whoami`.
+Both routes send `Spoor-Live: on|off` (the project's `live.enabled`, 0.9): the CLI's live-session reporter pauses for an hour
+on `off` and ends a pause on `on` ([cli-and-hooks.md](cli-and-hooks.md) §5.5).
 
 Never bumps `last_used_at`. The hook asks for `budget=1500` unless the CLI config says otherwise.
 
@@ -535,6 +550,87 @@ Response 200:
 - Content is parsed server-side with the shared frontmatter schema; frontmatter errors are 400 `invalid_input` with `details.issues`.
   The body of the request is the **file as text**, so the server (not the client) decides titles, slugs and extras.
 
+### 7.4 Live agent sessions (**new**, 0.9)
+
+What agent sessions report about themselves right now, for the project's Live page. Telemetry, not content: it is
+not in the request log, the audit log, exports or backups ([data-model.md](data-model.md) §4).
+
+**`POST /p/:slug/api/live`**: one event of the CLI reporter ([cli-and-hooks.md](cli-and-hooks.md) §5.5). Auth: bearer,
+any valid project token, any role (a read-only token reports too). Answer: `204` with no body.
+
+```
+{ v:1, session_id, event, ts,             // ts: ms since the epoch at the start of the hook
+  client, detail:boolean,                 // detail: sent by the full hook block
+  model?, effort?, title?, agent?:{id, type?},
+  prompt?, tool?:{name, target?},
+  skills?:[{name, by:"model"|"user"}], continued?:boolean }
+```
+`event` is `session_start`, `prompt`, `tool`, `turn_end`, `waiting`, `agent_stop` or `session_end`. Unknown keys are rejected
+(`liveEventSchema` in `@spoor/shared`).
+
+- Limits: body at most 4 KB (413 `payload_too_large`); `session_id` matches `[A-Za-z0-9_.:-]{1,128}`; `model` 80
+  characters, `effort` 16, `title` 80, `prompt` 160, `tool.name` 80, `tool.target` 120, a skill name 120, `agent.id` and
+  `agent.type` 64, `client` 40; at most 5 skills. Anything else is 400 `invalid_input`. The server strips control
+  characters, replaces half a surrogate pair with U+FFFD and cuts every line again before storing it.
+- Owner: a row belongs to `u:<user id>`, or `t:<token id>` for a service token, and is unique on project, owner and
+  `session_id`. A token therefore cannot touch the session of another owner, whatever `session_id` it sends.
+- Order: `ts` is capped at the server's clock. State, current tool and prompt change only when `ts` is not older than
+  what the row already shows; counters always apply.
+- Main state: `prompt` and a main-session `tool` mean working; `turn_end` and `waiting` (the session stands at a
+  permission dialog or the idle prompt) mean waiting for input, and `waiting` is not counted as a turn. An event with
+  `agent` changes only that subagent's entry (`type`, tool, target, time) and the counters. The entry follows the event
+  clock as well: a `tool` event older than the entry changes nothing but the counters, and `agent_stop` replaces the
+  entry with a marker of the stop, so a late `tool` event of a stopped subagent does not bring it back (only one with a
+  later `ts` does, and a stop older than the entry is ignored). At most 16 entries, markers included, are kept, the
+  oldest dropped.
+- Counters: `spoor_calls` counts `tool` events whose name starts with `mcp__spoor__`; `turns` counts `turn_end` without
+  `continued`; a skill is counted as from Spoor when its name matches `^(spoor:|mcp__spoor__)`, else as other. The same
+  skill name again within 5 s is one use. The first ten distinct skill names are remembered.
+- End: `session_end` sets the session ended. Only a `session_start` or `prompt` with a later `ts` reopens it, keeping
+  its counters and start time; any other event on an ended row adds to the counters only. `session_end` and `agent_stop`
+  never create a row.
+- 403 `live_disabled` when the project's `live.enabled` is off: nothing is written. The statement that writes the row
+  reads the setting itself, under a share lock on the project row, so an event in flight while an admin switches the
+  setting off is either written before the rows are deleted or refused.
+- 429 `rate_limited` above 600 events per minute and token (counted in memory, per server process).
+- An owner has at most 20 live sessions per project. A new session beyond that is ignored and still answered 204, so
+  nobody else is affected.
+- A server older than 0.9 answers 404 `not_found`, as for any unknown bearer path.
+
+**`GET /api/v1/projects/:slug/live`**: cookie, every member of the project (`live.read`); 403 on `_shared`.
+`Cache-Control: no-store`. `LiveResponse` in `@spoor/shared`:
+
+```
+{ enabled, now, timeout_s, live_count, working_count,
+  sessions: [{ id, kind:"hooks"|"mcp", status, user:{id,name}|null, token_name,
+    client, model, effort, title, prompt, detail,
+    tool:{name,target}|null, agents:[{id,type,tool,target,at}],
+    turns, spoor_calls, skills_spoor, skills_other, skill_names,
+    started_at, last_seen_at, ended_at }] }
+```
+
+| `status` | condition |
+|---|---|
+| `ended` | the session reported its end |
+| `lost` | not ended, no event for `timeout_s` (1800 s): the client was killed without an end event |
+| `working` | the main session works or a subagent reported within 180 s, and the last event is at most 180 s old |
+| `quiet` | the main session works, but nothing was reported for 180 s |
+| `idle` | otherwise: waiting for input |
+
+- `sessions`: every live session (working, quiet, idle), then the newest `max(1, 5 − live)` finished ones (ended or
+  lost), newest first. Live sessions come in an order that holds while they run, so the cards of a polling page stay in
+  place: `hooks` sessions by `started_at`, newest first, then `mcp` cards by `id`; neither the status nor the last
+  event decides. `live_count` and `working_count` count the live ones; `live` here includes the `mcp` cards. A lost
+  session beyond the finished ones that are kept is gone 24 hours after its last event (data-model.md §4).
+- `now` is the server clock the times are measured against. `enabled: false` (the setting is off) answers no sessions.
+- `detail: false` on a `hooks` session: its repo's hook block predates the reporter, so only start and turn end are known.
+- `kind: "mcp"`: a client without hooks. The card is derived at read time from the request log (`surface = 'mcp'`, the
+  last 1800 s), one per token and client name: `spoor_calls` is the number of calls, `skills_spoor` the skill reads
+  (`resources/read`, or `spoor_get` of a `K` handle), `tool.name` the last operation; model, effort and prompt are null.
+  It is `working` while the last call is at most 180 s old, else `idle`, and is never stored or shown as ended. A token
+  that reported through hooks in that time has no such card: its calls are counted by its hook sessions, client-side,
+  because an MCP request carries no session id.
+
 ## 8. Review queue
 
 Role: read `V` (or `any` for `_shared`); actions `E` (hard delete `PA`; shared `IA`/`SE`). Library pages are never listed in any section or count; bulk archive of an authorised library ref is allowed only for holders of `item.write` and `library.write` (a viewer with the flag is `forbidden`). Semantics:
@@ -598,7 +694,9 @@ Audit `data` never contains secrets or bodies.
 |---|---|---|---|
 | GET | `/api/v1/status` | IA | `Cache-Control: no-store`. Read-only, secret-free snapshot for the `/admin/status` page: `{instance:{version, public_url, started_at, uptime_s, node, platform, hostname, jobs_enabled}, embedding:{default:{name, model, variant, dims, tag, max_input_tokens}, providers:[{name, model, dims, tag, remote}], local_threads, chunks:[{model, dims, chunks, pending}], projects_by_model:[{model, projects, reembedding}]}, records:{projects, users, users_active, memberships, tokens_active, web_sessions, items:{<space>:{<lifecycle>:n}}, items_total, revisions, edges, chunks, chunks_pending, audit_rows, request_log_rows, job_runs}, database:{version, name, size_bytes, connections, extensions:[{name, version}], tables:[{name, bytes, rows_estimate}], pool:{max, total, idle, waiting}}, runtime:{rss_bytes, heap_used_bytes, heap_total_bytes, external_bytes, load_avg, cpus, system_memory_bytes, system_free_bytes, mcp_sessions}, update:{latest, available, url}\|null, backups:{enabled, available, reason, last_good_at, next_due_at, overdue}\|null}`. `backups` (0.8) is the backup module's line; `overdue` (scheduled backups on and the newest verified backup, or before the first one the last settings change, older than twice the cadence) is the page's warning. `update` is the update check's cached answer (operations.md "Update check"): the newest stable release, whether it is newer than this server, and its release notes on GitHub; null while `SPOOR_UPDATE_CHECK=off`, before the first answer or after failures. Counts are exact except `tables[].rows_estimate` (`pg_class.reltuples`); `projects` excludes `_shared`; `connections` counts `pg_stat_activity` rows of this database |
 | GET | `/api/v1/status/usage?range=24h\|14d` | IA | **new** (0.7, ADR-0033). `Cache-Control: no-store`. The `/admin/usage` page, refetched every 60 s. `range` (default `24h`) picks the resource chart window; any other value or unknown parameter is 400 `invalid_input`. `{generated_at, window:{days, from, to}, totals:{requests, reads, writes, searches, errors, people, tokens, clients, projects, revisions, items_created}, per_day:[{day, reads, writes, searches, people, tokens, revisions, items_created}], by_project:[{slug, name, reads, writes, last_at}], by_operation:[{operation, surface, kind, requests, errors, avg_ms, p95_ms}], by_client:[{client, requests, people}], by_surface:[{surface, reads, writes}], resources:{range, bucket_s, interval_s, from, to, samples, last_sample_at, host, pool_max, cpus, points:[{at, <metric>…}], metrics:{<metric>:{current, min, max}}}}`. Traffic comes from `request_log` (agent MCP and CLI calls only, not web UI use) over the last 14 UTC days, today included; `per_day` has all 14 days, zeros included. `searches` counts `spoor_search`; `people` counts distinct `actor_user_id`, or `actor_label` for service tokens; `errors` counts outcomes other than `ok`; `client` is the client name without its version (`claude-code`), null when none was sent. `revisions` and `items_created` count `item_revisions` and `items` rows of every surface, web included. `by_project` lists at most 100 projects, `by_operation` 50, `by_client` 30, busiest first. Metrics: `cpu_percent` (process, percent of one core), `load_avg_1`, `rss_bytes`, `heap_used_bytes`, `event_loop_delay_ms` (p99), `db_size_bytes`, `db_connections`, `pool_total`, `pool_waiting`, `mcp_sessions`, `embeddings_pending`. `points` are gap-free buckets (96 × 15 min for `24h`, 168 × 2 h for `14d`); a point is the average (CPU, load) or the maximum (the rest) of its samples, null when it has none. `current` is the newest sample in the window; `min` and `max` are over the raw samples; all null without samples (`SPOOR_JOBS=off`, or a fresh instance) |
-| GET | `/api/v1/status/update` | IA | **new** (0.7). `Cache-Control: no-store`. `{update:{latest, available, url}\|null}`, the same value as `update` above without the status queries; the web shell's "Update available" notice polls it hourly. Never waits on the network |
+| GET | `/api/v1/status/update` | IA | **new** (0.7; `updater` and `run` since 0.9). `Cache-Control: no-store`. `{update:{latest, available, url}\|null, updater, run}` (`UpdateStatusResponse`). `update` is the same value as `update` above, from the cached update check; the web shell's "Update available" notice polls the route hourly. `updater`: `{configured, reachable, can_update, reason, updater_version}`: whether the one-click update to `update.latest` could start now. Without `SPOOR_UPDATER_SECRET` it is `{configured:false, …}` and no call is made; otherwise the server asks the updater's status and preflight (5 s timeout each) and caches the answer 60 s per `latest`. `reason` is null or one of the updater's refusals (`docker_unreachable`, `docker_too_old`, `self_not_found`, `not_found`, `multiple_instances`, `leftover_previous`, `repo_not_allowed`, `tag_not_latest`, `version_unknown`, `not_newer`, `anonymous_volume`, `no_shared_network`), `updater_unreachable`, `updater_outdated` (a protocol this server does not speak), `backups_unavailable` or `update_running`. `run`: the last update run or null, as below |
+| POST | `/api/v1/status/update/start` | IA | **new** (0.9, one-click update; [deployment.md](deployment.md) §3.1). Body `{version}` (`updateStartRequest`: `x.y.z`, the release the admin saw). No password re-entry: the updater itself only installs a newer official release. Refusals, in this order: 404 `not_configured`; 409 `stale_version` (not the newest release the server knows, or nothing newer); 409 `update_running`; 409 `backups_unavailable`; 409 `other_instances`; 409 `update_running` or 503 `busy` (another heavy operation holds the lock, §13); 502 `updater_unreachable`; 409 `updater_refused` with `details.reason` (a refusal above, or `updater_outdated`). Otherwise 202 `{run}` (`UpdateStartedResponse`) and the run goes on in the background: `pulling` (the updater pulls the image; the app works as usual), `draining` (scheduler and export task runner stopped, MCP sessions closed, the maintenance gate on, up to 30 s for requests in flight), `backing_up` (a `pre-update` backup, §13; when it fails the run ends `backup_failed` and nothing was changed), `applying` (the updater replaces the container; the server keeps polling it until the process is stopped; from `apply` on only an outcome the updater reports, or 5 minutes without the swap starting, ends the run, so an updater that answers with an error or restarts does not lift maintenance while its worker stops the container). A run that ends while this process lives is aborted: gate off, background work started again, lock released, `state:"failed"`. Audited at instance level: `instance.update_start` (the admin), then `instance.update` or `instance.update_failed` (system actor; `data` has `id, from, to, by, backup_id` and `error_code` or `warnings`), and `instance.update_warning` when the updater finished a successful update with warnings |
+| GET | `/api/v1/status/update/run` | IA | **new** (0.9). `{run}` (`UpdateRunResponse`), `Cache-Control: no-store`. Answers while the maintenance gate of an **update** is on (not during a full restore), like `/healthz`, `GET /api/v1/me` and the web app's files (§13); it keeps the session and instance-admin guards, since the database stays up. `run` is null or `{id, from, to, by, state: running\|succeeded\|failed, phase: pulling\|draining\|backing_up\|applying, updater_phase, deadline_at, backup_id, started_at, finished_at, error_code, error, warnings}` (`UpdateRunJson`). `phase` is the last phase the server reached; `updater_phase` the updater's own as last read (`launching`, `stopping`, `starting`, `waiting`, `succeeded`, `rolled_back`, `failed`, `stuck`; null before `applying`); `state` is the outcome (a succeeded run may still show `updater_phase:"waiting"`, because the new server records success at its own start). `deadline_at`: when the updater gives up on the new container and rolls back. `backup_id`: the `pre-update` backup once written. `error_code` is a fixed code: `backup_failed`, `pull_failed`, `image_mismatch`, `pull_timeout`, `superseded`, `updater_unreachable`, `apply_timeout`, `deadline_passed`, `not_restarted`, `interrupted`, `unknown` (the updater did not answer after the restart), `internal`, a refusal reason, or the updater's `target_changed`, `worker_failed`, `swap_failed`, `crash_loop`, `exited`, `wrong_version`, `container_gone`, `health_timeout`, `state_lost`, `rollback_failed`, `resume_exhausted`; `error` is the server's own one-line text for it, never the updater's or Docker's. `warnings`: `updater_not_refreshed`, `tag_not_restored`, `previous_not_removed`. The run lives in `update-state.json` in `SPOOR_BACKUP_DIR` and survives the restart: the next start resolves an open one (this server runs `to` → `succeeded`; otherwise the updater's outcome; while the updater is still working on it the run stays `running`; `unknown` when the updater does not answer for 2 minutes). A finished run is checked against the updater (at most every 5 s, for 70 minutes) until the updater has an outcome for it: the new version fetches the updater's `warnings`, which come with the updater's own `succeeded` (audit `instance.update_warning` when there are any); a server of another version that finds `succeeded` records a rollback that came later; and a server that runs `to` but finds `failed` (an abort after `apply`, which cannot know whether the worker went on) records the success when the updater confirms it. `apply_timeout` therefore does not claim that nothing was changed. In the schema-newer mode (§11.2) this route answers 503 `schema_newer` like every API route and the file stays `running` |
 
 ### 10.3 Agent request log (ADR-0018)
 
@@ -637,6 +735,14 @@ Public. One endpoint for probes:
 - `200` when the database answers, migrations are applied and the default embedding provider has loaded
   (`provider.ready()`). Otherwise `503` with `status:"starting"` (or `"unhealthy"` when `db` fails after startup)
   and the failing check as `"loading" | "failed"`. The body never carries error text.
+- **Schema-newer mode** (0.9): when the database holds a migration this image does not know, the answer is `503`
+  `{"status":"unhealthy","version":"…","checks":{"db":…,"migrations":…,"embedding":…,"schema":"newer"}}` for as long as
+  the process lives. It is never `starting`, which the updater reads as a migration still running. The server then
+  wrote nothing at startup; `/api/*` and `/p/*` answer 503 `schema_newer`, every other path a static HTML page (503)
+  with the two ways out ([deployment.md](deployment.md) §4, [operations.md](../operations.md) §7). `checks.schema` is
+  absent otherwise.
+- The one-click updater polls this endpoint on the new container: `ok` with the target `version` (plus Docker's own
+  health) ends its wait, `starting` extends its deadline ([deployment.md](deployment.md) §3.1).
 - After the first success only the database is re-checked (`SELECT 1`, result cached 5 s). Concurrent probes
   share one ping, which counts as failed after 2 s, so a blackholed database or an exhausted pool reports
   `unhealthy` instead of hanging every probe (the pool's connect timeout is 5 s).
@@ -653,14 +759,15 @@ JSON 404 `not_found`.
 GET  /healthz                                     GET  /p/:slug/{install.md,install.json}
 POST /p/:slug/device/code                         POST /p/:slug/device/token
 GET  /p/:slug/api/{whoami,context,recall,decisions/undrafted,activity,pull}
-POST /p/:slug/api/{push,adr/import,adr/push,docs/push}  ALL  /p/:slug/mcp
+POST /p/:slug/api/{push,adr/import,adr/push,docs/push,live}  ALL  /p/:slug/mcp
 POST /api/v1/auth/{login,logout}                  GET|PATCH /api/v1/me      POST /api/v1/me/password
 GET  /api/v1/instance                             GET  /api/v1/{jobs,audit,status}  POST /api/v1/jobs/:name/run
+GET  /api/v1/status/{usage,update,update/run}     POST /api/v1/status/update/start
 POST /api/v1/invites/{preview,accept}             GET|POST /api/v1/invites  DELETE /api/v1/invites/:id
 GET  /api/v1/users  GET|PATCH|DELETE /api/v1/users/:id
 GET  /api/v1/device/lookup                        POST /api/v1/device/{approve,deny}
 GET|POST /api/v1/projects                         POST /api/v1/projects/import
-GET|PATCH|DELETE /api/v1/projects/:slug           GET  …/:slug/{dashboard,context,audit,requests,jobs,export,resolve,search,graph}
+GET|PATCH|DELETE /api/v1/projects/:slug           GET  …/:slug/{dashboard,context,audit,requests,jobs,export,resolve,search,graph,skills,live}
 POST …/:slug/import                               GET|POST …/:slug/members  PUT|DELETE …/members/:userId
 GET|POST …/:slug/tokens  DELETE …/tokens/:id
 GET|POST …/:slug/spaces/:space/items              GET|PATCH|DELETE …/:slug/items/:ref
@@ -686,14 +793,19 @@ GET|POST /api/v1/projects/:slug/exports           GET|DELETE /api/v1/exports/:id
 Design: BRIEF.md amendment "v0.8 Backups", ADR-0038 (bundle), ADR-0039 (full restore), ADR-0040 (settings and
 retention), ADR-0041 (export tasks). Request schemas and response types: `packages/shared/src/api/backups.ts` (names
 in brackets below). Every `/api/v1/backups*` route is **IA, cookie only** (`backups.manage`); a bearer token never
-reaches them (§0.1), and MCP has no backup tools. `:id` must match `^\d{8}T\d{6}Z-(auto|manual|pre-restore)$`
+reaches them (§0.1), and MCP has no backup tools. `:id` must match `^\d{8}T\d{6}Z-(auto|manual|pre-restore|pre-update)$`
 (`isBackupId`); anything else, and an id without a valid `backup.json`, is 404 `not_found`. `:projectId` is the
 project's uuid inside the backup. Responses carry `Cache-Control: no-store`.
 
 While a full restore runs (maintenance gate), every route except `GET /healthz` and
 `GET /api/v1/backups/restore-status` answers 503 `maintenance` with `Retry-After: 5` (JSON on API routes, text
-elsewhere). One heavy operation (backup, verify, full restore) runs at a time across containers; a second one gets
-503 `busy`. Without `SPOOR_BACKUP_DIR`, or without usable pg client tools, every route that needs them answers 409
+elsewhere). A one-click update (0.9, §10.4) uses the same gate with its own text ("An update is running") and lets
+three things through instead, since it leaves the database alone: `GET /api/v1/status/update/run` (to its guards),
+`GET /api/v1/me` (to its guard) and every GET outside `/api/` and `/p/`, which is the web app. A page load in the middle
+of an update therefore gets the app and its progress dialog, not the word "maintenance". One heavy operation (backup, verify, full restore,
+update) runs at a time across containers; a second one gets
+503 `busy`. An update holds the lock from its start until the process is replaced, and makes a backup of kind
+`pre-update` (kept like `pre-restore`: at least 14 days). Without `SPOOR_BACKUP_DIR`, or without usable pg client tools, every route that needs them answers 409
 `backups_unavailable` with `details.reason` (`no_backup_dir | dir_not_writable | pg_tools_missing |
 pg_version_mismatch`); `GET /api/v1/backups` and `PUT …/settings` still work.
 
@@ -701,7 +813,7 @@ pg_version_mismatch`); `GET /api/v1/backups` and `PUT …/settings` still work.
 
 | method | path | role | request | response |
 |---|---|---|---|---|
-| GET | `/api/v1/backups` | IA | | 200 `{status, settings, items}` (`BackupListResponse`). `status`: `{available, reason?, reason_message?, dir, free_bytes, pg_dump_version, server_version, last_good_at, next_due_at, overdue, running:{operation: backup\|restore\|verify, backup_id, kind, started_at}\|null}`. `settings`: the stored `BackupSettings` with defaults filled in. `items`, newest first: `{id, kind, created_at, size_bytes, pinned, verified_at, spoor_version, migration:{count, last_tag}, pg_server_version, projects, projects_skipped, restorable, protected}` (`BackupItemJson`); `restorable` is false when the backup has more migrations than this server; `protected` is true when pruning keeps it whatever the tiers say (manual, pinned, a pre-restore younger than 14 days, the newest verified). Directories without a valid `backup.json` (and `.tmp/`) are never listed. Works when backups are unavailable (`status.available: false`) |
+| GET | `/api/v1/backups` | IA | | 200 `{status, settings, items}` (`BackupListResponse`). `status`: `{available, reason?, reason_message?, dir, free_bytes, pg_dump_version, server_version, last_good_at, next_due_at, overdue, running:{operation: backup\|restore\|verify\|update, backup_id, kind, started_at}\|null}`. `settings`: the stored `BackupSettings` with defaults filled in. `items`, newest first: `{id, kind, created_at, size_bytes, pinned, verified_at, spoor_version, migration:{count, last_tag}, pg_server_version, projects, projects_skipped, restorable, protected}` (`BackupItemJson`); `restorable` is false when the backup has more migrations than this server; `protected` is true when pruning keeps it whatever the tiers say (manual, pinned, a pre-restore or pre-update younger than 14 days, the newest verified). Directories without a valid `backup.json` (and `.tmp/`) are never listed. Works when backups are unavailable (`status.available: false`) |
 | PUT | `/api/v1/backups/settings` | IA | `BackupSettings`: `{enabled?, time_utc?, tiers?, project_archives?}`; missing fields take the defaults (`false`, `"03:00"`, `[{every:"24h",keep:3},{every:"7d",keep:2}]`, `true`). `time_utc` `HH:MM` UTC; `tiers` 1 to 3, `every` one of `24h\|48h\|7d`, each at most once, `keep` 1 to 90 | 200 `{settings, next_due_at}` (`BackupSettingsResponse`). Stored as `instance_settings` key `backup`; audited `backup.settings` (instance-level, `data` = the new value). Allowed while backups are unavailable. 400 `invalid_input` |
 | POST | `/api/v1/backups` | IA | none (bodyless; origin check only, §0.1) | 202 `{backup:{id, kind:"manual", started_at}}` (`BackupStartedResponse`). Runs in the background; the list shows it once its `backup.json` is in place (`status.running` meanwhile). Audited `backup.create` (instance-level, `data.kind`, `data.id`). 409 `backups_unavailable`, 503 `busy` |
 | PATCH | `/api/v1/backups/:id` | IA | `{pinned: boolean}` | 200 `BackupItemJson`. Rewrites `backup.json` atomically. Audited `backup.pin` (`data.pinned`). 404 |

@@ -68,6 +68,27 @@ describe('ItemQuickActions', () => {
     expect(m.calls.filter((c) => c.method === 'POST')).toHaveLength(2)
   })
 
+  it('skill rows get Archive and Restore only', async () => {
+    mockApi({
+      'POST /api/v1/projects/acme/items/K1/archive': ok({ lifecycle: 'archived' }) as [number, unknown],
+    })
+    const first = renderWithProviders(
+      <ItemQuickActions slug="acme" item={summary({ handle: 'K1', space: 'skills' })} />,
+    )
+    expect(screen.queryByRole('button', { name: /^Pin / })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Verify / })).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Archive K1' }))
+    expect(await screen.findByText('Archived K1')).toBeInTheDocument()
+    first.unmount()
+    renderWithProviders(
+      <ItemQuickActions
+        slug="acme"
+        item={summary({ handle: 'K2', space: 'skills', lifecycle: 'archived' })}
+      />,
+    )
+    expect(screen.getByRole('button', { name: 'Restore K2' })).toBeInTheDocument()
+  })
+
   it('shows the server error and keeps the buttons', async () => {
     mockApi({
       'POST /api/v1/projects/acme/items/m1/verify': [

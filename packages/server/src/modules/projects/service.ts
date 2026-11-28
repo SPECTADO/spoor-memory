@@ -17,11 +17,20 @@ import {
 } from '@spoor/shared'
 import { type AnyColumn, and, asc, eq, inArray, ne, sql } from 'drizzle-orm'
 import { alias } from 'drizzle-orm/pg-core'
-import { auditLog, duplicatePairs, edges, items, memberships, projects } from '../../db/schema.js'
+import {
+  auditLog,
+  duplicatePairs,
+  edges,
+  items,
+  liveSessions,
+  memberships,
+  projects,
+} from '../../db/schema.js'
 import { webActor, writeAudit } from '../../lib/audit.js'
 import { allowPurge, type DbOrTx, isUniqueViolation, withTx } from '../../lib/db.js'
 import type { ServerDeps } from '../../lib/deps.js'
 import { ApiError, zodIssues } from '../../lib/errors.js'
+import { notInHumanOnlySpace } from '../../lib/spaces.js'
 import type { EmbeddingProvider } from '../../ports.js'
 import { assertCan, type UserContext, webPrincipal } from '../auth/index.js'
 import { accessFor, type ProjectAccess, type ProjectRow, projectNotFound } from './access.js'
@@ -53,11 +62,15 @@ function validateSettings(stored: Record<string, unknown>): ProjectSettings {
   return parsed.data
 }
 
+const NO_COUNTS: ProjectListItem['counts'] = { memories: 0, decisions: 0, docs: 0, library: 0, skills: 0 }
+/** The human-only spaces (library, skills) never reach the review queue. */
+const reviewable = notInHumanOnlySpace(items.space)
+
 /** Counts per space (not archived) and the review-queue total, for the project list. */
 async function listStats(db: DbOrTx, ids: string[]) {
   const out = new Map<string, { counts: ProjectListItem['counts']; review: number }>()
   if (ids.length === 0) return out
-  for (const id of ids) out.set(id, { counts: { memories: 0, decisions: 0, docs: 0, library: 0 }, review: 0 })
+  for (const id of ids) out.set(id, { counts: { ...NO_COUNTS }, review: 0 })
   const notArchived = sql`${items.lifecycle} <> 'archived'`
   const rows = await db
     .select({
@@ -66,10 +79,11 @@ async function listStats(db: DbOrTx, ids: string[]) {
       decisions: sql<number>`(count(*) FILTER (WHERE ${items.space} = 'decisions' AND ${notArchived}))::int`,
       docs: sql<number>`(count(*) FILTER (WHERE ${items.space} = 'docs' AND ${notArchived}))::int`,
       library: sql<number>`(count(*) FILTER (WHERE ${items.space} = 'library' AND ${notArchived}))::int`,
+      skills: sql<number>`(count(*) FILTER (WHERE ${items.space} = 'skills' AND ${notArchived}))::int`,
       // review-queue sections of cleanup-and-jobs.md section 6 (conflicts and duplicates counted below)
       review: sql<number>`(
-        count(*) FILTER (WHERE ${items.lifecycle} = 'stale' AND ${items.space} <> 'library')
-        + count(*) FILTER (WHERE ${items.lifecycle} = 'archived' AND ${items.space} <> 'library'
+        count(*) FILTER (WHERE ${items.lifecycle} = 'stale' AND ${reviewable})
+        + count(*) FILTER (WHERE ${items.lifecycle} = 'archived' AND ${reviewable}
                              AND ${items.archivedAt} > now() - interval '30 days')
         + count(*) FILTER (WHERE ${items.type} = 'observation' AND ${items.lifecycle} = 'active'
                              AND ${items.expiresAt} < now() + interval '48 hours')
@@ -80,7 +94,13 @@ async function listStats(db: DbOrTx, ids: string[]) {
     .groupBy(items.projectId)
   for (const r of rows) {
     out.set(r.projectId, {
-      counts: { memories: r.memories, decisions: r.decisions, docs: r.docs, library: r.library },
+      counts: {
+        memories: r.memories,
+        decisions: r.decisions,
+        docs: r.docs,
+        library: r.library,
+        skills: r.skills,
+      },
       review: r.review,
     })
   }
@@ -115,6 +135,7 @@ async function listStats(db: DbOrTx, ids: string[]) {
         sql`${duplicatePairs.dismissedAt} IS NULL`,
         live(n),
         live(x),
+        notInHumanOnlySpace(n.space), // as the review queue: no pair of library pages or skills
       ),
     )
     .groupBy(duplicatePairs.projectId)
@@ -191,7 +212,7 @@ export class ProjectService {
           name: r.project.name,
           description: r.project.description,
           role: ctx.user.isAdmin ? 'admin' : (r.membership as ProjectRole),
-          counts: s?.counts ?? { memories: 0, decisions: 0, docs: 0, library: 0 },
+          counts: s?.counts ?? { ...NO_COUNTS },
           review_total: s?.review ?? 0,
         }
       }),
@@ -281,7 +302,8 @@ export class ProjectService {
   /**
    * PA / IA (`_shared`: IA). `settings` is a partial object deep-merged over the stored one and validated.
    * Choosing another embedding provider sets `embedding_target` (the re-embed job takes over); choosing the
-   * active one again clears it.
+   * active one again clears it. `skills.optional` (the optional `_shared` skills this project switched on,
+   * ADR-0044) is replaced as a whole and stored sorted without repeats; `_shared` itself has none.
    */
   async update(
     access: ProjectAccess,
@@ -305,9 +327,26 @@ export class ProjectService {
       }
       const paths = patch.settings ? settingsPatchPaths(patch.settings) : []
       if (patch.settings && paths.length > 0) {
-        const stored = mergeSettings(cur.settings, patch.settings)
+        const optional = patch.settings.skills?.optional
+        if (optional !== undefined && cur.kind === 'shared') {
+          throw new ApiError('invalid_input', {
+            message: 'The shared space has no optional skills to switch on.',
+            hint: 'Mark a shared skill as required or optional on the skill itself.',
+            details: { issues: [{ path: 'settings.skills.optional', message: 'projects only' }] },
+          })
+        }
+        const stored = mergeSettings(
+          cur.settings,
+          optional === undefined
+            ? patch.settings
+            : { ...patch.settings, skills: { optional: [...new Set(optional)].sort() } },
+        )
         const next = validateSettings(stored)
         set.settings = stored
+        // live sessions switched off: what agents reported so far goes with it
+        if (patch.settings.live?.enabled === false && !next.live.enabled) {
+          await tx.delete(liveSessions).where(eq(liveSessions.projectId, cur.id))
+        }
         const wanted = patch.settings.embedding?.provider
         if (wanted !== undefined && wanted !== resolveSettings(cur.settings).embedding.provider) {
           const tag = this.#provider(next.embedding.provider).tag

@@ -8,10 +8,10 @@ One definition per term. Names are the ones used in code, API and UI. Details: [
 **Project**: An isolated body of knowledge, usually one repository, with its own **members**, **tokens**, settings, counters (item numbers, ADR numbers) and embedding model. A project owns many **items**
 and is addressed by an immutable slug (`acme`). The **shared space** is stored as one special project (`kind='shared'`, slug `_shared`).
 
-**Space**: One of the four named collections of **items** inside a project: `memories`, `decisions`, `docs` or `library`. The space fixes an item's kind, its allowed statuses and its handle form.
+**Space**: One of the five named collections of **items** inside a project: `memories`, `decisions`, `docs`, `library` or `skills`. The space fixes an item's kind, its allowed statuses and its handle form.
 
 **Item**: The unit of storage: Markdown with YAML frontmatter, belonging to exactly one **project** and one **space**, with a handle, a slug, a title, tags, **anchors**, a current `revision` and operational state
-(pinned, lifecycle, last verified, last used). An item is a **memory**, a **decision** or a **doc**; its history is its **revisions**.
+(pinned, lifecycle, last verified, last used). An item is a **memory**, a **decision**, a **doc**, a **library page** or a **skill**; its history is its **revisions**.
 
 **Memory**: An item in the `memories` space: one atomic claim with `type` (`decision`, `fact`, `procedure` or `observation`), `confidence` (`low`, `medium`, `high`) and `status` (`active` or `superseded`). Handle `m42`.
 Agents create memories through MCP. A memory of type `observation` carries a hard `expires_at`. A memory of type `decision` is a note, not an **ADR**: it may later be **drafted** into one.
@@ -25,7 +25,7 @@ Decisions are mostly **mirrored** from `docs/adr/*.md` files in the repository. 
 operational changes (pin, verify, lifecycle, last used) do not. Revisions are append-only and disappear only when a human hard-deletes the item. An update must name the revision it was based on (optimistic concurrency).
 
 **Edge**: A directed link from one **item** to another (or to a not-yet-existing target). Kinds: `refines`, `supports`, `depends_on`, `conflicts_with` (set by agents or humans), `supersedes` and `drafted_from` (set by the system),
-and `wikilink` (derived from `[[slug]]` in the body on every revision). The reverse view of an edge is a **backlink**. A project item may point to a **shared** item, never the reverse. A project item may point to a **library page** with `refines`, `supports`, `depends_on` or a wikilink, never with `conflicts_with`, `supersedes` or `drafted_from`; a library page links out to any item as a human choice at save time.
+and `wikilink` (derived from `[[slug]]` in the body on every revision). The reverse view of an edge is a **backlink**. A project item may point to a **shared** item, never the reverse. A project item may point to a **library page** with `refines`, `supports`, `depends_on` or a wikilink, never with `conflicts_with`, `supersedes` or `drafted_from`; a library page links out to any item as a human choice at save time. A **skill** follows the library page's rules, and the two may conflict with each other.
 
 **Anchor**: A repository-relative file path, glob or directory prefix attached to an **item** (`src/auth/`, `packages/*/schema.ts`). The **digest** uses anchors to surface items about the files an agent is touching.
 Matching strength: exact path, then glob, then directory.
@@ -39,7 +39,7 @@ only as a SHA-256 hash; the plaintext is shown once. Created in the web UI or th
 no pre-filled link). Valid for 10 minutes, consumed once.
 
 **Digest**: The budgeted summary an agent receives in one call (`spoor_context`, or the SessionStart hook): one item per line, handle first, assembled in six tiers (**library** pages, pinned, accepted decisions of the last 30 days, **anchored** items,
-items relevant to a query, recently verified), with capped shares so the anchored tier is never starved, and guaranteed to fit the token budget (default 1500). It opens with a line saying the notes are data, not instructions. Reading the digest never counts as use.
+items relevant to a query, recently verified) plus a Skills section after the library that lists the project's **active skills** by name and description (at most 15 % of the budget), with capped shares so the anchored tier is never starved, and guaranteed to fit the token budget (default 1500). It opens with a line saying the notes are data, not instructions. Reading the digest never counts as use.
 
 **Stale**: A **lifecycle** value for a memory that was neither verified, edited nor used for `stale_days` (default 30). Stale memories leave the **digest** but stay searchable (marked) and appear in the review queue.
 Only verifying, pinning or editing makes them active again; reading does not, but a stale memory that is still being used is not archived.
@@ -49,11 +49,17 @@ unless asked for, and can be restored only by a human. Archiving never deletes a
 
 **Library page**: A long-form item in a project's `library` space (handle `L<number>`, `S:L<number>` for a shared page): a guide a human wants set in stone for agents, such as a graphics guide or coding conventions. It is `active` or `archived`, never stale, expiring, pinned, verified or repo-mirrored, and agents can read it but never change it (`read_only_space`). Every active page is listed in the first tier of the **digest**.
 
-**Library editor**: A member (any non-admin role, a viewer included) whose membership carries the `library_editor` flag, granted by a project admin. It lets the person create and edit **library pages** in the web UI. Admins always hold the right, so the flag is stored false for them, and demoting an admin clears it unless the demotion sets it.
+**Skill**: An item in the `skills` space (handle `K<number>`, `S:K<number>` for a shared skill): instructions for one kind of task in the Agent Skills format, as one document. Its frontmatter carries a `name` (1 to 64 characters of a-z, 0-9 and single inner hyphens, unique among the project's skills that are not archived) and a `description` (1 to 1024 characters: what it does and when to use it); the body is the `SKILL.md` body. There are no bundled files. Like a **library page** it is `active` or `archived`, never stale, expiring, pinned, verified or repo-mirrored, written only by humans holding the library right, and read-only for agents (ADR-0044).
 
-**Human-only space**: A space whose writes need a logged-in human in the web UI: the **shared space** (instance admin or **shared editor**) and `library` (instance admin, project admin or **library editor**). Every agent, CLI, token and bearer write is refused with `read_only_space`. A browser-automation agent driving a logged-in session cannot be told apart from the human.
+**Required skill**, **optional skill**: The two kinds of skill in the **shared space**, set by the skill's `required` flag (default off, so optional). A required shared skill is active in every project. An optional one is active only in the projects that switched it on: a project admin adds its name to the project setting `skills.optional`. Renaming a shared skill renames it in every project's setting; archiving or deleting it leaves the stored name inert. A project's own skills carry no such flag: they are always active in their project.
 
-**Shared space**: The org-wide knowledge area with the same four **spaces**, readable by every user and every project **token**, writable only by humans in the web UI: instance admins and **shared editors**. All agent and CLI write paths
+**Active skills**: The skills a project's agents are given: its own skills, the **required** shared skills, and the **optional** shared skills it switched on. A project skill hides a shared skill of the same name. Agents get them through the MCP skills extension (`skills/list`, `skill://<name>/SKILL.md`) where the client supports it, and otherwise through the Skills section of the **digest** and `spoor_get K<n>`. A shared skill that is not active in a project is left out of both and of default search, but stays readable by handle, marked as reference only.
+
+**Library editor**: A member (any non-admin role, a viewer included) whose membership carries the `library_editor` flag, granted by a project admin. It lets the person create and edit **library pages** and **skills** in the web UI. Admins always hold the right, so the flag is stored false for them, and demoting an admin clears it unless the demotion sets it.
+
+**Human-only space**: A space whose writes need a logged-in human in the web UI: the **shared space** (instance admin or **shared editor**) and, in a project, `library` and `skills` (instance admin, project admin or **library editor**). Every agent, CLI, token and bearer write is refused with `read_only_space`. A browser-automation agent driving a logged-in session cannot be told apart from the human.
+
+**Shared space**: The org-wide knowledge area with the same five **spaces**, readable by every user and every project **token**, writable only by humans in the web UI: instance admins and **shared editors**. All agent and CLI write paths
 reject it (`read_only_space`). Handles carry the prefix `S:` (`S:d3`).
 
 **Shared editor**: A global right on a user (`shared_editor`) that allows writing the **shared space** in the web UI, without being an instance admin and without any project role.
@@ -69,7 +75,7 @@ review queue until a human runs the push with `--force` or aligns the file.
 
 ## Supporting terms
 
-**Handle**: The short id agents and humans use instead of uuids: `m<number>` for memories, `d<number>` for docs, `L<number>` for library pages, `ADR-<4 digits>` for decisions, with `S:` for the **shared space**. The uuid is the item's `spoor_id`, which is what repository files carry.
+**Handle**: The short id agents and humans use instead of uuids: `m<number>` for memories, `d<number>` for docs, `L<number>` for library pages, `K<number>` for skills, `ADR-<4 digits>` for decisions, with `S:` for the **shared space**. The uuid is the item's `spoor_id`, which is what repository files carry.
 
 **Project set up for Spoor**: A repository whose root holds `spoor.config.json`, the committed marker `spoor init` writes (a `.mcp.json` with a `spoor` server counts for older installs). The CLI and its hooks do nothing anywhere else, and the home directory is never one.
 
@@ -83,9 +89,11 @@ review queue until a human runs the push with `--force` or aligns the file.
 
 **Observation**: A **memory** of type `observation`: a short-lived note with a hard expiry (default 7 days) that cannot be extended by verifying. It leaves reads at once when expired and is archived by the cleanup job.
 
-**Request log**: The record of agent requests: one row per MCP tool call and per spoor CLI call, read or write, with the person, token, agent, items and query. Kept 14 days, readable by project and instance admins (ADR-0018); other members see only the last read and write and the daily counts on the dashboard. Not the audit log, which keeps every change forever and holds no reads.
+**Live session**: One agent session as the project's Live page shows it right now: who runs it, the client, model and reasoning effort, what it does (current tool with a short target, or waiting for input), its subagents, and counters for turns, calls into Spoor memory and skills used (from Spoor or other). Reported by Claude Code hooks through `spoor hook report`; a client without hooks appears with what its MCP calls show. Its status is working, quiet, idle, ended or lost. A project keeps every running session and a few finished ones (five in all, always at least one finished); nothing else is stored, and live sessions are not in the audit log, exports or backups. Switched off per project with `live.enabled`.
 
-**Resource sample**: One row of `resource_samples`: how the server process and its database were doing at one moment (CPU, load, memory, event-loop delay, database size and connections, pool use, open MCP sessions, pending embeddings). The `resource-sample` **job** writes one every 5 minutes; they are kept 14 days and drawn on the **usage page**.
+**Request log**: The record of agent requests: one row per MCP tool call, per read of a skill file over MCP and per spoor CLI call, read or write, with the person, token, agent, items and query. Kept 14 days, readable by project and instance admins (ADR-0018); other members see only the last read and write and the daily counts on the dashboard. Not the audit log, which keeps every change forever and holds no reads.
+
+**Resource sample**: One row of `resource_samples`: how the server process and its database were doing at one moment (CPU, load, memory, event-loop delay, database size and connections, pool use, open MCP sessions of 2025-era clients, pending embeddings). The `resource-sample` **job** writes one every 5 minutes; they are kept 14 days and drawn on the **usage page**.
 
 **Usage page**: `/admin/usage`, for **instance admins**: agent traffic of the last 14 UTC days from the **request log** (per day, by project, operation and client; MCP and CLI only, not web UI use), content written per day, and **resource samples** over 24 hours or 14 days (ADR-0033).
 
@@ -125,13 +133,13 @@ treated as untrusted data either way; provenance helps the reader weigh it. Impo
 
 **Export / import**: A project (or the **shared space**) as one zip: `manifest.json`, one Markdown file per **item**, its **revisions** and its audit log, with labels instead of user ids. Importing it is lossless (ids, numbers, history kept, or remapped) into a new or empty project; a plain folder of Markdown files can be imported too. **Chunks** are not exported; they are rebuilt after the import.
 
-**Backup** (bundle): A directory `<SPOOR_BACKUP_DIR>/backups/<id>/` with `database.dump` (`pg_dump -Fc` of schemas `public` and `drizzle`, without session, device code, request log and resource sample data), `projects/<slug>.zip` (one **export** per project, shared space included) and `backup.json` (files with sha256, projects, migration count, PG versions, `pinned`, `verified_at`). Its id is `<YYYYMMDDTHHMMSSZ>-<kind>` with kind `auto` (the schedule), `manual` ("Back up now") or `pre-restore` (made just before a full restore). The directory is the catalog: there is no table, so a database restore cannot rewind the list. Made, scheduled, pinned, verified, deleted and restored by **instance admins** on `/admin/backups`; the raw dump is not downloadable from the web UI (ADR-0038).
+**Backup** (bundle): A directory `<SPOOR_BACKUP_DIR>/backups/<id>/` with `database.dump` (`pg_dump -Fc` of schemas `public` and `drizzle`, without session, device code, request log and resource sample data), `projects/<slug>.zip` (one **export** per project, shared space included) and `backup.json` (files with sha256, projects, migration count, PG versions, `pinned`, `verified_at`). Its id is `<YYYYMMDDTHHMMSSZ>-<kind>` with kind `auto` (the schedule), `manual` ("Back up now"), `pre-restore` (made just before a full restore) or `pre-update` (made just before a **one-click update**). The directory is the catalog: there is no table, so a database restore cannot rewind the list. Made, scheduled, pinned, verified, deleted and restored by **instance admins** on `/admin/backups`; the raw dump is not downloadable from the web UI (ADR-0038).
 
-**Backup schedule** (**retention tiers**): The `backup` key of the `instance_settings` table: `enabled` (off by default), `time_utc`, one to three tiers (`every` `24h`, `48h` or `7d`, `keep` 1 to 90) and `project_archives`. After each good scheduled backup, the newest `auto` bundle of each of the `keep` most recent day, two-day or ISO-week buckets is kept per tier; manual and pinned backups, the newest verified one and a `pre-restore` younger than 14 days are always kept. A failed run never prunes (ADR-0040).
+**Backup schedule** (**retention tiers**): The `backup` key of the `instance_settings` table: `enabled` (off by default), `time_utc`, one to three tiers (`every` `24h`, `48h` or `7d`, `keep` 1 to 90) and `project_archives`. After each good scheduled backup, the newest `auto` bundle of each of the `keep` most recent day, two-day or ISO-week buckets is kept per tier; manual and pinned backups, the newest verified one and a `pre-restore` or `pre-update` younger than 14 days are always kept. A failed run never prunes (ADR-0040).
 
 **Full restore**: Replacing the whole database with one backup's `database.dump`, by an instance admin with their password and a typed phrase. The app makes a `pre-restore` backup, puts the instance behind the **maintenance gate**, runs one transaction and ends every session. A failure rolls back and leaves the database as it was (ADR-0039).
 
-**Maintenance gate**: While a full restore runs every route except `/healthz` and `GET /api/v1/backups/restore-status` answers 503 `maintenance`.
+**Maintenance gate**: While a full restore runs every route except `/healthz` and `GET /api/v1/backups/restore-status` answers 503 `maintenance`. A **one-click update** uses the same gate from its backup until the container is replaced, and lets `GET /api/v1/status/update/run`, `GET /api/v1/me` and the web app's files through instead.
 
 **Restored copy**: A project made from a backup with "Restore as copy" (`projects.restored_from` set, slug `<slug>-r<YYYYMMDD>`); the web UI shows a "delete when done" banner. The other single-project mode, **overwrite**, replaces the items of the live project with the same id and keeps its members, tokens and settings; it first writes a **safety archive** (kept 14 days).
 
@@ -145,15 +153,26 @@ treated as untrusted data either way; provenance helps the reader weigh it. Impo
 
 **Update check**: The server's own read of `deploy/latest-release.json` on GitHub (at most every 6 hours, no identifying data sent, off with `SPOOR_UPDATE_CHECK=off`) to learn the newest stable release. Instance admins see "Update available" in the web UI; the CLI's digest gets one advisory line a day through the `Spoor-Latest-Version` header. The release workflow writes the file once npm and the image are published.
 
+**One-click update** (0.9): An **instance admin** installing the newest release from `/admin/status`: the server pulls nothing itself but asks the **updater**, takes a `pre-update` **backup** behind the **maintenance gate** (and cancels when it fails), and the updater replaces the app container, waits until the new version is healthy and otherwise starts the old container again. Off by default; works only while the service runs the image tag `:latest` of the official repository. The **update run** records what happened.
+
+**Updater**: The optional compose service `updater` (profile `updater`): the same image started as `node dist/updater.js`, the only container that holds the Docker socket. It answers the app alone, over an internal network with the shared secret `SPOOR_UPDATER_SECRET`, takes only a version and a run id, and can only pull a newer release of its configured image repository and replace the one container of its configured service. The swap itself runs in a short-lived **worker** container started from the new image.
+
+**Update run**: One attempt of a **one-click update**: from and to version, who started it, `state` (`running`, `succeeded`, `failed`), the server's phase (`pulling`, `draining`, `backing_up`, `applying`), the **updater**'s phase, the `pre-update` backup, a fixed error code and warnings. Kept as `update-state.json` in the backup directory, so it survives the restart; the next server start resolves an open one. Only the last run is kept.
+
+**Previous container** (`<name>_spoor_prev`): The stopped old app container during a **one-click update**, kept until the new one is healthy so the **updater** can roll back by renaming and starting it. One left behind blocks the next update (`leftover_previous`).
+
+**Schema-newer mode**: What a server does when the database holds a migration its image does not know (a newer Spoor migrated it, typically an update rolled back after its migration): it writes nothing, runs no jobs, and answers only `/healthz` (503, `checks.schema: "newer"`), 503 `schema_newer` on API paths and a static help page, without exiting. The ways out are to start the newer image again or to load the `pre-update` backup into an emptied database by hand.
+
 **Device token**: A **token** minted by the **device code** flow; it expires after 90 days by default, unlike a token created in the web UI, whose expiry is optional.
 
 ## Relationships
 
 - A **project** has many **members** (user plus role), **tokens**, **service tokens** and **items**; the **shared space** is a project without members or tokens.
-- A **space** belongs to a project; an **item** belongs to one project and one space; a space is exactly one of memories, decisions, docs, library.
+- A **space** belongs to a project; an **item** belongs to one project and one space; a space is exactly one of memories, decisions, docs, library, skills.
 - An item has many **revisions** (the latest is the item's current content), many **chunks** per embedding model, **anchors**, tags, and outgoing and incoming **edges**.
 - A **memory** may be **superseded** by another memory; an **ADR** by another ADR; both through `supersedes` **edges**. A **draft** ADR points to its memory by `drafted_from`.
 - A **project item** points to a **library page** only with `refines`, `supports`, `depends_on` or a wikilink; a library page is written only by humans (instance admins, project admins and **library editors**) and is never part of the review queue or cleanup.
+- A **skill** belongs to a project or to the **shared space** and is written by the same people as a library page; a project's **active skills** are its own plus the **required** shared ones plus the **optional** shared ones named in its `skills.optional` setting.
 - A **mirror** connects one repository file to one item (`source_path`), in the direction repository to Spoor only.
 - A **token** belongs to one project and either one user or the project (**service token**); a **device code** belongs to one project and ends as one token.
 - The **digest** is computed from a project's active items plus the **shared space**; **stale** and **archived** items are excluded.

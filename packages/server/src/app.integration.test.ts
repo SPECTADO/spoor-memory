@@ -160,6 +160,13 @@ describe('assembled app: routes of every module are mounted', () => {
       return c
     }
     const notes = 'https://github.com/SPECTADO/spoor-memory/releases/tag/v99.0.0'
+    const NO_UPDATER_VIEW = {
+      configured: false,
+      reachable: false,
+      can_update: false,
+      reason: null,
+      updater_version: null,
+    }
 
     it('a newer release shows on /status, on /status/update (admins only) and as a header for the CLI', async () => {
       const { app, client, devClient, project, dev } = await setup(await checker('99.0.0'))
@@ -169,7 +176,8 @@ describe('assembled app: routes of every module are mounted', () => {
       const light = await client.get('/api/v1/status/update')
       expect(light.status).toBe(200)
       expect(light.headers.get('cache-control')).toBe('no-store')
-      expect(await json(light)).toEqual({ update })
+      // no updater is configured here: the notice only (the one-click update is tested in modules/update)
+      expect(await json(light)).toEqual({ update, updater: NO_UPDATER_VIEW, run: null })
       expect((await devClient.get('/api/v1/status/update')).status).toBe(403)
 
       const t = await createToken(db(), { projectId: project.id, userId: dev.id })
@@ -196,7 +204,11 @@ describe('assembled app: routes of every module are mounted', () => {
     it('reports null with the check off (the test default)', async () => {
       const { app, client, project, dev } = await setup()
       expect((await json<{ update: unknown }>(await client.get('/api/v1/status'))).update).toBeNull()
-      expect(await json(await client.get('/api/v1/status/update'))).toEqual({ update: null })
+      expect(await json(await client.get('/api/v1/status/update'))).toEqual({
+        update: null,
+        updater: NO_UPDATER_VIEW,
+        run: null,
+      })
       const t = await createToken(db(), { projectId: project.id, userId: dev.id })
       const ctx = await bearer(app, 'GET', '/p/acme/api/context', t.secret)
       expect(ctx.headers.get('spoor-latest-version')).toBeNull()

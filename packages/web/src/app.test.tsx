@@ -22,7 +22,7 @@ const projectList = {
       name: 'Demo',
       description: '',
       role: 'editor',
-      counts: { memories: 1, decisions: 0, docs: 0 },
+      counts: { memories: 1, decisions: 0, docs: 0, library: 0, skills: 0 },
       review_total: 2,
     },
   ],
@@ -269,7 +269,9 @@ describe('library nav', () => {
       .getAllByRole('link')
       .map((a) => a.textContent)
     expect(names.indexOf('Library')).toBe(names.indexOf('Docs') + 1)
-    expect(names.indexOf('Map')).toBe(names.indexOf('Library') + 1)
+    expect(names.indexOf('Skills')).toBe(names.indexOf('Library') + 1)
+    expect(names.indexOf('Map')).toBe(names.indexOf('Skills') + 1)
+    expect(within(nav).getByRole('link', { name: 'Skills' })).toHaveAttribute('href', '/projects/demo/skills')
     expect(within(nav).getByRole('link', { name: 'Map' })).toHaveAttribute('href', '/projects/demo/graph')
   })
 
@@ -278,6 +280,7 @@ describe('library nav', () => {
     renderApp('/shared/search')
     const nav = await screen.findByRole('navigation', { name: 'Project' })
     expect(within(nav).getByRole('link', { name: 'Library' })).toHaveAttribute('href', '/shared/library')
+    expect(within(nav).getByRole('link', { name: 'Skills' })).toHaveAttribute('href', '/shared/skills')
     expect(within(nav).getByRole('link', { name: 'Map' })).toHaveAttribute('href', '/shared/graph')
   })
 })
