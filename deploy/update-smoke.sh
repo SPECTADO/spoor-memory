@@ -71,6 +71,13 @@ EOF
 ENV_FILE="$WORK/plain.env"
 dc() { docker compose -p "$PROJECT" --env-file "$ENV_FILE" -f docker-compose.yml -f "$WORK/override.yml" "$@"; }
 
+# Start, then wait for `app` only (and `db`, which it depends on). Some Compose versions refuse a bare `up --wait`
+# when a service has no healthcheck ("has no healthcheck configured"), and `updater` and `relfile` have none.
+up_wait() {
+  dc up -d "$@"
+  dc up -d --wait --wait-timeout 600 app
+}
+
 cleanup() {
   code=$?
   trap - EXIT
@@ -157,7 +164,7 @@ dc config -q
 dc pull -q app
 dc up -d relfile
 relfile "$V2"
-dc up -d --wait --wait-timeout 600
+up_wait
 [ "$(running_version)" = "$V1" ] || die "expected $V1 to run"
 if docker ps -a --format '{{.Names}}' | grep -q "^${PROJECT}-updater-"; then die "an updater runs without the profile"; fi
 login
@@ -171,7 +178,7 @@ dc ps >/dev/null && dc logs --tail 1 app >/dev/null
 log "opt in: COMPOSE_PROFILES=updater and SPOOR_UPDATER_SECRET"
 ENV_FILE="$WORK/updater.env"
 dc pull -q updater
-dc up -d --wait --wait-timeout 600
+up_wait
 [ "$(running_version)" = "$V1" ] || die "expected $V1 to run"
 if docker inspect --format '{{json .HostConfig.Binds}} {{json .Mounts}}' "${PROJECT}-app-1" | grep -Eq 'docker[^"]*\.sock'; then
   die "the app container holds the Docker socket"
@@ -289,7 +296,7 @@ normalise() { # container -> stable JSON without what differs between any two co
 }
 normalise "${PROJECT}-app-1" > "$WORK/app.updater.json"
 normalise "${PROJECT}-updater-1" > "$WORK/upd.updater.json"
-dc up -d --force-recreate --wait --wait-timeout 600 app updater >/dev/null 2>&1
+up_wait --force-recreate app updater >/dev/null 2>&1
 normalise "${PROJECT}-app-1" > "$WORK/app.compose.json"
 normalise "${PROJECT}-updater-1" > "$WORK/upd.compose.json"
 [ -s "$WORK/app.updater.json" ] && [ -s "$WORK/upd.updater.json" ] || die "the normalised inspect is empty"
