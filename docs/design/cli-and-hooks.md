@@ -519,6 +519,14 @@ m12 [proc] Run `pnpm db:migrate` before integration tests
    hooks pin).` The global CLI never updates itself, so this line is how it learns of a server upgrade; `spoor init` also moves
    the `npx` fallback pin of §7.2. Silent when the header is missing (a server before this check) or either side is not a
    release version (`0.0.0`).
+   **Older init.** When the CLI and the server run the same release, the hook also renders the blocks `spoor init` would
+   write (§7.1, §7.2; from `SPOOR_URL`, the project, that version and `recall.enabled`) and merges them in memory into the
+   existing `.claude/settings.json` and `.mcp.json`. When a merge would change a file (compared with keys in any order), the
+   committed files are from an older init: hooks added in a later release are missing, or the `npx` fallback pins an older
+   version. It prints, right after the version line, `Spoor: <files> is|are from an older spoor init (hooks or settings of
+   <version> are missing); ask the user to run spoor init to update it|them (it takes effect in the next session).` on every
+   session until the files are current. A file that is missing or not valid JSON is skipped. Read-only: the hook never runs
+   `init` itself, because init rewrites committed files and Claude Code reads hooks only at session start.
    **Newer release.** When the response also carries `Spoor-Latest-Version` (the server's update check knows a newer stable
    release; operations.md "Update check") and it is newer than `Spoor-Server-Version`, the hook prints, after the version line
    and before the digest, `Spoor <latest> is available; this server runs <server>. Ask your instance admin to update.` At most

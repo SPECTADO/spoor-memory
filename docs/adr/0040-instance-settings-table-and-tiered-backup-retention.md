@@ -1,4 +1,5 @@
 ---
+spoor_id: 4a854c96-975c-460b-a057-3e4c7a0beac7
 adr: 40
 title: "Instance-wide settings live in an instance_settings table; scheduled backups use tiered retention and are off by default"
 status: proposed

@@ -1,4 +1,5 @@
 ---
+spoor_id: 6d59d742-85ae-421b-944a-e8deea392349
 adr: 41
 title: "Markdown zips are async export tasks: a table, an in-process runner and an exports job"
 status: proposed

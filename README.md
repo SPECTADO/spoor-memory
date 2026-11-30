@@ -423,7 +423,8 @@ set up only installs the CLI and runs `spoor login`.
 > Set up Spoor memory by following `https://spoor.example.com/p/acme/install.md`
 
 **Updates.** The CLI does not update itself. After a server upgrade, the session digest names the new version: run
-`npm i -g spoor-memory@<server version>`, then `spoor init` in each repo.
+`npm i -g spoor-memory@<server version>`, then `spoor init` in each repo. A repo whose committed hook settings come from
+an older `spoor init` is named in the digest too, so the agent asks you to run it (or runs it when you agree).
 
 All commands and options: [packages/cli/README.md](packages/cli/README.md).
 

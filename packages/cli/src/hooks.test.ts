@@ -363,6 +363,53 @@ describe('hook session-start: the CLI version check', () => {
     }
   })
 
+  it('asks for spoor init when the committed settings are from an older init, and not once they are current', async () => {
+    const repo = makeRepo({ local: localEnv(srv.url), agents: true })
+    const old = (fallback: string) => ({
+      permissions: { allow: ['mcp__spoor'] },
+      hooks: {
+        SessionStart: [
+          {
+            hooks: [
+              {
+                type: 'command',
+                timeout: 15,
+                command: `command -v spoor >/dev/null 2>&1 && exec spoor hook session-start || ${fallback}`,
+              },
+            ],
+          },
+        ],
+      },
+    })
+    writeFile(
+      repo,
+      '.claude/settings.json',
+      JSON.stringify(old('exec npx --yes --prefer-offline spoor-memory@0.7.1 hook session-start')),
+    )
+    srv.on('GET /p/acme/api/context', { text: DIGEST, headers: { 'Spoor-Server-Version': VERSION } })
+    const line = `Spoor: .claude/settings.json is from an older spoor init (hooks or settings of ${VERSION} are missing); ask the user to run spoor init to update it (it takes effect in the next session).`
+    expect((await start(repo)).out).toBe(`${line}\n${DIGEST}`)
+    // a CLI that differs from the server gets only the version line, which already asks for init
+    srv.on('GET /p/acme/api/context', { text: DIGEST, headers: { 'Spoor-Server-Version': '9.0.0' } })
+    expect((await start(repo)).out).not.toContain('older spoor init')
+    // after spoor init the same check is silent (keys in any order count as equal)
+    srv.on('GET /p/acme/install.json', {
+      body: { project: 'acme', version: VERSION },
+    })
+    expect((await run(['init'], { cwd: repo })).code).toBe(0)
+    const current = JSON.parse(readFileSync(join(repo, '.claude/settings.json'), 'utf8')) as Record<
+      string,
+      unknown
+    >
+    writeFile(
+      repo,
+      '.claude/settings.json',
+      JSON.stringify({ hooks: current.hooks, permissions: current.permissions }),
+    )
+    srv.on('GET /p/acme/api/context', { text: DIGEST, headers: { 'Spoor-Server-Version': VERSION } })
+    expect((await start(repo)).out).toBe(DIGEST)
+  })
+
   it('passes on a newer release the server reports, once a day, and never for an older or unknown one', async () => {
     const repo = makeRepo({ local: localEnv(srv.url), agents: true })
     const line = `Spoor 9.1.0 is available; this server runs ${VERSION}. Ask your instance admin to update.`

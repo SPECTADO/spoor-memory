@@ -1,4 +1,5 @@
 ---
+spoor_id: 0ed0b4ad-9589-440f-861e-9e5374656429
 adr: 39
 title: "A full restore runs in the app process as one psql transaction behind a maintenance gate"
 status: proposed
