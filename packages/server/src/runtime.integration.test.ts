@@ -82,8 +82,10 @@ describe('startup', () => {
     expect(locks.rows.map((r) => r.name)).toEqual([
       'backup',
       'cleanup',
+      'embedding-probe',
       'embed-pending',
       'exports',
+      'ollama-pull',
       'purge-ephemeral',
       'reembed',
       'resource-sample',

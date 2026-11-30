@@ -744,7 +744,10 @@ describe.skipIf(!pgt.available)('the run', () => {
         state: 'running',
         deadline_at: deadline,
       })
-      expect(await readUpdateState(dir)).toMatchObject({ updater_phase: 'waiting', deadline_at: deadline })
+      // the run shows the in-memory state, which is set just before the file is saved
+      await vi.waitFor(async () =>
+        expect(await readUpdateState(dir)).toMatchObject({ updater_phase: 'waiting', deadline_at: deadline }),
+      )
 
       // it gives up and rolls back: the server that is still here aborts
       fake.set({ phase: 'rolled_back', error_code: 'health_timeout', warnings: ['tag_not_restored'] })

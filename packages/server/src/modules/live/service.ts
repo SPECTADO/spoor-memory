@@ -21,6 +21,7 @@ import {
   isSpoorSkill,
   isSpoorTool,
   LIVE_AGENTS_MAX,
+  LIVE_KEEP,
   LIVE_LIMITS,
   LIVE_OWNER_MAX,
   LIVE_QUIET_S,
@@ -29,6 +30,7 @@ import {
   LIVE_SKILL_REPEAT_MS,
   LIVE_TIMEOUT_S,
   type LiveAgentJson,
+  type LiveAllResponse,
   type LiveEvent,
   type LiveResponse,
   type LiveSessionJson,
@@ -36,13 +38,16 @@ import {
   liveAgentFresh,
   liveFinishedKept,
   liveStatus,
+  type ProjectRole,
   resolveProjectSettings,
 } from '@spoor/shared'
-import { and, desc, eq, gt, isNull, not, type SQL, sql } from 'drizzle-orm'
-import { type LiveAgentEntry, liveSessions, projects, users } from '../../db/schema.js'
+import { and, asc, desc, eq, gt, inArray, isNull, type SQL, sql } from 'drizzle-orm'
+import { type LiveAgentEntry, liveSessions, memberships, projects, users } from '../../db/schema.js'
 import type { AuthContext } from '../../lib/auth-context.js'
 import type { ServerDeps } from '../../lib/deps.js'
 import { ApiError } from '../../lib/errors.js'
+import type { UserContext } from '../auth/index.js'
+import { accessFor } from '../projects/index.js'
 import { RateWindow } from './limiter.js'
 import { livePruneStatement } from './prune.js'
 
@@ -57,6 +62,8 @@ export interface LiveServiceOptions {
 
 type BearerAuth = AuthContext & { project: NonNullable<AuthContext['project']> }
 type LiveRow = typeof liveSessions.$inferSelect
+/** The fields of a `projects` row that reading its live sessions needs. */
+export type LiveProject = { id: string; settings: unknown; embeddingModel?: string | null }
 
 /** Half of a surrogate pair on its own: JSON writes it as an escape that Postgres refuses in `jsonb`. */
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
@@ -280,16 +287,20 @@ export class LiveService {
   }
 
   /** `GET /api/v1/projects/:slug/live`: the sessions to show right now. */
-  async read(project: {
-    id: string
-    settings: unknown
-    embeddingModel?: string | null
-  }): Promise<LiveResponse> {
+  async read(project: LiveProject): Promise<LiveResponse> {
+    const [r] = await this.readMany([project])
+    return r as LiveResponse
+  }
+
+  /**
+   * The sessions of several projects, each as `read` shows it, in the order given. The number of queries does
+   * not grow with the projects: live rows, MCP cards and finished rows are one query each over all of them
+   * (`GET /api/v1/live`, design embedding-providers.md section 21).
+   */
+  async readMany(list: readonly LiveProject[]): Promise<LiveResponse[]> {
     const now = this.now()
     const base = { now: new Date(now).toISOString(), timeout_s: LIVE_TIMEOUT_S }
-    if (!this.enabled(project)) {
-      return { enabled: false, ...base, live_count: 0, working_count: 0, sessions: [] }
-    }
+    const ids = list.filter((p) => this.enabled(p)).map((p) => p.id)
     const db = this.deps.db
     const cutoff = new Date(now - LIVE_TIMEOUT_S * 1000)
     const isLive = and(isNull(liveSessions.endedAt), gt(liveSessions.lastSeenAt, cutoff)) as SQL
@@ -298,39 +309,85 @@ export class LiveService {
         .select({ s: liveSessions, userName: users.name })
         .from(liveSessions)
         .leftJoin(users, eq(users.id, liveSessions.userId))
-        .where(and(eq(liveSessions.projectId, project.id), where))
-    const [live, mcp] = await Promise.all([rows(isLive), this.mcpCards(project.id, now)])
-    const finished = await rows(not(isLive))
-      .orderBy(desc(sql`coalesce(${liveSessions.endedAt}, ${liveSessions.lastSeenAt})`), liveSessions.id)
-      .limit(liveFinishedKept(live.length + mcp.length))
+        .where(where)
+    const ended = sql`coalesce(${liveSessions.endedAt}, ${liveSessions.lastSeenAt})`
+    const [live, mcp, finished] =
+      ids.length === 0
+        ? [[], [], []]
+        : await Promise.all([
+            rows(and(inArray(liveSessions.projectId, ids), isLive) as SQL),
+            this.mcpCards(ids, now),
+            // the newest finished rows per project, at most what `liveFinishedKept` can ask for; cut below
+            rows(
+              sql`${liveSessions.id} IN (
+                SELECT f.id FROM (
+                  SELECT ${liveSessions.id} AS id, row_number() OVER (
+                    PARTITION BY ${liveSessions.projectId} ORDER BY ${ended} DESC, ${liveSessions.id}) AS rn
+                  FROM ${liveSessions}
+                  WHERE ${inArray(liveSessions.projectId, ids)} AND NOT ${isLive}
+                ) f WHERE f.rn <= ${LIVE_KEEP}::int)`,
+            ).orderBy(desc(ended), liveSessions.id),
+          ])
     // Live sessions keep their place from one read to the next: reported ones by start (newest first), then the
     // cards derived from MCP calls by their id (their start is the oldest call still in the window, so it moves).
     // Neither the status nor the last event decides, or the cards of a polling page would trade places.
     const byId = (a: { id: string }, b: { id: string }) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
-    const hooks = live
-      .map((r) => sessionJson(r.s, r.userName, now))
-      .sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at) || byId(a, b))
-    const sessions = [
-      ...hooks,
-      ...[...mcp].sort(byId),
-      // finished ones after them, newest end first (the query's order)
-      ...finished.map((r) => sessionJson(r.s, r.userName, now)),
-    ]
+    return list.map((project): LiveResponse => {
+      if (!this.enabled(project)) {
+        return { enabled: false, ...base, live_count: 0, working_count: 0, sessions: [] }
+      }
+      const mine = <T extends { s: LiveRow }>(r: T) => r.s.projectId === project.id
+      const hooks = live
+        .filter(mine)
+        .map((r) => sessionJson(r.s, r.userName, now))
+        .sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at) || byId(a, b))
+      const cards = mcp.filter((c) => c.projectId === project.id).map((c) => c.card)
+      const sessions = [
+        ...hooks,
+        ...cards.sort(byId),
+        // finished ones after them, newest end first (the query's order)
+        ...finished
+          .filter(mine)
+          .slice(0, liveFinishedKept(hooks.length + cards.length))
+          .map((r) => sessionJson(r.s, r.userName, now)),
+      ]
+      return {
+        enabled: true,
+        ...base,
+        live_count: sessions.filter((s) => isLiveStatus(s.status)).length,
+        working_count: sessions.filter((s) => s.status === 'working').length,
+        sessions,
+      }
+    })
+  }
+
+  /**
+   * `GET /api/v1/live`: the sessions of every project where the caller holds `live.read` (an instance admin: every
+   * project; `_shared` never has live sessions), by slug. Projects without a live session are left out unless
+   * `all`.
+   */
+  async readAll(ctx: UserContext, all = false): Promise<LiveAllResponse> {
+    const rows = await this.deps.db
+      .select({ project: projects, membership: memberships.role, libraryEditor: memberships.libraryEditor })
+      .from(projects)
+      .leftJoin(memberships, and(eq(memberships.projectId, projects.id), eq(memberships.userId, ctx.user.id)))
+      .orderBy(asc(projects.slug))
+    const readable = rows
+      .map((r) =>
+        accessFor(ctx, r.project, (r.membership ?? null) as ProjectRole | null, r.libraryEditor === true),
+      )
+      .filter((a) => a.can('live.read'))
+      .map((a) => a.project)
+    const lives = await this.readMany(readable)
     return {
-      enabled: true,
-      ...base,
-      live_count: sessions.filter((s) => isLiveStatus(s.status)).length,
-      working_count: sessions.filter((s) => s.status === 'working').length,
-      sessions,
+      projects: readable
+        .map((p, i) => ({ slug: p.slug, name: p.name, live: lives[i] as LiveResponse }))
+        .filter((p) => all || p.live.live_count > 0),
     }
   }
 
   /** The two numbers of the dashboard tile. */
-  async counts(project: {
-    id: string
-    settings: unknown
-    embeddingModel?: string | null
-  }): Promise<{ sessions: number; working: number }> {
+  async counts(project: LiveProject): Promise<{ sessions: number; working: number }> {
     const r = await this.read(project)
     return { sessions: r.live_count, working: r.working_count }
   }
@@ -339,9 +396,13 @@ export class LiveService {
    * Cards of MCP clients without hooks: the MCP calls of the last half hour, per token and client name. A token
    * that also reports through hooks in that time is left out (its calls are counted by the hook session).
    */
-  private async mcpCards(projectId: string, now: number): Promise<LiveSessionJson[]> {
+  private async mcpCards(
+    projectIds: readonly string[],
+    now: number,
+  ): Promise<{ projectId: string; card: LiveSessionJson }[]> {
     const cutoff = new Date(now - LIVE_TIMEOUT_S * 1000).toISOString()
     const res = await this.deps.db.execute<{
+      project_id: string
       token_id: string
       client_name: string | null
       token_name: string | null
@@ -354,7 +415,7 @@ export class LiveService {
       last_at: Date
     }>(sql`
       SELECT g.*, u.name AS user_name FROM (
-        SELECT r.token_id, r.client_name, max(r.token_name) AS token_name,
+        SELECT r.project_id, r.token_id, r.client_name, max(r.token_name) AS token_name,
           (array_agg(r.actor_user_id ORDER BY r.id DESC))[1] AS user_id,
           count(*)::int AS calls,
           (count(*) FILTER (WHERE r.operation = ${SKILL_READ_OPERATION} OR (
@@ -363,37 +424,40 @@ export class LiveService {
           (array_agg(r.operation ORDER BY r.id DESC))[1] AS last_op,
           min(r.at) AS first_at, max(r.at) AS last_at
         FROM request_log r
-        WHERE r.project_id = ${projectId} AND r.surface = 'mcp' AND r.token_id IS NOT NULL
+        WHERE ${inArray(sql`r.project_id`, [...projectIds])} AND r.surface = 'mcp' AND r.token_id IS NOT NULL
           AND r.at > ${cutoff}::timestamptz
           AND NOT EXISTS (
             SELECT 1 FROM live_sessions s
             WHERE s.project_id = r.project_id AND s.token_id = r.token_id
               AND s.last_seen_at > ${cutoff}::timestamptz)
-        GROUP BY r.token_id, r.client_name
+        GROUP BY r.project_id, r.token_id, r.client_name
       ) g LEFT JOIN users u ON u.id = g.user_id
       ORDER BY g.last_at DESC`)
     return res.rows.map((r) => ({
-      id: `mcp:${r.token_id}:${r.client_name ?? ''}`,
-      kind: 'mcp',
-      status: now - new Date(r.last_at).getTime() <= LIVE_QUIET_S * 1000 ? 'working' : 'idle',
-      user: r.user_id && r.user_name ? { id: r.user_id, name: r.user_name } : null,
-      token_name: r.token_name,
-      client: r.client_name,
-      model: null,
-      effort: null,
-      title: null,
-      prompt: null,
-      detail: false,
-      tool: { name: r.last_op, target: null },
-      agents: [],
-      turns: 0,
-      spoor_calls: r.calls,
-      skills_spoor: r.skill_reads,
-      skills_other: 0,
-      skill_names: [],
-      started_at: iso(new Date(r.first_at)),
-      last_seen_at: iso(new Date(r.last_at)),
-      ended_at: null,
+      projectId: r.project_id,
+      card: {
+        id: `mcp:${r.token_id}:${r.client_name ?? ''}`,
+        kind: 'mcp',
+        status: now - new Date(r.last_at).getTime() <= LIVE_QUIET_S * 1000 ? 'working' : 'idle',
+        user: r.user_id && r.user_name ? { id: r.user_id, name: r.user_name } : null,
+        token_name: r.token_name,
+        client: r.client_name,
+        model: null,
+        effort: null,
+        title: null,
+        prompt: null,
+        detail: false,
+        tool: { name: r.last_op, target: null },
+        agents: [],
+        turns: 0,
+        spoor_calls: r.calls,
+        skills_spoor: r.skill_reads,
+        skills_other: 0,
+        skill_names: [],
+        started_at: iso(new Date(r.first_at)),
+        last_seen_at: iso(new Date(r.last_at)),
+        ended_at: null,
+      },
     }))
   }
 }

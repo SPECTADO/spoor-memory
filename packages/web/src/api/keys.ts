@@ -6,6 +6,8 @@
 import type {
   AuditFilters,
   ContextParams,
+  EmbeddingFailureFilters,
+  EmbeddingPullFilters,
   GraphParams,
   InviteFilters,
   ItemListFilters,
@@ -26,6 +28,8 @@ export const qk = {
   project: (slug: string) => ['project', slug] as const,
   dashboard: (slug: string) => ['dashboard', slug] as const,
   live: (slug: string) => ['live', slug] as const,
+  /** `/live`: the live sessions of every project (not under `live`, which is per project). */
+  liveAll: () => ['live-all'] as const,
   /** The skill catalog of a project; `qk.skills()` covers every project (a shared skill shows in all). */
   skills: (slug?: string) => (slug === undefined ? (['skills'] as const) : (['skills', slug] as const)),
   context: (slug: string, params?: ContextParams) =>
@@ -87,6 +91,17 @@ export const qk = {
   /** A project's live Markdown-zip tasks. */
   exportTask: (id: string) => ['export-task', id] as const,
   exportTasks: (slug: string) => ['export-tasks', slug] as const,
+  /** Admin Embedding page (IA): prefix of the config, pulls and failures below. */
+  embedding: () => ['embedding'] as const,
+  embeddingConfig: () => ['embedding', 'config'] as const,
+  embeddingPulls: (filters?: EmbeddingPullFilters) =>
+    filters ? (['embedding', 'pulls', filters] as const) : (['embedding', 'pulls'] as const),
+  embeddingFailures: (filters?: Omit<EmbeddingFailureFilters, 'cursor'>) =>
+    filters ? (['embedding', 'failures', filters] as const) : (['embedding', 'failures'] as const),
+  /** The assignable models of the project settings picker (any signed-in user; not under the IA prefix). */
+  instanceModels: () => ['instance-models'] as const,
+  /** Every project's `GET /projects/:slug` answer (a default-model change re-targets many). */
+  anyProject: () => ['project'] as const,
   instanceAudit: (filters?: Omit<AuditFilters, 'cursor' | 'item'>) =>
     filters ? (['instance-audit', filters] as const) : (['instance-audit'] as const),
 }

@@ -2,7 +2,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { ConfigError, DEFAULT_UPDATE_URL, DEFAULT_UPDATER_URL, loadConfig } from './config.js'
+import { ConfigError, DEFAULT_UPDATE_URL, DEFAULT_UPDATER_URL, loadConfig, SECRET_VARS } from './config.js'
 
 const base = { DATABASE_URL: 'postgres://u:p@localhost:5432/spoor' }
 
@@ -11,7 +11,9 @@ describe('loadConfig', () => {
     const c = loadConfig(base)
     expect(c.SPOOR_PORT).toBe(3000)
     expect(c.SPOOR_JOBS).toBe('on')
-    expect(c.SPOOR_EMBEDDING_DEFAULT).toBe('local')
+    // no default since 0.10.0: unset means the database decides, else `local` (embedding-providers.md 7.2)
+    expect(c.SPOOR_EMBEDDING_DEFAULT).toBeUndefined()
+    expect(c.SPOOR_OLLAMA_AUTO_PULL).toBeUndefined()
     expect(c.publicOrigin).toBe('http://localhost:3000')
     expect(c.cookieSecure).toBe(false)
     expect(c.trustedProxies).toBeNull()
@@ -76,6 +78,8 @@ describe('loadConfig', () => {
       /ollama needs SPOOR_OLLAMA_URL/,
     )
     expect(() => loadConfig({ ...base, SPOOR_OLLAMA_URL: 'ollama:11434' })).toThrow(/SPOOR_OLLAMA_URL/)
+    // compose passes `${VAR:-}`: empty is unset
+    expect(loadConfig({ ...base, SPOOR_EMBEDDING_DEFAULT: '' }).SPOOR_EMBEDDING_DEFAULT).toBeUndefined()
     expect(() =>
       loadConfig({ ...base, SPOOR_OLLAMA_URL: 'http://o', SPOOR_OLLAMA_EMBED_MODEL: "x'; drop" }),
     ).toThrow(/SPOOR_OLLAMA_EMBED_MODEL/)
@@ -160,5 +164,105 @@ describe('loadConfig', () => {
     })
     expect(() => loadConfig({ ...base, SPOOR_BACKUP_DIR: 'backups' })).toThrow(/SPOOR_BACKUP_DIR/)
     expect(() => loadConfig({ ...base, SPOOR_PG_BIN_DIR: './bin' })).toThrow(/SPOOR_PG_BIN_DIR/)
+  })
+  describe('SPOOR_SECRETS_KEY (embedding-providers.md section 9.1)', () => {
+    const raw = Buffer.alloc(32, 7)
+    const other = Buffer.alloc(32, 9).toString('base64')
+
+    it('is optional; base64, base64url and hex of 32+ bytes are accepted', () => {
+      expect(loadConfig(base).SPOOR_SECRETS_KEY).toBeUndefined()
+      expect(loadConfig({ ...base, SPOOR_SECRETS_KEY: '' }).SPOOR_SECRETS_KEY).toBeUndefined()
+      for (const key of [raw.toString('base64'), raw.toString('base64url'), raw.toString('hex')]) {
+        expect(loadConfig({ ...base, SPOOR_SECRETS_KEY: key }).SPOOR_SECRETS_KEY).toBe(key)
+      }
+    })
+
+    it('refuses a passphrase or a short key, without echoing it', () => {
+      for (const key of ['my secret passphrase is long enough', Buffer.alloc(16, 1).toString('base64')]) {
+        try {
+          loadConfig({ ...base, SPOOR_SECRETS_KEY: key })
+          expect.unreachable()
+        } catch (err) {
+          const problems = (err as ConfigError).problems.join('\n')
+          expect(problems).toContain('SPOOR_SECRETS_KEY: must be base64, base64url or hex of at least 32')
+          expect(problems).not.toContain(key)
+        }
+      }
+      expect(() =>
+        loadConfig({ ...base, SPOOR_SECRETS_KEY: other, SPOOR_SECRETS_KEY_PREVIOUS: 'short' }),
+      ).toThrow(/SPOOR_SECRETS_KEY_PREVIOUS: must be base64/)
+    })
+
+    it('reads both keys from _FILE; a variable and its _FILE together are refused', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'spoor-cfg-'))
+      writeFileSync(join(dir, 'key'), `${raw.toString('base64')}\n`)
+      writeFileSync(join(dir, 'prev'), `${other}\n`)
+      const c = loadConfig({
+        ...base,
+        SPOOR_SECRETS_KEY_FILE: join(dir, 'key'),
+        SPOOR_SECRETS_KEY_PREVIOUS_FILE: join(dir, 'prev'),
+      })
+      expect(c.SPOOR_SECRETS_KEY).toBe(raw.toString('base64'))
+      expect(c.SPOOR_SECRETS_KEY_PREVIOUS).toBe(other)
+      expect(() =>
+        loadConfig({ ...base, SPOOR_SECRETS_KEY: other, SPOOR_SECRETS_KEY_FILE: join(dir, 'key') }),
+      ).toThrow(/SPOOR_SECRETS_KEY and SPOOR_SECRETS_KEY_FILE are both set/)
+      expect(() =>
+        loadConfig({
+          ...base,
+          SPOOR_SECRETS_KEY: raw.toString('hex'),
+          SPOOR_SECRETS_KEY_PREVIOUS: other,
+          SPOOR_SECRETS_KEY_PREVIOUS_FILE: join(dir, 'prev'),
+        }),
+      ).toThrow(/SPOOR_SECRETS_KEY_PREVIOUS and SPOOR_SECRETS_KEY_PREVIOUS_FILE are both set/)
+    })
+
+    it('_PREVIOUS needs the current key and must differ from it (also in another encoding)', () => {
+      expect(() => loadConfig({ ...base, SPOOR_SECRETS_KEY_PREVIOUS: other })).toThrow(
+        /SPOOR_SECRETS_KEY_PREVIOUS: set without SPOOR_SECRETS_KEY/,
+      )
+      expect(() =>
+        loadConfig({
+          ...base,
+          SPOOR_SECRETS_KEY: raw.toString('base64'),
+          SPOOR_SECRETS_KEY_PREVIOUS: raw.toString('hex'),
+        }),
+      ).toThrow(/SPOOR_SECRETS_KEY_PREVIOUS: is the same key as SPOOR_SECRETS_KEY/)
+      const ok = loadConfig({
+        ...base,
+        SPOOR_SECRETS_KEY: raw.toString('hex'),
+        SPOOR_SECRETS_KEY_PREVIOUS: other,
+      })
+      expect(ok.SPOOR_SECRETS_KEY_PREVIOUS).toBe(other)
+    })
+
+    it('all four variables are secrets (SECRET_VARS plus the _FILE form)', () => {
+      expect(SECRET_VARS).toContain('SPOOR_SECRETS_KEY')
+      expect(SECRET_VARS).toContain('SPOOR_SECRETS_KEY_PREVIOUS')
+    })
+  })
+})
+
+describe('embedding env of 0.10.0', () => {
+  const env = { DATABASE_URL: 'postgres://u:p@h/db' }
+
+  it('SPOOR_EMBEDDING_DEFAULT takes any provider id; another shape is a config problem', () => {
+    expect(loadConfig({ ...env, SPOOR_EMBEDDING_DEFAULT: 'lmstudio' }).SPOOR_EMBEDDING_DEFAULT).toBe(
+      'lmstudio',
+    )
+    expect(loadConfig({ ...env, SPOOR_EMBEDDING_DEFAULT: 'local' }).SPOOR_EMBEDDING_DEFAULT).toBe('local')
+    expect(() => loadConfig({ ...env, SPOOR_EMBEDDING_DEFAULT: 'LM Studio' })).toThrow(
+      /SPOOR_EMBEDDING_DEFAULT/,
+    )
+    expect(() => loadConfig({ ...env, SPOOR_EMBEDDING_DEFAULT: 'openai' })).toThrow(
+      /openai needs SPOOR_OPENAI_API_KEY/,
+    )
+  })
+
+  it('SPOOR_OLLAMA_AUTO_PULL is true, false or unset', () => {
+    expect(loadConfig({ ...env, SPOOR_OLLAMA_AUTO_PULL: 'false' }).SPOOR_OLLAMA_AUTO_PULL).toBe(false)
+    expect(loadConfig({ ...env, SPOOR_OLLAMA_AUTO_PULL: 'true' }).SPOOR_OLLAMA_AUTO_PULL).toBe(true)
+    expect(loadConfig({ ...env, SPOOR_OLLAMA_AUTO_PULL: '' }).SPOOR_OLLAMA_AUTO_PULL).toBeUndefined()
+    expect(() => loadConfig({ ...env, SPOOR_OLLAMA_AUTO_PULL: 'yes' })).toThrow(/SPOOR_OLLAMA_AUTO_PULL/)
   })
 })

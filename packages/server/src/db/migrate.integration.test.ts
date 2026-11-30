@@ -65,7 +65,7 @@ describe.skipIf(!url)('migrations against a real Postgres', () => {
     )
     const have = new Set(res.rows.map((r) => r.table_name))
     const expected = Object.values(TABLES).map((t) => getTableName(t))
-    expect(expected).toHaveLength(20)
+    expect(expected).toHaveLength(25)
     for (const t of expected) expect(have, t).toContain(t)
   })
 
@@ -95,7 +95,9 @@ describe.skipIf(!url)('migrations against a real Postgres', () => {
     expect(journal.entries.map((e) => e.tag)).toContain('0010_backups')
     expect(journal.entries.map((e) => e.tag)).toContain('0011_skills_space')
     expect(journal.entries.map((e) => e.tag)).toContain('0012_skills_guards')
-    expect(journal.entries.at(-1)?.tag).toBe('0013_live_sessions')
+    expect(journal.entries.map((e) => e.tag)).toContain('0013_live_sessions')
+    expect(journal.entries.map((e) => e.tag)).toContain('0014_embedding_queue')
+    expect(journal.entries.map((e) => e.tag)).toContain('0015_embedding_providers')
     // 0013 (0.9 live sessions): one row per project, owner and session; rows go with their project
     const live = await client.query<{ conname: string; contype: string; confdeltype: string }>(
       `SELECT conname, contype, confdeltype FROM pg_constraint

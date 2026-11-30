@@ -22,6 +22,7 @@ you turn on an external embedding provider.
 - [Environment variables](#environment-variables)
 - [Architecture](#architecture)
 - [Optional: better search with Ollama](#optional-better-search-with-ollama)
+- [Other embedding providers](#other-embedding-providers)
 - [Operating it](#operating-it)
 - [Documentation](#documentation)
 - [Development](#development)
@@ -454,19 +455,22 @@ Read by the app:
 | `SPOOR_ADMIN_EMAIL`, `SPOOR_ADMIN_PASSWORD` | required on an empty database | the first instance admin. Password 12 to 256 characters. Ignored once a user exists |
 | `SPOOR_ADMIN_NAME` | `Admin` | display name of that admin |
 | `LOG_LEVEL` | `info` | `trace`, `debug`, `info`, `warn`, `error` or `fatal`. JSON lines on stdout |
-| `SPOOR_EMBEDDING_DEFAULT` | `local` | embedding provider new projects start with: `local`, `openai`, `voyage` or `ollama` |
+| `SPOOR_EMBEDDING_DEFAULT` | unset (the admin UI decides, else `local`) | embedding provider whose default model new projects start with: `local`, `openai`, `voyage`, `ollama` or the id of a provider added in the admin UI. A value locks the choice in the admin UI |
 | `SPOOR_EMBED_THREADS` | `2` | CPU threads of the local model (1 to 64) |
 | `SPOOR_OPENAI_API_KEY` | unset | enables the `openai` provider. Item text is then sent to OpenAI |
-| `SPOOR_OPENAI_EMBED_MODEL`, `SPOOR_OPENAI_EMBED_DIMS` | `text-embedding-3-small`, `1536` | OpenAI model and vector size |
+| `SPOOR_OPENAI_EMBED_MODEL`, `SPOOR_OPENAI_EMBED_DIMS` | `text-embedding-3-small`, `1536` | OpenAI model and vector size. Set = the provider's default model is locked in the admin UI |
 | `SPOOR_VOYAGE_API_KEY` | unset | enables the `voyage` provider. Item text is then sent to Voyage |
 | `SPOOR_VOYAGE_EMBED_MODEL`, `SPOOR_VOYAGE_EMBED_DIMS` | unset | required when the Voyage key is set |
 | `SPOOR_OLLAMA_URL` | unset | enables the `ollama` provider. Item text is sent to that Ollama server |
-| `SPOOR_OLLAMA_EMBED_MODEL`, `SPOOR_OLLAMA_EMBED_DIMS` | `embeddinggemma`, `768` | Ollama model and vector size |
+| `SPOOR_OLLAMA_EMBED_MODEL`, `SPOOR_OLLAMA_EMBED_DIMS` | `embeddinggemma`, `768` | Ollama model and vector size. Set = the provider's default model is locked in the admin UI |
+| `SPOOR_OLLAMA_AUTO_PULL` | unset (the admin UI decides, default on) | `true` or `false`: whether Spoor pulls a missing Ollama model in the background |
 | `SPOOR_TRUST_PROXY` | unset | reverse proxies whose `X-Forwarded-For` is believed: `loopback`, `private`, addresses or CIDR ranges, comma-separated. Affects only the address shown on the device approval page |
 | `SPOOR_UPDATE_CHECK` | `on` | every 6 hours the server reads one small file from GitHub and tells admins about a new release. It sends no instance data. `off` stops it |
 | `SPOOR_UPDATE_URL` | the release file in this repository | where the update check reads from |
 | `SPOOR_UPDATER_SECRET` | unset | switches one-click update on: the secret shared with the `updater` service, at least 32 characters. Unset = the app never calls an updater |
 | `SPOOR_UPDATER_URL` | `http://updater:8765` | where the `updater` service listens |
+| `SPOOR_SECRETS_KEY` | unset | encrypts the embedding-provider API keys admins store in the database: at least 32 random bytes as base64, base64url or hex (`openssl rand -base64 32`). Unset = provider keys come from env only. `SPOOR_SECRETS_KEY_FILE` reads it from a file |
+| `SPOOR_SECRETS_KEY_PREVIOUS` | unset | the key before the last rotation, still read until the keys are re-encrypted. `_FILE` variant too |
 | `SPOOR_PUSH_CONCURRENCY` | `3` | repo pushes and imports in flight per project (1 to 64). More get `503 busy` |
 | `SPOOR_JOBS` | `on` | `off` disables the background scheduler (cleanup, embeddings, usage samples) |
 | `SPOOR_DB_POOL_MAX` | `10` | maximum Postgres connections (1 to 500) |
@@ -591,7 +595,9 @@ The built-in model needs nothing. For better recall on reworded and non-English 
 
    `SPOOR_OLLAMA_EMBED_MODEL` (`embeddinggemma`) and `SPOOR_OLLAMA_EMBED_DIMS` (`768`) already have the right defaults.
 
-3. **Start it and pull the model** (about 620 MB, once; it stays in the `ollama-models` volume):
+3. **Start it.** Spoor pulls the model itself in the background (about 620 MB, once; it stays in the `ollama-models`
+   volume) and shows the progress under Admin, Embedding. To pull it by hand instead (or with
+   `SPOOR_OLLAMA_AUTO_PULL=false`):
 
    ```sh
    docker compose up -d
@@ -615,9 +621,31 @@ Notes:
   `ollama` service.
 - **macOS.** Docker gives containers no GPU there. Skip step 1, run the Ollama app natively (`ollama pull embeddinggemma`)
   and set `SPOOR_OLLAMA_URL=http://host.docker.internal:11434`.
-- **If Ollama is down**, writes still succeed (their embeddings are retried every minute) and search falls back to full text.
+- **If Ollama is down**, writes still succeed and search falls back to full text. Their embeddings are retried with a
+  backoff, 1 minute doubling to 30, so after a long outage they can take up to 30 minutes to resume; **Retry** under
+  Admin, Embedding, Failures starts them again at once.
+- **If the model's weights change** (for example after the Ollama container was recreated and fetched a newer
+  `embeddinggemma`), Spoor stops embedding with it and says so on the Status page, so old and new vectors never mix.
+  Accept the new weights under Admin, Embedding, or add the model again with a new variant and move the projects to it.
 
 Details and other models: [docs/operations.md](docs/operations.md), section 7.
+
+## Other embedding providers
+
+Since 0.10 instance admins configure embedding providers and models in the web UI, under **Admin, Embedding**: OpenAI,
+Voyage, Ollama, any OpenAI-compatible `/embeddings` server (LM Studio, vLLM, LocalAI, llama.cpp, a gateway), Cloudflare
+Workers AI and Google Gemini. Cloudflare and Gemini are set up only there; OpenAI, Voyage and Ollama can still come from
+the env variables above, which then lock the fields they set.
+
+1. **Set `SPOOR_SECRETS_KEY`** if the provider needs an API key (`openssl rand -base64 32`, in `.env`, then
+   `docker compose up -d`). Keys are stored encrypted with it and never shown again. Keep the key with your backups.
+2. **Add the provider** (Add provider, then Save and test), then **add a model**. Adding a model runs a test embed that
+   checks the width.
+3. **Pick it per project** under the project's Settings, Embedding: follow the provider's default model or pin one model.
+   Every enabled model can be picked by any project admin, and the panel says where the text will be sent.
+
+Item text goes to whichever provider a project uses. Details: [docs/operations.md](docs/operations.md), sections 3 and 7,
+and [docs/design/embedding-providers.md](docs/design/embedding-providers.md).
 
 ## Operating it
 

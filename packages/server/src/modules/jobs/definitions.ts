@@ -20,6 +20,9 @@ export const JOB_SCHEDULE: Record<JobName, { everyMs: number; leaseMs: number; b
   // 0.8: the handler decides whether a scheduled backup is due (ADR-0040); the lease is renewed while working
   backup: { everyMs: 15 * MIN, leaseMs: 10 * MIN },
   exports: { everyMs: MIN, leaseMs: 2 * MIN },
+  // 0.10: the Ollama manager (ADR-0070); the pull lease is renewed on every progress write
+  'embedding-probe': { everyMs: 5 * MIN, leaseMs: MIN },
+  'ollama-pull': { everyMs: MIN, leaseMs: 10 * MIN },
 }
 
 export function jobDefinitions(opts: { searchJobs?: SearchJobs } = {}): JobDefinition[] {
@@ -68,6 +71,24 @@ export function backupJob(handler: JobHandler): JobDefinition {
  */
 export function exportsJob(handler: JobHandler): JobDefinition {
   return { name: 'exports', ...JOB_SCHEDULE.exports, recordOnlyWithWork: true, handler }
+}
+
+/**
+ * `embedding-probe` (ADR-0070): probes every enabled Ollama provider (`/api/version`, `/api/tags`, `/api/ps`),
+ * checks digests and queues auto pulls of missing models. Registered by runtime.ts with the Ollama manager's
+ * handler; a `job_runs` row only when a provider's reachability changed or a pull was queued.
+ */
+export function embeddingProbeJob(handler: JobHandler): JobDefinition {
+  return { name: 'embedding-probe', ...JOB_SCHEDULE['embedding-probe'], recordOnlyWithWork: true, handler }
+}
+
+/**
+ * `ollama-pull` (ADR-0070): queues stale `running` pulls again, then streams the oldest queued pull of each
+ * Ollama provider, one per provider at a time. Registered by runtime.ts; a `job_runs` row only when it pulled,
+ * failed or requeued something.
+ */
+export function ollamaPullJob(handler: JobHandler): JobDefinition {
+  return { name: 'ollama-pull', ...JOB_SCHEDULE['ollama-pull'], recordOnlyWithWork: true, handler }
 }
 
 /** A handler that does nothing: the placeholder until a module supplies the real one. */

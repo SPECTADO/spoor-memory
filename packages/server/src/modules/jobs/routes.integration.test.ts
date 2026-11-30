@@ -18,7 +18,7 @@ import {
   DEFAULT_PASSWORD,
 } from '../../../test/factories.js'
 import { json, loginAs, testConfig } from '../../../test/http.js'
-import { stubPorts } from '../../../test/ports.js'
+import { FakeEmbeddingProvider, stubPorts } from '../../../test/ports.js'
 import { auditLog, duplicatePairs, edges } from '../../db/schema.js'
 import type { ServerDeps } from '../../lib/deps.js'
 import { ApiError, apiErrorResponse, errorResponse } from '../../lib/errors.js'
@@ -326,8 +326,16 @@ describe('job status and run now', () => {
 
   it('GET /api/v1/projects/:slug/jobs: project admins; re-embed progress and the project runs', async () => {
     const { p, admin, login } = await setup()
-    await createItem(db(), { projectId: p.id })
+    const item = await createItem(db(), { projectId: p.id })
     await db().execute(sql`UPDATE projects SET embedding_target = 'openai:x/8' WHERE id = ${p.id}`)
+    // a target chunk parked mid re-embed, one pending, and a parked chunk of an old model (not counted); at an
+    // older revision, so the item still counts in `remaining`
+    await db().execute(sql`
+      INSERT INTO chunks (item_id, project_id, space, ordinal, item_revision, text, model, dims, embed_attempts,
+                          embed_next_at)
+      VALUES (${item.id}, ${p.id}, 'memories', 90, 0, 'a', 'openai:x/8', 8, 8, 'infinity'),
+             (${item.id}, ${p.id}, 'memories', 91, 0, 'b', 'openai:x/8', 8, 0, '-infinity'),
+             (${item.id}, ${p.id}, 'memories', 92, 0, 'c', 'old:x/8', 8, 8, 'infinity')`)
     await db().execute(sql`INSERT INTO job_runs (name, project_id, finished_at, status, stats) VALUES
       ('cleanup', ${p.id}, now(), 'ok', '{"staled":2}'), ('purge-ephemeral', ${p.id}, now(), 'ok', '{}')`)
     const pa = await createUser(db(), { email: 'pa@example.com' })
@@ -336,7 +344,15 @@ describe('job status and run now', () => {
     const res = await c.get('/api/v1/projects/acme/jobs')
     expect(res.status).toBe(200)
     expect(await json(res)).toMatchObject({
-      embedding: { target: 'openai:x/8', remaining: 1, providers_enabled: ['local'] },
+      // the re-embed block (section 10.2): chunk progress, parked, and the assignable tags (not provider ids)
+      embedding: {
+        target: 'openai:x/8',
+        remaining: 1,
+        target_pending: 1,
+        target_total: 2,
+        parked: 1,
+        providers_enabled: [new FakeEmbeddingProvider().tag],
+      },
       runs: [{ name: 'cleanup', status: 'ok', stats: { staled: 2 } }],
     })
     const ed = await login('ed@example.com')

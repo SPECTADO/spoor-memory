@@ -14,6 +14,7 @@
 import { readFileSync } from 'node:fs'
 import { type Browser, type BrowserContext, expect, type Page, test } from '@playwright/test'
 import { sql } from './support/db'
+import { startEmbedStub } from './support/embed-stub.mjs'
 import { ADMIN, BASE_URL } from './support/env'
 
 const SLUG = 'acme'
@@ -35,9 +36,12 @@ test.beforeAll(async ({ browser }: { browser: Browser }) => {
   dev = await devContext.newPage()
 })
 
+let stub: Awaited<ReturnType<typeof startEmbedStub>> | undefined
+
 test.afterAll(async () => {
   await admin?.context().close()
   await devContext?.close()
+  await stub?.close()
 })
 
 /** Type into the CodeMirror editor (web-ui.md §5.1: the smoke test types into `.cm-content`). */
@@ -58,8 +62,9 @@ async function createItem(
   space: 'memories' | 'decisions' | 'docs',
   title: string,
   body: string,
+  slug = SLUG,
 ): Promise<string> {
-  await page.goto(`/projects/${SLUG}/${space}`)
+  await page.goto(`/projects/${slug}/${space}`)
   const label = { memories: 'New memory', decisions: 'New decision', docs: 'New doc' }[space]
   await page.getByRole('link', { name: label }).click()
   await page.getByLabel('Title').fill(title)
@@ -432,6 +437,90 @@ test('the usage page shows a host sample the admin took from the jobs page, and 
   } finally {
     await admin.setViewportSize({ width: 1280, height: 720 })
   }
+})
+
+test('the admin opens the Embedding page from the admin navigation', async () => {
+  await admin.goto('/admin/status')
+  await admin
+    .getByRole('navigation', { name: 'Instance administration' })
+    .getByRole('link', { name: 'Embedding' })
+    .click()
+  await expect(admin).toHaveURL(/\/admin\/embedding$/)
+  await expect(admin.getByRole('heading', { level: 1, name: 'Embedding' })).toBeVisible()
+  // server.mjs runs the database registry: the provider cards and the three tabs
+  const tabs = admin.getByRole('navigation', { name: 'Embedding sections' })
+  await expect(tabs).toBeVisible()
+  await expect(admin.getByRole('article', { name: /Built-in/ })).toBeVisible()
+  await tabs.getByRole('link', { name: /Failures/ }).click()
+  await expect(admin).toHaveURL(/tab=failures/)
+  await expect(admin.getByText('Nothing is failing')).toBeVisible()
+  await tabs.getByRole('link', { name: /Pulls/ }).click()
+  await expect(admin.getByText('No pulls yet')).toBeVisible()
+})
+
+test('an OpenAI-compatible provider and a custom model with detected dims; a project re-embeds onto it (embedding-providers.md section 15)', async () => {
+  stub = await startEmbedStub()
+  const EMBED_SLUG = 'embed-switch'
+  const TAG = 'stub:stub-embed/64'
+
+  // a project with one item on the built-in model
+  await admin.goto('/projects')
+  await admin.getByRole('button', { name: 'New project' }).first().click()
+  const newProject = admin.getByRole('dialog', { name: 'New project' })
+  await newProject.getByLabel('Name').fill('Embed switch')
+  await expect(newProject.getByLabel('Slug')).toHaveValue(EMBED_SLUG)
+  await newProject.getByRole('button', { name: 'Create project' }).click()
+  await expect(admin).toHaveURL(`/projects/${EMBED_SLUG}`)
+  await createItem(admin, 'memories', 'Stub embedding note', 'Vectors from the stub server.', EMBED_SLUG)
+
+  // the provider, pointing at the stub on a loopback host (no key)
+  await admin.goto('/admin/embedding')
+  await admin.getByRole('button', { name: 'Add provider' }).click()
+  const addProvider = admin.getByRole('dialog', { name: 'Add an embedding provider' })
+  await addProvider.getByLabel('Kind').selectOption('openai_compatible')
+  await addProvider.getByLabel(/^Id/).fill('stub')
+  await addProvider.getByLabel('Label').fill('Embed stub')
+  await addProvider.getByLabel('Base URL').fill(stub.url)
+  await addProvider.getByRole('button', { name: 'Save and test' }).click()
+  await expect(addProvider.getByText('Connection test passed')).toBeVisible()
+  await addProvider.getByText('Close', { exact: true }).click()
+
+  // a custom model; the test embed detects its width
+  const card = admin.getByRole('article', { name: /Embed stub/ })
+  await card.getByRole('button', { name: 'Add model' }).click()
+  const addModel = admin.getByRole('dialog', { name: 'Add a model to Embed stub' })
+  await addModel.getByLabel('Custom').check()
+  await addModel.getByLabel(/Model name/).fill('stub-embed')
+  await addModel.getByRole('button', { name: 'Add and test' }).click()
+  await expect(addModel.getByText(/The test embed passed: 64 dims/)).toBeVisible()
+  await addModel.getByText('Close', { exact: true }).click()
+  await expect(card.getByText('stub-embed', { exact: true })).toBeVisible()
+
+  // the project pins it: the re-embed starts (the PATCH answers the target), then the project switches over
+  await admin.goto(`/projects/${EMBED_SLUG}/settings`)
+  await admin.getByLabel('Model').selectOption(`m:${TAG}`)
+  const patched = admin.waitForResponse(
+    (r) => r.request().method() === 'PATCH' && r.url().endsWith(`/api/v1/projects/${EMBED_SLUG}`),
+  )
+  await admin.getByRole('button', { name: 'Save model' }).click()
+  const res = await patched
+  expect(res.status()).toBe(200)
+  expect(((await res.json()) as { embedding: { target: string | null } }).embedding.target).toBe(TAG)
+
+  await admin.goto('/projects')
+  const line = admin.getByText('stub-embed · Embed stub · 64')
+  const reembedding = admin.getByText(/re-embedding · \d+ left/)
+  await expect(line.or(reembedding).first()).toBeVisible()
+  // the cut-over runs in the re-embed job once embed-pending filled the target chunks; run it now rather than wait
+  // for its next minute
+  await expect(async () => {
+    await admin.goto('/admin/jobs')
+    await admin.getByRole('button', { name: 'Run reembed now' }).click()
+    await admin.goto('/projects')
+    await expect(line).toBeVisible({ timeout: 5_000 })
+  }).toPass({ timeout: 90_000 })
+  await expect(reembedding).toHaveCount(0)
+  expect(stub.requests.some((r) => r.model === 'stub-embed')).toBe(true)
 })
 
 test('the export re-imports into a new, empty project from the settings page (DoD 6 in the UI)', async () => {

@@ -255,8 +255,11 @@ export class ExportTaskService {
       return (row as { id: string }).id
     })
     for (const stale of staleIds) await this.#removeFiles(stale).catch(() => 0)
+    // read the answer before the runner starts: a small export could otherwise finish first and the 202 would
+    // describe a ready task
+    const task = await this.#json(id)
     if (this.#opts.autoRun) this.kick()
-    return { task: await this.#json(id) }
+    return { task }
   }
 
   /** `GET /projects/:slug/exports`: the project's live tasks of the last 7 days (IA: everyone's). */

@@ -69,21 +69,32 @@ secret value) and exits 1.
 | `SPOOR_DB_POOL_MAX` | `10` | maximum Postgres connections (1 to 500) |
 | `SPOOR_PUSH_CONCURRENCY` | `3` | repo pushes and ADR/doc imports in flight per project (1 to 64); the next one gets `503 busy` and `Retry-After: 5`. All projects together are capped at the larger of this and `SPOOR_DB_POOL_MAX` minus 2. Counted per app process |
 | `SPOOR_JOBS` | `on` | `off` disables the in-process scheduler (cleanup, embeddings, re-embed and the resource samples of `/admin/usage` stop) |
-| `SPOOR_EMBEDDING_DEFAULT` | `local` | provider new projects start with: `local`, `openai`, `voyage`, `ollama` (`openai` and `voyage` need their key, `ollama` its URL) |
+| `SPOOR_EMBEDDING_DEFAULT` | unset (the admin UI decides, else `local`) | provider whose default model new projects and `_shared` start with: `local`, `openai`, `voyage`, `ollama` (`openai` and `voyage` need their key, `ollama` its URL) or any provider id added in the admin UI. A value locks the instance default in the admin UI; an id that is configured neither by env nor in the admin UI stops startup. Compose passes `${SPOOR_EMBEDDING_DEFAULT:-}`, so an explicit `SPOOR_EMBEDDING_DEFAULT=local` in `.env` keeps the field locked until you remove the line |
 | `SPOOR_EMBED_THREADS` | `2` | ONNX threads of the local model; at most the CPUs given to the container |
 | `SPOOR_MODEL_DIR` | `/opt/spoor/models` | where the baked model lives; loaded offline |
 | `SPOOR_OPENAI_API_KEY`, `SPOOR_OPENAI_EMBED_MODEL`, `SPOOR_OPENAI_EMBED_DIMS` | unset, `text-embedding-3-small`, `1536` | enables the `openai` provider. Item text then leaves your instance |
 | `SPOOR_VOYAGE_API_KEY`, `SPOOR_VOYAGE_EMBED_MODEL`, `SPOOR_VOYAGE_EMBED_DIMS` | unset | enables `voyage`; model and dimensions are required with the key. The request shape is tested only against a fake; try it on a scratch project before relying on it (deviations.md G15) |
 | `SPOOR_OLLAMA_URL`, `SPOOR_OLLAMA_EMBED_MODEL`, `SPOOR_OLLAMA_EMBED_DIMS` | unset, `embeddinggemma`, `768` | the URL enables the `ollama` provider (ADR-0026): embeddings from your own [Ollama](https://ollama.com) server. See "Ollama embeddings" in section 7 |
+| `SPOOR_OLLAMA_AUTO_PULL` | unset (the admin UI decides; default on) | `true` or `false`, locks the `ollama` provider's auto-pull (ADR-0070) |
 | `SPOOR_TRUST_PROXY` | unset | see section 5 |
 | `SPOOR_UPDATE_CHECK` | `on` | `off` stops the update check, the only outbound call the server makes on its own. See "Update check" in section 7 |
 | `SPOOR_UPDATE_URL` | `https://raw.githubusercontent.com/SPECTADO/spoor-memory/main/deploy/latest-release.json` | where the update check reads the latest release (http or https). Point it at a mirror of that file if the server cannot reach GitHub |
 | `SPOOR_BACKUP_DIR` | compose: `/var/lib/spoor/backups` (named volume `spoor-backups`) | the backup directory (ADR-0038): `backups/<id>/` bundles, `exports/` (Markdown zips, safety archives), `.tmp/`. Unset = backups unavailable; the app still runs. A bind mount must be writable by uid 1000 (the image's `node` user). Scheduled backups stay off until an instance admin enables them on `/admin/backups` |
 | `SPOOR_PG_BIN_DIR` | `/usr/lib/postgresql/17/bin` in the image | pg_dump, pg_restore and psql (major 17); unset = PATH. Tools older than the database server make backups unavailable |
 | `SPOOR_UPDATER_SECRET` | unset | switches one-click update on (section 7): the secret the app shows the updater, at least 32 characters (`openssl rand -hex 32`); a shorter one is a configuration error. Compose gives the same value to both services. Unset: the app never calls an updater |
+| `SPOOR_SECRETS_KEY` | unset | encrypts the embedding-provider API keys instance admins store in the database (ADR-0067). At least 32 random bytes as base64, base64url or hex (`openssl rand -base64 32`); a passphrase or a shorter value is a configuration error. Unset: provider keys come from env only. See "Secrets key" below |
+| `SPOOR_SECRETS_KEY_PREVIOUS` | unset | the key before the last rotation, still read until "Re-encrypt"; needs `SPOOR_SECRETS_KEY` and must differ from it. See "Secrets key" below |
 | `SPOOR_UPDATER_URL` | `http://updater:8765` | where the updater listens (http or https); the default is the compose service on the internal `updater` network. Not passed through by the repository's compose file |
 | `SPOOR_WEB_DIR`, `SPOOR_MIGRATIONS_DIR` | set by the image | only for runs outside the image |
 | `NODE_ENV` | `production` in the image | do not change |
+
+Embedding settings in env and in the admin UI (0.10.0, ADR-0066): the provider variables above are an overlay on the
+providers and models configured in the database. A variable that is set and non-empty wins over the stored value and
+locks that field in the admin UI; an unset or empty one leaves the field to the admin UI (the defaults listed here are
+the fallback and lock nothing). At startup Spoor inserts the rows env needs (the `openai`, `voyage` and `ollama`
+providers and their env models, with the same tags and prompts as 0.9.1), never changes existing rows, and logs
+`embedding config seeded from env` when it inserted something. Each process re-reads the embedding config within 15
+seconds of a change made by another process.
 
 Fixed on purpose: cookie lifetimes (sessions last 30 days, 14 idle), password hashing cost, body caps (1 MB JSON, 50 MB import
 upload), MCP session limits, scheduler cadence.
@@ -100,6 +111,45 @@ compose file passes only the first; set the other two under `environment:` of th
 | `SPOOR_UPDATER_IMAGE_REPO` | `ghcr.io/spectado/spoor-memory` | the only image repository it pulls from (no tag, lower case) |
 
 Fixed on purpose: port 8765, the state directory `/state`, the Docker socket path `/var/run/docker.sock` and every timeout.
+
+### Secrets key
+
+Spoor 0.10 lets instance admins store embedding-provider API keys in the database (Admin, Embedding). They are
+encrypted with AES-256-GCM under `SPOOR_SECRETS_KEY` and bound to the provider and the host they are sent to
+(auth-and-security.md §16). You need the key only to store keys in the database: Ollama, keyless OpenAI-compatible
+servers and keys set in env work without it.
+
+**Setup.**
+
+```sh
+openssl rand -base64 32          # put the output in .env as SPOOR_SECRETS_KEY=..., then:
+docker compose up -d
+```
+
+Or mount it as a file and set `SPOOR_SECRETS_KEY_FILE` (deployment.md §5, "Secrets-file mount"). The start log has one
+line `secrets key` with `secrets_key_set`, the `key_id` (11 characters, not secret) and `previous_key_set`. With several
+app containers on one database, give every one the same key.
+
+**Keep the key safe, and keep it with your backups.** Backups and dumps contain the encrypted keys but never the secrets
+key. A backup restored on an instance with another key (or without one) works, but its stored provider keys are
+unreadable: those providers show "re-enter the key" and their embeddings wait until you set the right key or enter the
+provider keys again. Store the secrets key where you store backup credentials, **as long as you keep backups made with
+it**. A lost key cannot be recovered; enter the provider keys again.
+
+**Rotation.**
+
+1. On every app container set `SPOOR_SECRETS_KEY_PREVIOUS` to the old key and `SPOOR_SECRETS_KEY` to a new one, and
+   restart them. Keys under the old key keep working (the key id says which key opens them).
+2. When every container runs with the new key, press **Re-encrypt** on Admin, Embedding (or
+   `POST /api/v1/embedding/secrets/rekey`). It re-encrypts only the keys still on the previous key; the page shows how
+   many remain. Re-encryption never happens on its own at startup, so a container still on the old key is not broken.
+3. Keep the old key with the backups made before the rotation. Only one previous key is read at a time: to restore a
+   backup made two rotations ago, set that backup's key as `SPOOR_SECRETS_KEY_PREVIOUS` for the restore, then press
+   Re-encrypt.
+
+Startup refuses: a variable and its `_FILE` both set, `SPOOR_SECRETS_KEY_PREVIOUS` without `SPOOR_SECRETS_KEY`, or the
+two equal. A changed `SPOOR_OLLAMA_URL` (another host or port) under a stored Ollama key makes that key unreadable on
+purpose (it is bound to where it is sent): enter it again.
 
 ## 4. TLS
 
@@ -144,12 +194,14 @@ for two layers: the built-in bundles, and a copy of them off the machine, which 
 
 - `database.dump`: `pg_dump -Fc` of schemas `public` and `drizzle`, run by the app with the runtime role and the `postgresql-client-17`
   tools in the image (`SPOOR_PG_BIN_DIR`). It holds users (password hashes), token hashes, embeddings, history and the audit log;
-  it leaves out the contents of sessions, device codes, the request log, resource samples and live agent sessions. Treat it as a secret. The web UI
+  it leaves out the contents of sessions, device codes, the request log, resource samples and live agent sessions, and (0.10) the
+  ephemeral embedding state: model health, the last Ollama probe and the Ollama pulls. Provider and model settings are in it, with
+  provider API keys only in their encrypted form (section 3, "Secrets key"). Treat it as a secret. The web UI
   has **no download** for it.
 - `projects/<slug>.zip`: one project export (with history) per project, the shared space included. These make a single project
   restorable without touching the rest, and they are plain zips you can import elsewhere.
 - `backup.json`: the manifest (files with size and sha256, projects, migration count, Postgres and Spoor versions, `pinned`,
-  `verified_at`).
+  `verified_at`, and since 0.10 `secrets_key_id`: the id of the `SPOOR_SECRETS_KEY` in use, or null; the id is not secret).
 
 A bundle is written to `.tmp/`, verified (sha256 and `pg_restore` reading the dump) and only then renamed into place; `.tmp/`
 older than 24 hours is swept. The directory is the catalog (no database table), so restoring the database never changes the list.
@@ -235,6 +287,20 @@ docker compose exec -T db pg_restore -U spoor -d spoor --clean --if-exists --no-
 docker compose start app
 ```
 
+**Embedding state after a full restore (0.10).** The restored provider and model settings belong with the projects and chunks of
+the same moment, so they are not written back like the live backup schedule. After the commit Spoor inserts the env-configured
+providers and models again, writes a fresh configuration id so every process reloads, and starts every pending and parked chunk
+over (the environment may differ from the backup's). Model health, probe results and pulls start empty.
+
+**Provider API keys after a restore.** Keys stored in the database (0.10) are readable only with the `SPOOR_SECRETS_KEY` (or
+`SPOOR_SECRETS_KEY_PREVIOUS`) they were stored under; see "Secrets key" in section 3. The restore dialog compares the backup's
+`secrets_key_id` with the live keys and warns: when the backup used the previous key, press **Re-encrypt** on Admin, Embedding
+after the restore; when it used a key this instance does not have, either enter the keys again on Admin, Embedding, or set that
+key as `SPOOR_SECRETS_KEY_PREVIOUS` (and restart) before or after the restore. An instance without any `SPOOR_SECRETS_KEY`
+sets that key as `SPOOR_SECRETS_KEY` instead (startup refuses `SPOOR_SECRETS_KEY_PREVIOUS` alone). Until then the affected providers show
+`secret_unavailable`: their projects search full-text only and new chunks wait as pending. The same holds for a dump restored by hand or on
+another instance.
+
 `--role=spoor_app` keeps the runtime role as owner of every restored object. After a restore of a dump taken on an older version the
 app migrates forward at startup. Test a restore once on a scratch machine before you need it.
 
@@ -261,6 +327,39 @@ the server after `spoor init` is rerun and the changed `.claude/settings.json` i
 releases: after the upgrade, every session start whose CLI differs from the server says so in the digest and names both commands,
 and once the CLI matches, every session start in a repo whose committed `.claude/settings.json` or `.mcp.json` is from an older
 `spoor init` asks for `spoor init` again.
+
+**Upgrading to 0.10 (embedding providers, queue fix, all-projects live dashboard; ADR-0074).** Back up first, as always; nothing
+else is required (embedding-providers.md §14).
+
+- *Migrations.* 0014 adds the chunk queue columns (`embed_attempts`, `embed_next_at`, `embed_error`), the table
+  `embedding_model_health` and new partial indexes, and repairs the width of pending chunks; its index build holds chunk writes
+  for about a second per million chunks. 0015 creates `embedding_providers`, `embedding_models`, `embedding_provider_status` and
+  `ollama_pulls` with the built-in `local` rows. Both are one-way: going back to 0.9.1 means restoring the backup, and a 0.9.1
+  image on a 0.10 database refuses to write (schema-newer guard).
+- *Your env keeps working.* At every start Spoor inserts the `openai`, `voyage` and `ollama` providers and their env models with
+  the same tags and prompts as 0.9.1. Projects keep `settings.embedding.provider` without a model, which resolves to the env model,
+  so no project re-embeds. `SPOOR_EMBEDDING_DEFAULT`, when set, keeps choosing the same default; unset, the default is `local`
+  as before. A variable that is set and non-empty locks its field on Admin, Embedding.
+- *Compose.* The repository's `docker-compose.yml` passes `SPOOR_EMBEDDING_DEFAULT: ${SPOOR_EMBEDDING_DEFAULT:-}` (was `:-local`),
+  `SPOOR_OLLAMA_AUTO_PULL` and the four `SPOOR_SECRETS_KEY*` variables. An explicit `SPOOR_EMBEDDING_DEFAULT=local` in `.env`
+  keeps the instance default locked in the admin UI until you remove the line. With your own compose file, add
+  `SPOOR_SECRETS_KEY` (or `SPOOR_SECRETS_KEY_FILE`) to the app service before storing provider keys in the database, or the key
+  never reaches the container.
+- *Ollama.* Chunks that the 0.9.1 head-of-line block kept pending start at `embed_attempts = 0` and move on the first
+  `embed-pending` run, 8 at a time with a 27 s timeout (120 s for the first request after idle). When the configured model is
+  not on the Ollama server and auto-pull applies (on by default), a background probe after startup queues a pull (embeddinggemma
+  is about 620 MB); that is the only new outbound effect. Turn it off with `SPOOR_OLLAMA_AUTO_PULL=false` or on Admin,
+  Embedding. The compose override's `ollama` service may start after Spoor: the probe repeats every 5 minutes.
+- *Secrets key.* Not needed until an instance admin wants to store an API key in the database (section 3, "Secrets key").
+  Cloudflare Workers AI, Gemini and OpenAI-compatible providers have no env variables in this release and need it when they use
+  a key.
+- *API changes for scripts.* `/api/v1/instance` lists only `local` and the env providers (every pickable model:
+  `GET /api/v1/embedding/models/enabled`); `GET /api/v1/status` moves the per-model list to `embedding.models`. Archives exported
+  from 0.10 with a pinned model are refused by a 0.9.1 importer.
+- *Live dashboard.* `/live` (and `GET /api/v1/live`) shows the running sessions of every project you can see; no setting.
+- *CLI.* Install the matching CLI (`npm i -g spoor-memory@0.10.0`), then run `spoor init` again and commit the updated
+  `.claude/settings.json`: the `npx` fallback in the SessionStart hook pins the release, so the next session start in a repo set
+  up with an older `spoor init` asks for it otherwise.
 
 **Upgrading to 0.9 (MCP SDK 2.x, skills, one-click update).** Back up first, as always; the migrations run at startup.
 Nothing new is required: the only new environment variables, service and volume belong to one-click update, which is
@@ -347,9 +446,10 @@ refines, M deleted`. The later successors stay active; supersede them by hand if
 **Re-embed on model change.** Vectors are tagged with the model that made them (`local:Xenova/multilingual-e5-small@q8/384`).
 Search only reads vectors of the project's active model, so a model change never mixes spaces.
 
-- *A project admin switches the provider* (project Settings, Embedding, or the instance default changes): the project gets a target
-  model and the `reembed` job (every minute) builds an index for it, re-chunks and embeds items in batches of 16, and meanwhile new
-  writes are embedded for both models. Search keeps using the old model throughout. When nothing is missing, one transaction switches the
+- *A project admin switches the provider or pins a model* (project Settings, Embedding, or the instance default or the provider's
+  default model changes): the project gets a target model and the `reembed` job (every minute) builds an index for it and
+  re-chunks the items into pending chunks of the new model, which `embed-pending` embeds behind fresh writes (0.10, ADR-0065);
+  meanwhile new writes are embedded for both models. Search keeps using the old model throughout. When nothing is missing, one transaction switches the
   active model; old vectors are deleted in batches and an unused index is dropped. Progress is on the project's Settings page and at
   Admin, Jobs. A job that stops (restart, outage) resumes on its own; an instance admin can press Run now.
 - *You upgrade to an image whose default model differs*: the image carries only its own model, so affected projects search full-text
@@ -361,7 +461,8 @@ Search only reads vectors of the project's active model, so a model change never
 better than the built-in model (benchmark, vectors only, 256 items: paraphrase MRR 0.78 against 0.48, Czech questions 0.70
 against 0.36). It needs a second service, so it is opt-in:
 
-1. On the Ollama host: `ollama pull embeddinggemma` (about 620 MB). Ollama 0.11.10 or newer.
+1. Run Ollama 0.11.10 or newer. Spoor pulls the configured model itself (below); `ollama pull embeddinggemma` (about
+   620 MB) on the Ollama host does the same by hand.
 2. Set `SPOOR_OLLAMA_URL` (from the compose stack, the host's Ollama is `http://host.docker.internal:11434`; on Linux add
    `extra_hosts: ["host.docker.internal:host-gateway"]` to the app service or run Ollama as a compose service) and restart.
    Ollama has no authentication: keep its port off the public network.
@@ -377,7 +478,35 @@ against 0.36). It needs a second service, so it is opt-in:
 
 Item text is sent to the Ollama host and nowhere else. Ollama unloads an idle model after 5 minutes, so the first search after
 a pause waits for the model to load; set `OLLAMA_KEEP_ALIVE=-1` on the Ollama server to keep it
-loaded. While Ollama is down, writes succeed with embeddings pending (retried every minute) and search is full-text only.
+loaded. While Ollama is down, writes succeed with embeddings pending and search is full-text only; the model backs off (1, 2, 4 up to 30 minutes between attempts) and the backlog is embedded once it answers again ("Embeddings stay pending" in section 8).
+**Spoor manages the Ollama server (0.10, ADR-0070).**
+
+- *Probe.* After startup (in the background, so a slow Ollama never delays readiness), every 5 minutes (job
+  `embedding-probe`) and on "Check now", Spoor reads `/api/version`, `/api/tags` and `/api/ps` of every enabled Ollama
+  provider (5 s each). The Status and Embedding pages show the version, the models present and the loaded ones. No
+  other provider is probed on a timer, because a test call can cost money.
+- *Auto-pull.* A model that is enabled in Spoor but missing on the Ollama server is pulled in the background (job
+  `ollama-pull`, one pull per Ollama at a time, progress on the Embedding page). It triggers after the startup probe,
+  after every periodic probe (so an Ollama that starts after Spoor is handled), and when embedding gets "model not
+  found"; enabling a model again pulls it at once when the last probe did not list it (also with auto-pull off). Limits:
+  at most one automatic pull per model per hour; after 3 failed automatic pulls in a row it stops for that model
+  ("Auto-pull stopped after 3 failures") until "Pull again", enabling the model again while it is missing, or a change
+  of the provider's URL, key or another request setting (a label or default model edit does not count). Auto-pull is on
+  by default, off for a provider with a bearer key; `SPOOR_OLLAMA_AUTO_PULL=true|false` sets and locks it for the env
+  provider. While a pull of a missing model runs, the model is `pulling`: its chunks wait as pending, search is
+  full-text only for projects on it. After the pull, its waiting chunks start again at once. A pull with no progress for
+  120 s fails; a pull interrupted by a restart is picked up again by whichever replica runs the job 2 minutes later
+  (Ollama resumes partial downloads). Finished pull rows are deleted after 30 days.
+- *Model digests.* Ollama names such as `embeddinggemma` (`:latest`) can move to new weights, for example when the
+  Ollama container is recreated. Spoor stores the digest it first sees for each model and compares it at every probe and
+  pull. A different digest sets the model to `model_changed`: Spoor stops embedding that tag (no request is sent;
+  queries of projects on it are full-text only) and the Status page says "The weights of <model> changed on <provider>".
+  The stop stays while the Ollama server is unreachable (a restart does not lift it). Then either **Accept new weights** on the Embedding page (vectors made with the old weights stay; audited as
+  `embedding.model.accept_digest`), or add the model again with a new variant and move the projects to it, which
+  re-embeds them. A "Pull again" of a present model warns about exactly this.
+- *Model check.* The first time Spoor sees a model (and after each pull) it asks `/api/show` whether the model can embed
+  and whether its width matches the configured dims; a mismatch shows as `dims_mismatch` on the model.
+
 Other models work by name (`SPOOR_OLLAMA_EMBED_MODEL`, `SPOOR_OLLAMA_EMBED_DIMS`); the prompts of `embeddinggemma` and
 `nomic-embed-text` are built in, any other model is sent plain text. `nomic-embed-text` v1.5 is English only. Changing the
 model or dimensions later is a model change like any other (re-embed). Speed on CPU-only hosts has not been measured; Docker
@@ -732,9 +861,43 @@ responses (`request_id`) and in the UI's error panels, so a user report maps to 
 | search says `vector search unavailable (re-embedding)` | expected during a model change (section 7); it ends at cut-over |
 | memories stopped going stale, embeddings never fill in | scheduler off (`SPOOR_JOBS=off`) or a stuck lease; Admin, Jobs shows `locked_by` and the last runs; Run now starts one |
 | `spoor adr import` or `spoor docs import` says `server busy` or the server answers `503 busy` | more repo pushes or imports ran at once than `SPOOR_PUSH_CONCURRENCY` allows (default 3 per project, `max(it, SPOOR_DB_POOL_MAX - 2)` in all). The CLI waits `Retry-After` and tries again up to 5 times in a row (300 s of waiting at most), then stops with the number of files remaining; run the same command again to resume. Two people importing the same project, or an import plus a busy hook sweep, is the usual cause; raise the variable only with a larger `SPOOR_DB_POOL_MAX` and enough CPU for the embedding model. An import from a checkout that is still running keeps `.spoor/import.lock`: one import per checkout |
-| imported ADRs or docs are found by words but not by meaning yet | imports store items at once and embed later (`Spoor-Defer-Embedding`, also any `adr/import` of more than 10 files); the `embed-pending` job fills them, 16 chunks per batch with the local model, every minute. A few hundred files take several minutes. Check Admin, Jobs: it needs `SPOOR_JOBS=on` in at least one container; Run now starts it. Until then the results show `embedding_pending` |
+| imported ADRs or docs are found by words but not by meaning yet | imports store items at once and embed later (`Spoor-Defer-Embedding`, also any `adr/import` of more than 10 files); the `embed-pending` job fills them every minute, in batches it sizes per model (16 with the local model). A few hundred files take several minutes. Check Admin, Jobs: it needs `SPOOR_JOBS=on` in at least one container; Run now starts it. Until then the results show `embedding_pending` |
 | import is rejected `payload_too_large` or `zip_limits` | upload over 50 MB or archive over its caps; export with `history=0` |
 | lost admin password | another instance admin creates a reset invite for you (Admin, Users). If none exists: stop the app and set `users.is_admin` on a user with `psql`, or restore a backup |
+
+**Embeddings stay pending** (0.10, embedding-providers.md §3 and §12). Since 0.10 a failing or slow chunk never blocks
+the chunks behind it: each request has its own timeout and batch size, a failing batch is split to find the chunk at
+fault, and a chunk is charged only when the same model embedded something else in that run. Where to look:
+
+1. Admin, Jobs: `embed-pending`. A run that embedded nothing because the provider failed is `error` with the
+   message `embedding failed: <model tag>: <kind>: <text>`; its stats give `provider_errors`, `failed` (chunks
+   charged), `parked`, `timeouts`, `systemic`, `remaining` and `backoff_tags`. A model that backs off writes one run
+   per attempt, not one per minute. A run that only charged or parked chunks stays `ok`.
+2. The model's health: Admin, Status has one row per enabled model (state, pending, due and parked chunks, the
+   error kind and "backing off until …"), and Admin, Embedding shows the same per model with the last error. From SQL:
+   `SELECT tag, last_error_kind, last_error_level, last_error, consecutive_failures, backoff_until, batch_size,
+   last_ok_at FROM embedding_model_health;`
+3. The chunks that failed: Admin, Embedding, Failures lists them per model and project with the error text. **Retry
+   selected** or **Retry all of <model>** starts them over at once and clears the model's backoff
+   (`POST /api/v1/embedding/retry`). From SQL: `SELECT model, embed_attempts, embed_next_at, embed_error FROM chunks WHERE embedding IS
+   NULL AND embed_attempts > 0 ORDER BY embed_attempts DESC LIMIT 20;` A parked chunk has `embed_next_at =
+   'infinity'` (8 charged failures, or at once an input over the model's window). Its item is still found by
+   words. Retry on the Failures tab is the way to try parked and waiting chunks again; without the web UI:
+   `UPDATE chunks SET embed_attempts = 0, embed_next_at = '-infinity', embed_error = NULL WHERE embedding IS NULL AND
+   model = '<tag>';` (this leaves the model's backoff in place, which Retry also clears).
+
+| kind | what to do |
+|---|---|
+| `unreachable` | the URL as seen from inside the container (`http://ollama:11434` or `http://host.docker.internal:11434`, not `localhost`); every model of the provider backs off, 1 minute doubling to 30 |
+| `not_found` | the model is not on the Ollama server. With auto-pull on, Spoor pulls it (at most once an hour; watch the pull on the Embedding page or `SELECT model, reason, status, status_text, error FROM ollama_pulls ORDER BY created_at DESC LIMIT 5;`). A `not_found: pull failed: …` is the pull's own error (a misspelt name, no disk space, no network on the Ollama host). With auto-pull off or stopped: `ollama pull <model>` there, or "Pull again" |
+| `model_changed` | the Ollama server now has other weights under the model's name (section 7, "Model digests"); embedding of that tag is stopped until an admin accepts the new weights or moves the projects to a new variant |
+| `auth` | the key is wrong or lacks the permission |
+| `dims_mismatch` | the model's vectors have another width than the configured dims (`SPOOR_OLLAMA_EMBED_DIMS`); the message gives both |
+| `rate_limited` | wait; the model backs off for at least the provider's `Retry-After` and the batch size halves |
+| `timeout` | usually nothing: the batch size halves after each timeout and grows again after fast answers; the first request after 10 idle minutes gets the longer cold timeout (120 s for Ollama). For Ollama on a CPU, set `OLLAMA_KEEP_ALIVE` so the model stays loaded |
+| `bad_input` with level `systemic` | every request failed, nothing was embedded and the probe text failed too, so no chunk was charged: the request does not suit the server (a model or option it refuses); fix the configuration |
+| `too_long` on a chunk | the input exceeds the model's window: the chunk is parked at once; choose a model with a larger window |
+| `server`, `bad_response` on a chunk | the provider fails on that input; it waits 2, 4, 8 … minutes between attempts and is parked after 8 |
 
 ## 9. Resources
 

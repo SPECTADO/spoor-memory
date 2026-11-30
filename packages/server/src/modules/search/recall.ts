@@ -47,7 +47,7 @@ export class RecallService {
       includeShared: p.includeShared ?? true,
       includeInactive: false,
       digestEligible: true,
-      minCos: (tag) => p.minCos ?? recallMinCos(tag),
+      minCos: (tag) => p.minCos ?? recallMinCos(tag, this.search.modelRow(tag)),
     })
     const seen = new Set((p.exclude ?? []).map((h) => h.replace(/~$/, '')))
     const lines: string[] = []

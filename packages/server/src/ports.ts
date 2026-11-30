@@ -8,6 +8,7 @@
  * (`FakeEmbeddingProvider`, `StaticEmbeddingRegistry`, `MemoryJobsPort`, `stubPorts`) live in test/ports.ts
  * and never ship. Design: docs/design/search-and-digest.md sections 1 to 5, cleanup-and-jobs.md.
  */
+import type { EmbeddingDefaultsRow } from '@spoor/shared'
 import type { SPACES } from './db/schema.js'
 import type { DbOrTx, Tx } from './lib/db.js'
 
@@ -15,8 +16,34 @@ export type Space = (typeof SPACES)[number]
 
 // ---- embeddings (search-and-digest.md section 2) ------------------------------------------------------
 
+export type ProviderKind =
+  | 'local'
+  | 'openai'
+  | 'voyage'
+  | 'ollama'
+  | 'cloudflare'
+  | 'gemini'
+  | 'openai_compatible'
+
+/** Where chunk text goes: in process, a server the operator runs, or a vendor's cloud (for UI warnings). */
+export type ProviderHostClass = 'builtin' | 'self_hosted' | 'vendor'
+
+export interface EmbedOptions {
+  /** Aborts the provider's requests (the job's signal joined with the per-request timeout). */
+  signal?: AbortSignal
+}
+
+/**
+ * One embedding model on one provider (docs/design/embedding-providers.md section 4.1). Failures are
+ * `ProviderError`s (providers/errors.ts) with a sanitised message.
+ */
 export interface EmbeddingProvider {
-  readonly name: 'local' | 'openai' | 'voyage' | 'ollama'
+  /** The provider id (`local`, `ollama`, `lmstudio`): the tag prefix and `settings.embedding.provider`. */
+  readonly name: string
+  readonly kind: ProviderKind
+  /** Chunk text leaves the process (every kind but `local`). */
+  readonly remote: boolean
+  readonly hostClass: ProviderHostClass
   /** e.g. 'Xenova/multilingual-e5-small' */
   readonly model: string
   /** dtype for local ('q8'), '' for remote */
@@ -26,23 +53,59 @@ export interface EmbeddingProvider {
   readonly tag: string
   /** 512 for e5; the chunker keeps every chunk at most `maxInputTokens - 16`. */
   readonly maxInputTokens: number
+  /** Job batch sizes (section 3.5): the tuner starts at `initial` and never asks for more than `max`. */
+  readonly batch: { readonly initial: number; readonly max: number }
+  /**
+   * The first request after an idle period (the model may need loading) gets
+   * `max(timeoutMs(n), coldTimeoutMs)`.
+   */
+  readonly coldTimeoutMs: number
+  /** The test embed of a new or changed model (section 6.3). */
+  readonly testTimeoutMs: number
+  /** The per-request timeout for `inputs` texts. */
+  timeoutMs(inputs: number): number
   /** Load the model / check the key; the readiness gate of /healthz for the default provider. */
   ready(): Promise<void>
   /** Chunker only. */
   countTokens(text: string): number
   /** L2-normalised. The provider adds any model-specific prefix (`query: `) itself. */
-  embedQuery(text: string): Promise<Float32Array>
-  /** L2-normalised, same order as the input. The provider adds `passage: ` itself. */
-  embedPassages(texts: string[]): Promise<Float32Array[]>
+  embedQuery(text: string, opts?: EmbedOptions): Promise<Float32Array>
+  /**
+   * L2-normalised, same order as the input. The provider adds `passage: ` itself. At most `batch.max` texts
+   * are one request.
+   */
+  embedPassages(texts: string[], opts?: EmbedOptions): Promise<Float32Array[]>
 }
 
-/** Providers built once from env; projects name theirs in `settings.embedding.provider`. */
+/**
+ * The enabled models (embedding-providers.md section 4.1). Projects name theirs in `settings.embedding`
+ * (`provider`, and `model` when pinned); `forSettings` resolves that.
+ */
 export interface EmbeddingRegistry {
+  /**
+   * The id of the config this registry was built from, replaced on every config change; compare with `!==`
+   * (section 6.5, ADR-0069). A registry built from env alone has one fixed id for its lifetime.
+   */
+  readonly generation: string
+  /** The instance default model (new projects, `_shared`). May be unusable (pending), never silently replaced. */
   readonly defaultProvider: EmbeddingProvider
-  byName(name: string): EmbeddingProvider | undefined
-  /** `undefined` for a tag no provider in this image serves (default-model upgrade: FTS-only). */
+  /** The provider's default model (`settings.embedding.provider` without `model`). */
+  byName(providerId: string): EmbeddingProvider | undefined
+  /** `undefined` for a tag no enabled model serves (an old model after a cut-over, a restore: FTS-only). */
   byTag(tag: string): EmbeddingProvider | undefined
+  /** Every enabled model, usable or not. */
   list(): EmbeddingProvider[]
+  /**
+   * The model a project's stored settings name (section 10.3): the pinned `model` when it is an enabled model of
+   * `provider`, else, without `model`, the provider's default model. `undefined` when it is not enabled.
+   */
+  forSettings(stored: unknown): EmbeddingProvider | undefined
+  /**
+   * The model row of a tag, for the measured dedupe and recall defaults (`defaultsKey`, section 6.2): kind,
+   * family, width and prompts decide. Registries without rows (env-only, tests) leave it out; the tag alone then
+   * decides, as in 0.9.1.
+   */
+  modelRow?(tag: string): EmbeddingDefaultsRow | undefined
 }
 
 // ---- search (search-and-digest.md sections 1, 3, 5) ---------------------------------------------------
@@ -175,6 +238,8 @@ export const JOB_NAMES = [
   'resource-sample',
   'backup',
   'exports',
+  'embedding-probe',
+  'ollama-pull',
 ] as const
 export type JobName = (typeof JOB_NAMES)[number]
 

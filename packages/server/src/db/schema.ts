@@ -13,6 +13,9 @@
  *   0011_skills_space.sql       generated: the `skills` space, its shape check, one live skill per name (0.9)
  *   0012_skills_guards.sql      the 0004 guards extended to skills (SPL01, SPL02), reserved `k<n>` slug backfill
  *   0013_live_sessions.sql      generated: live agent sessions (0.9)
+ *   0014_embedding_queue.sql    per-chunk embedding state, pending indexes, dims repair, model health (0.10)
+ *   0015_embedding_providers.sql  provider and model tables, the circular deferrable default-model FK, the
+ *                               built-in `local` rows (0.10)
  * Enum-like columns are `text` + CHECK (as in the design), not Postgres enum types, so adding a value
  * is a one-line migration. The value lists are exported for the services and for zod schemas.
  */
@@ -23,6 +26,7 @@ import {
   check,
   customType,
   date,
+  foreignKey,
   index,
   integer,
   jsonb,
@@ -442,12 +446,18 @@ export const chunks = pgTable(
     dims: smallint().notNull(),
     embedding: vectorAny(), // untyped vector; NULL = pending embedding
     tsv: tsvector().generatedAlwaysAs(sql`to_tsvector('simple', spoor_unaccent(text))`),
+    // embedding queue state (ADR-0075), meaningful only while `embedding IS NULL`:
+    embedAttempts: smallint().notNull().default(0), // blamed input-level failures so far
+    embedNextAt: tstz().notNull().default(sql`'-infinity'`), // not tried before; 'infinity' = parked
+    embedError: text(), // sanitised error of the last failure, at most 300 chars (capped in code, no CHECK)
   },
   (t) => [
     unique('chunks_item_model_ordinal_uq').on(t.itemId, t.model, t.ordinal),
     index('chunks_tsv_gin').using('gin', t.tsv),
     index('chunks_scope_idx').on(t.projectId, t.model, t.space),
-    index('chunks_pending_idx').on(t.model).where(sql`embedding IS NULL`),
+    // the order embed-pending reads in; parked rows ('infinity') sort to the end and are never read
+    index('chunks_pending_idx').on(t.model, t.embedNextAt, t.id).where(sql`embedding IS NULL`),
+    index('chunks_pending_project_idx').on(t.projectId, t.model).where(sql`embedding IS NULL`),
     check('chunks_ordinal_check', raw('ordinal >= 0')),
     check('chunks_dims_check', raw('dims BETWEEN 1 AND 2000')),
     check('chunks_embedding_dims_check', raw('embedding IS NULL OR vector_dims(embedding) = dims')),
@@ -759,6 +769,223 @@ export const liveSessions = pgTable(
   ],
 )
 
+// ---- 0.10 embedding queue (ADR-0075) ----------------------------------------------------------------
+
+export const EMBED_ERROR_LEVELS = ['provider', 'model', 'systemic', 'chunk'] as const
+
+/**
+ * Health per model tag (docs/design/embedding-providers.md section 3.3): the last success and failure, the
+ * model backoff and the tuner's current batch size. Written by embed-pending and by inline calls. Ephemeral:
+ * shared by every project on the tag, excluded from dumps, rebuilt by the next requests.
+ */
+export const embeddingModelHealth = pgTable(
+  'embedding_model_health',
+  {
+    tag: text().primaryKey(),
+    lastOkAt: tstz(),
+    lastErrorAt: tstz(),
+    lastErrorKind: text(),
+    lastErrorLevel: text({ enum: EMBED_ERROR_LEVELS }),
+    lastError: text(),
+    consecutiveFailures: integer().notNull().default(0),
+    backoffUntil: tstz(),
+    batchSize: smallint(),
+    lastLatencyMs: integer(),
+    updatedAt: tstz().notNull().defaultNow(),
+  },
+  () => [
+    check(
+      'embedding_model_health_last_error_level_check',
+      raw(
+        `last_error_level IS NULL OR last_error_level IN (${EMBED_ERROR_LEVELS.map((v) => `'${v}'`).join(',')})`,
+      ),
+    ),
+    check('embedding_model_health_last_error_check', raw('last_error IS NULL OR length(last_error) <= 300')),
+  ],
+)
+
+// ---- 0.10 embedding providers and models (ADR-0066, ADR-0068, ADR-0070, ADR-0072) ---------------------
+
+/** Mirrors `PROVIDER_KINDS` of @spoor/shared (drizzle-kit loads this file without workspace packages); a test pins it. */
+export const EMBEDDING_PROVIDER_KINDS = [
+  'local',
+  'openai',
+  'voyage',
+  'ollama',
+  'cloudflare',
+  'gemini',
+  'openai_compatible',
+] as const
+/** Mirrors `MODEL_ORIGINS`, `PULL_REASONS` and `PULL_STATUSES` of @spoor/shared. */
+export const EMBEDDING_MODEL_ORIGINS = ['builtin', 'env', 'admin'] as const
+export const OLLAMA_PULL_REASONS = ['startup', 'probe', 'enable', 'manual', 'not_found'] as const
+export const OLLAMA_PULL_STATUSES = ['queued', 'running', 'done', 'failed'] as const
+/** The source of `EMBEDDING_TAG_RE` of @spoor/shared, the CHECK of `embedding_models.tag`; a test pins it. */
+export const EMBEDDING_TAG_RE_SOURCE = '^[A-Za-z0-9:/@._-]+$'
+
+/**
+ * Configured embedding providers (embedding-providers.md section 5, ADR-0066). `config` holds the non-secret
+ * fields only (section 7.1); `secret_enc` the sealed secret (`v1.<kid>.<iv>.<ct>`, ADR-0067), never plain text.
+ * The four 0.9.1 ids are reserved for their own kind. `default_model_id` references `embedding_models` with a
+ * deferrable FK that only the migration's SQL can express (Drizzle has no DEFERRABLE): it is declared there.
+ */
+export const embeddingProviders = pgTable(
+  'embedding_providers',
+  {
+    id: text().primaryKey(),
+    kind: text({ enum: EMBEDDING_PROVIDER_KINDS }).notNull(),
+    label: text().notNull().default(''),
+    enabled: boolean().notNull().default(true),
+    config: jsonb().$type<Record<string, unknown>>().notNull().default({}),
+    secretEnc: text(),
+    secretUpdatedAt: tstz(),
+    defaultModelId: uuid(),
+    createdAt: tstz().notNull().defaultNow(),
+    updatedAt: tstz().notNull().defaultNow(),
+    /** The last request-relevant change (§6.4): what auto-pull's "3 failures in a row" stop counts from. */
+    configChangedAt: tstz().notNull().defaultNow(),
+    updatedBy: uuid().references(() => users.id, { onDelete: 'set null' }),
+  },
+  (t) => [
+    unique('embedding_providers_id_kind_uq').on(t.id, t.kind),
+    check('embedding_providers_id_check', raw("id ~ '^[a-z][a-z0-9-]{0,31}$'")),
+    check('embedding_providers_kind_check', inList('kind', EMBEDDING_PROVIDER_KINDS)),
+    check('embedding_providers_label_check', raw('length(label) <= 80')),
+    check(
+      'embedding_providers_secret_enc_check',
+      raw(
+        "secret_enc IS NULL OR secret_enc ~ '^v1\\.[A-Za-z0-9_-]{11}\\.[A-Za-z0-9_-]{16}\\.[A-Za-z0-9_-]+$'",
+      ),
+    ),
+    check(
+      'embedding_providers_reserved_ids',
+      raw("id NOT IN ('local','openai','voyage','ollama') OR kind = id"),
+    ),
+  ],
+)
+
+/**
+ * Models enabled on a provider (section 6.3, ADR-0068). The identity (tag, model, variant, dims, family, prompts,
+ * options) never changes after insert; only `label` and `enabled` do. `kind` is denormalised from the provider
+ * (composite FK) for the per-kind model-name CHECKs. No FK from `projects.embedding_model` or `chunks.model`: a
+ * tag may exist in data without a configured model (FTS-only).
+ */
+export const embeddingModels = pgTable(
+  'embedding_models',
+  {
+    id: id(),
+    providerId: text().notNull(),
+    kind: text().notNull(),
+    tag: text().notNull().unique('embedding_models_tag_key'),
+    model: text().notNull(),
+    variant: text().notNull().default(''),
+    dims: smallint().notNull(),
+    family: text(),
+    catalogKey: text(),
+    label: text().notNull().default(''),
+    maxInputTokens: integer().notNull(),
+    queryPrefix: text().notNull().default(''),
+    passagePrefix: text().notNull().default(''),
+    options: jsonb().$type<Record<string, unknown>>().notNull().default({}),
+    ollamaDigest: text(),
+    origin: text({ enum: EMBEDDING_MODEL_ORIGINS }).notNull().default('admin'),
+    enabled: boolean().notNull().default(true),
+    createdAt: tstz().notNull().defaultNow(),
+    updatedAt: tstz().notNull().defaultNow(),
+    updatedBy: uuid().references(() => users.id, { onDelete: 'set null' }),
+  },
+  (t) => [
+    foreignKey({
+      name: 'embedding_models_provider_fk',
+      columns: [t.providerId, t.kind],
+      foreignColumns: [embeddingProviders.id, embeddingProviders.kind],
+    }).onDelete('restrict'),
+    index('embedding_models_provider_idx').on(t.providerId),
+    check('embedding_models_tag_check', raw(`tag ~ '${EMBEDDING_TAG_RE_SOURCE}' AND length(tag) <= 200`)),
+    // no `@` (it starts the variant), except Cloudflare's own `@cf/` prefix (its CHECK below allows no other)
+    check(
+      'embedding_models_model_check',
+      raw("length(model) BETWEEN 1 AND 160 AND (position('@' IN model) = 0 OR kind = 'cloudflare')"),
+    ),
+    check('embedding_models_variant_check', raw("variant ~ '^([a-z0-9._-]{1,32})?$'")),
+    check('embedding_models_dims_check', raw('dims BETWEEN 1 AND 2000')),
+    check('embedding_models_label_check', raw('length(label) <= 80')),
+    check('embedding_models_max_input_tokens_check', raw('max_input_tokens BETWEEN 64 AND 131072')),
+    check('embedding_models_query_prefix_check', raw('length(query_prefix) <= 200')),
+    check('embedding_models_passage_prefix_check', raw('length(passage_prefix) <= 200')),
+    check(
+      'embedding_models_ollama_digest_check',
+      raw("ollama_digest IS NULL OR ollama_digest ~ '^(sha256:)?[0-9a-f]{12,64}$'"),
+    ),
+    check('embedding_models_origin_check', inList('origin', EMBEDDING_MODEL_ORIGINS)),
+    check(
+      'embedding_models_cloudflare_model',
+      raw(
+        "kind <> 'cloudflare' OR (model ~ '^@cf/[a-z0-9-]+/[A-Za-z0-9._-]+$' AND model !~ '(^|/)\\.\\.(/|$)')",
+      ),
+    ),
+    check('embedding_models_gemini_model', raw("kind <> 'gemini' OR model ~ '^[a-z0-9][a-z0-9.-]{0,79}$'")),
+  ],
+)
+
+/**
+ * The last probe of a provider (Ollama: version, tags, ps; others: the last "Test connection"). Ephemeral:
+ * excluded from dumps (section 13).
+ */
+export const embeddingProviderStatus = pgTable(
+  'embedding_provider_status',
+  {
+    providerId: text()
+      .primaryKey()
+      .references(() => embeddingProviders.id, { onDelete: 'cascade' }),
+    checkedAt: tstz().notNull(),
+    reachable: boolean().notNull(),
+    version: text(),
+    models: jsonb().$type<unknown[]>().notNull().default([]),
+    loaded: jsonb().$type<unknown[]>().notNull().default([]),
+    error: text(),
+  },
+  () => [
+    check('embedding_provider_status_version_check', raw('version IS NULL OR length(version) <= 40')),
+    check('embedding_provider_status_error_check', raw('error IS NULL OR length(error) <= 300')),
+  ],
+)
+
+/**
+ * Ollama pulls (section 8.2, ADR-0070). At most one open (queued or running) pull per provider and model;
+ * `holder` and `progress_at` are the runner's heartbeat (stale after 2 minutes). Ephemeral: excluded from dumps.
+ */
+export const ollamaPulls = pgTable(
+  'ollama_pulls',
+  {
+    id: id(),
+    providerId: text()
+      .notNull()
+      .references(() => embeddingProviders.id, { onDelete: 'cascade' }),
+    model: text().notNull(),
+    reason: text({ enum: OLLAMA_PULL_REASONS }).notNull(),
+    status: text({ enum: OLLAMA_PULL_STATUSES }).notNull().default('queued'),
+    statusText: text(),
+    total: bigint({ mode: 'number' }),
+    completed: bigint({ mode: 'number' }),
+    error: text(),
+    holder: text(),
+    progressAt: tstz(),
+    requestedBy: uuid().references(() => users.id, { onDelete: 'set null' }),
+    createdAt: tstz().notNull().defaultNow(),
+    startedAt: tstz(),
+    finishedAt: tstz(),
+  },
+  (t) => [
+    uniqueIndex('ollama_pulls_open_idx').on(t.providerId, t.model).where(sql`status IN ('queued','running')`),
+    index('ollama_pulls_created_idx').on(t.createdAt.desc()),
+    check('ollama_pulls_reason_check', inList('reason', OLLAMA_PULL_REASONS)),
+    check('ollama_pulls_status_check', inList('status', OLLAMA_PULL_STATUSES)),
+    check('ollama_pulls_status_text_check', raw('status_text IS NULL OR length(status_text) <= 120')),
+    check('ollama_pulls_error_check', raw('error IS NULL OR length(error) <= 300')),
+  ],
+)
+
 export const TABLES = {
   users,
   sessions,
@@ -780,4 +1007,9 @@ export const TABLES = {
   instanceSettings,
   exportTasks,
   liveSessions,
+  embeddingModelHealth,
+  embeddingProviders,
+  embeddingModels,
+  embeddingProviderStatus,
+  ollamaPulls,
 } as const

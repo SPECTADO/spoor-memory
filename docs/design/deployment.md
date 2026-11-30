@@ -150,7 +150,7 @@ services:
       SPOOR_ADMIN_PASSWORD: ${SPOOR_ADMIN_PASSWORD:?set SPOOR_ADMIN_PASSWORD in .env}
       SPOOR_ADMIN_NAME: ${SPOOR_ADMIN_NAME:-Admin}
       LOG_LEVEL: ${LOG_LEVEL:-info}
-      SPOOR_EMBEDDING_DEFAULT: ${SPOOR_EMBEDDING_DEFAULT:-local}
+      SPOOR_EMBEDDING_DEFAULT: ${SPOOR_EMBEDDING_DEFAULT:-}   # empty: the admin UI decides, else local
       SPOOR_EMBED_THREADS: ${SPOOR_EMBED_THREADS:-2}
       SPOOR_OPENAI_API_KEY: ${SPOOR_OPENAI_API_KEY:-}
       SPOOR_OPENAI_EMBED_MODEL: ${SPOOR_OPENAI_EMBED_MODEL:-}
@@ -161,10 +161,15 @@ services:
       SPOOR_OLLAMA_URL: ${SPOOR_OLLAMA_URL:-}
       SPOOR_OLLAMA_EMBED_MODEL: ${SPOOR_OLLAMA_EMBED_MODEL:-}
       SPOOR_OLLAMA_EMBED_DIMS: ${SPOOR_OLLAMA_EMBED_DIMS:-}
+      SPOOR_OLLAMA_AUTO_PULL: ${SPOOR_OLLAMA_AUTO_PULL:-}
       SPOOR_TRUST_PROXY: ${SPOOR_TRUST_PROXY:-}
       SPOOR_BACKUP_DIR: ${SPOOR_BACKUP_DIR:-/var/lib/spoor/backups}   # backups (ADR-0038)
       SPOOR_PG_BIN_DIR: ${SPOOR_PG_BIN_DIR:-/usr/lib/postgresql/17/bin}
       SPOOR_UPDATER_SECRET: ${SPOOR_UPDATER_SECRET:-}   # one-click update: empty = off; the same value reaches the updater
+      SPOOR_SECRETS_KEY: ${SPOOR_SECRETS_KEY:-}         # encrypts provider keys stored in the DB (ADR-0067); empty = env keys only
+      SPOOR_SECRETS_KEY_FILE: ${SPOOR_SECRETS_KEY_FILE:-}
+      SPOOR_SECRETS_KEY_PREVIOUS: ${SPOOR_SECRETS_KEY_PREVIOUS:-}   # the key before a rotation (§5)
+      SPOOR_SECRETS_KEY_PREVIOUS_FILE: ${SPOOR_SECRETS_KEY_PREVIOUS_FILE:-}
     networks: [default, updater]
     volumes:
       - spoor-backups:/var/lib/spoor/backups   # or a bind mount writable by uid 1000
@@ -433,7 +438,7 @@ If steps 3 to 7 fail the process logs the error and exits non-zero; Docker resta
 
 ## 5. Environment variables
 
-`<NAME>_FILE` is accepted for every secret (`DATABASE_URL`, `DATABASE_MIGRATE_URL`, `SPOOR_ADMIN_PASSWORD`, `SPOOR_OPENAI_API_KEY`, `SPOOR_VOYAGE_API_KEY`, `SPOOR_UPDATER_SECRET`): the value is read
+`<NAME>_FILE` is accepted for every secret (`DATABASE_URL`, `DATABASE_MIGRATE_URL`, `SPOOR_ADMIN_PASSWORD`, `SPOOR_OPENAI_API_KEY`, `SPOOR_VOYAGE_API_KEY`, `SPOOR_UPDATER_SECRET`, `SPOOR_SECRETS_KEY`, `SPOOR_SECRETS_KEY_PREVIOUS`): the value is read
 from that path (Docker secrets, `/run/secrets/...`), trailing newline trimmed; setting both is an error. `.env.example` lists all variables below
 with placeholders and comments; `.env` is gitignored.
 
@@ -453,7 +458,7 @@ with placeholders and comments; `.env` is gitignored.
 | `SPOOR_JOBS` | `on` | `off` disables the in-process scheduler (tests, one-off maintenance) |
 | `SPOOR_WEB_DIR` | image: `/app/web` (Dockerfile `ENV`); otherwise `packages/web/dist` (resolved from the server package) | Directory of the built SPA |
 | `SPOOR_MIGRATIONS_DIR` | image: `/app/drizzle` (Dockerfile `ENV`); otherwise the server package's `drizzle/` folder | Drizzle migrations folder |
-| `SPOOR_EMBEDDING_DEFAULT` | `local` | Provider new projects start with: `local`, `openai`, `voyage` or `ollama` (`openai` and `voyage` need their key, `ollama` its URL) |
+| `SPOOR_EMBEDDING_DEFAULT` | unset (the admin UI decides, else `local`) | Provider whose default model new projects and `_shared` start with: `local`, `openai`, `voyage`, `ollama` (`openai` and `voyage` need their key, `ollama` its URL) or any provider id (`^[a-z][a-z0-9-]{0,31}$`). Set = the instance default is locked in the admin UI. An id configured neither by env nor in the database is a startup error; a configured provider whose model cannot embed yet is not (embedding-providers.md §7.2) |
 | `SPOOR_MODEL_DIR` | `/opt/spoor/models` | Directory with the baked local model; loaded offline |
 | `SPOOR_EMBED_THREADS` | `2` | ONNX intra-op threads of the local model (use at most the CPUs given to the container) |
 | `SPOOR_OPENAI_API_KEY` | unset | Enables the `openai` provider. Item text then leaves the instance |
@@ -465,14 +470,32 @@ with placeholders and comments; `.env` is gitignored.
 | `SPOOR_OLLAMA_URL` | unset | Base URL of an Ollama server (`http://ollama:11434`); enables the `ollama` provider (ADR-0026). Item text is sent to that host |
 | `SPOOR_OLLAMA_EMBED_MODEL` | `embeddinggemma` | Ollama model name, pulled on that server beforehand. Letters, digits and `: / @ . _ -` |
 | `SPOOR_OLLAMA_EMBED_DIMS` | `768` | The model's vector width; a response of another width is refused |
+| `SPOOR_OLLAMA_AUTO_PULL` | unset | `true` or `false`: locks the `ollama` provider's auto-pull (ADR-0070); unset = the admin UI decides (default on, off when a bearer key is set) |
 | `SPOOR_UPDATE_CHECK` | `on` | The update check: the only outbound call the server makes on its own (a plain GET of `SPOOR_UPDATE_URL`, no identifying data, 3 s timeout, cached 6 h, 1 h after a failure). `off` = no call and no notice. [operations.md](../operations.md) "Update check" |
 | `SPOOR_UPDATE_URL` | `https://raw.githubusercontent.com/SPECTADO/spoor-memory/main/deploy/latest-release.json` | The release file the check reads (http or https); a mirror for hosts that cannot reach GitHub |
 | `SPOOR_TRUST_PROXY` | unset (off) | Reverse proxies whose `X-Forwarded-For` is believed, for the requester IP the device approval page shows (the only use). Comma-separated keywords `loopback` (127.0.0.0/8, ::1) and `private` (10/8, 172.16/12, 192.168/16, fc00::/7), addresses and CIDR ranges, e.g. `private` for the compose `caddy` profile. When the TCP peer is trusted, the address is the right-most `X-Forwarded-For` hop that is not a trusted proxy (hops a client prepends do not count). Off, `off` or `false`: the TCP peer, forwarded headers ignored. Only list proxies that set or append `X-Forwarded-For` themselves; an invalid entry stops startup |
 | `SPOOR_BACKUP_DIR` | unset; compose: `/var/lib/spoor/backups` (named volume `spoor-backups`) | Backup directory (ADR-0038): `backups/<id>/`, `exports/`, `.tmp/`. Unset = backups unavailable (the app still runs). Absolute path; a bind mount must be writable by uid 1000 |
 | `SPOOR_PG_BIN_DIR` | unset (PATH); image: `/usr/lib/postgresql/17/bin` | Directory of pg_dump, pg_restore and psql. Missing tools, or tools older (major) than the server, make backups unavailable |
 | `SPOOR_UPDATER_SECRET` | unset | One-click update (§3.1): the bearer secret the app sends the updater, 32 to 512 characters (shorter is a configuration error). Unset = the feature is off and no call is ever made |
+| `SPOOR_SECRETS_KEY` | unset | Encrypts the provider API keys instance admins store in the database (AES-256-GCM, ADR-0067; [embedding-providers.md](embedding-providers.md) §9). A random key that decodes as base64, base64url or hex to **at least 32 bytes**: `openssl rand -base64 32`. Anything else (a passphrase, a short string) stops startup, because HKDF does not stretch passwords. Unset = provider keys can only come from env; providers without a key keep working. Startup logs one line `secrets key` with `secrets_key_set`, the non-secret `key_id` and `previous_key_set`; the key itself is never logged, returned or stored |
+| `SPOOR_SECRETS_KEY_PREVIOUS` | unset | The key before the last rotation, same format: still read, so keys stored under it keep working until an instance admin presses "Re-encrypt" (operations.md, "Secrets key"). Also how a backup made under an older key is read after a restore. A configuration error when set without `SPOOR_SECRETS_KEY` or equal to it (also in another encoding) |
 | `SPOOR_UPDATER_URL` | `http://updater:8765` | Where the updater listens (http or https). Not passed through by `docker-compose.yml` |
 | `NODE_ENV` | `production` in the image | Set by the image; do not change |
+
+**Secrets-file mount.** To keep the secrets key out of `.env` and `docker inspect`, put it in a file readable by uid
+1000 and mount it, then point the `_FILE` variable at it (leave `SPOOR_SECRETS_KEY` empty: setting both is an error):
+
+```yaml
+# docker-compose.override.yml
+services:
+  app:
+    environment:
+      SPOOR_SECRETS_KEY_FILE: /run/secrets/spoor_secrets_key
+    secrets: [spoor_secrets_key]
+secrets:
+  spoor_secrets_key:
+    file: ./secrets/spoor_secrets_key   # openssl rand -base64 32 > ./secrets/spoor_secrets_key
+```
 
 Read by the `updater` service only (its own parser, not `config.ts`): `SPOOR_UPDATER_SECRET` or
 `SPOOR_UPDATER_SECRET_FILE` (required, at least 32 characters; it exits 1 with a clear message otherwise),

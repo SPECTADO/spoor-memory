@@ -2,7 +2,11 @@
  * The composition root: the one place where the real cross-module implementations are bound to the ports of
  * src/ports.ts, plus the startup steps 3 to 8 and the graceful shutdown of deployment.md section 4.
  *
- *   embeddings  = the search module's provider registry (local e5 always, OpenAI / Voyage when keyed, Ollama when its URL is set)
+ *   embeddings  = the search module's DynamicEmbeddingRegistry (ADR-0069): the configured providers and models from
+ *                 the database with the raw-env overlay (ADR-0066), reloaded when the generation id changes
+ *   secrets     = the provider secrets box (lib/secrets.ts, ADR-0067) under SPOOR_SECRETS_KEY / _PREVIOUS
+ *   ollama      = the search module's OllamaManager (ADR-0070): probes, pulls, digests; the `embedding-probe` and
+ *                 `ollama-pull` jobs and embed-pending's `not_found` hook
  *   jobs        = the jobs module's scheduler (JobsPort: `enqueue` is a nudge)
  *   search      = the search module's SearchService (SearchPort: prepare / index chunks, dedupe)
  *   updates     = the status module's update check (UpdatePort: the newest release, cached; off with SPOOR_UPDATE_CHECK=off)
@@ -15,13 +19,30 @@
 import { sql } from 'drizzle-orm'
 import type { Logger } from 'pino'
 import type { Config } from './config.js'
-import { SchemaNewerError } from './db/migrate.js'
+import { SchemaNewerError, StartupError } from './db/migrate.js'
 import type { Db } from './lib/db.js'
 import type { ServerDeps } from './lib/deps.js'
+import { createSecrets, type Secrets } from './lib/secrets.js'
 import { bootstrapAdmin } from './modules/auth/index.js'
-import { createScheduler, registerJobs, type Scheduler, type SchedulerOptions } from './modules/jobs/index.js'
+import {
+  createScheduler,
+  embeddingProbeJob,
+  ollamaPullJob,
+  registerJobs,
+  type Scheduler,
+  type SchedulerOptions,
+} from './modules/jobs/index.js'
 import { ensureSharedProject } from './modules/projects/index.js'
-import { createEmbeddingRegistry, createSearchModule, type SearchModule } from './modules/search/index.js'
+import {
+  bumpEmbeddingGeneration,
+  createSearchModule,
+  DynamicEmbeddingRegistry,
+  isDynamicRegistry,
+  OllamaManager,
+  type OllamaManagerOptions,
+  type SearchModule,
+  seedEmbeddingConfig,
+} from './modules/search/index.js'
 import { createUpdateChecker } from './modules/status/index.js'
 import { createUpdaterClient } from './modules/update/index.js'
 import {
@@ -46,10 +67,17 @@ export interface Runtime {
   ports: Ports
   scheduler: Scheduler
   search: SearchModule
+  /** The provider secrets box (ADR-0067): one per process, shared by the registry and the config service. */
+  secrets: Secrets
+  /** The Ollama manager (ADR-0070); the embedding routes call it for probes, pulls and accept-digest. */
+  ollama: OllamaManager
 }
 
 export interface RuntimeOptions {
-  /** Defaults to the providers configured by env (`createEmbeddingRegistry`). Tests pass fakes. */
+  /**
+   * Defaults to the `DynamicEmbeddingRegistry` over the database and env (ADR-0069). Tests pass a static fake, or a
+   * dynamic registry with a fake fetch.
+   */
   embeddings?: EmbeddingRegistry
   /** Scheduler overrides (tests: instance id, fake timers / clock). */
   scheduler?: Partial<Omit<SchedulerOptions, 'db' | 'store' | 'logger' | 'jobs'>>
@@ -57,11 +85,20 @@ export interface RuntimeOptions {
   updates?: UpdatePort
   /** Defaults to the updater client configured by env (`SPOOR_UPDATER_SECRET`, `SPOOR_UPDATER_URL`). */
   updater?: UpdaterPort
+  /** Ollama manager overrides (tests: fetch, lookup, shorter timings). */
+  ollama?: Partial<Pick<OllamaManagerOptions, 'fetch' | 'lookup' | 'timings'>>
 }
 
 /** Build the ports and the modules that implement them, sharing one SearchService and one scheduler. */
 export function createRuntime(base: RuntimeBase, opts: RuntimeOptions = {}): Runtime {
-  const embeddings = opts.embeddings ?? createEmbeddingRegistry(base.config)
+  const secrets = createSecrets({
+    current: base.config.SPOOR_SECRETS_KEY,
+    previous: base.config.SPOOR_SECRETS_KEY_PREVIOUS,
+  })
+  // until startup reloads it from the database, the registry serves the env-only snapshot (0.9.1's providers)
+  const embeddings =
+    opts.embeddings ??
+    new DynamicEmbeddingRegistry({ db: base.db, config: base.config, secrets, logger: base.logger })
   const scheduler = createScheduler(base, opts.scheduler)
   // `search` is replaced below: the SearchService reads `deps.ports` lazily, so it may see itself there
   const updates =
@@ -81,7 +118,23 @@ export function createRuntime(base: RuntimeBase, opts: RuntimeOptions = {}): Run
   const search = createSearchModule(deps)
   ports.search = search.search
   registerJobs(scheduler, { searchJobs: search.jobs })
-  return { deps, ports, scheduler, search }
+  const ollama = new OllamaManager({
+    db: base.db,
+    logger: base.logger.child({ module: 'ollama' }),
+    registry: embeddings,
+    secrets,
+    health: search.search.health,
+    jobs: scheduler,
+    holder: scheduler.instanceId,
+    ...opts.ollama,
+  })
+  scheduler.register(embeddingProbeJob((ctx) => ollama.probeJob(ctx)))
+  scheduler.register(ollamaPullJob((ctx) => ollama.runPulls(ctx)))
+  // a 404 from an Ollama model in embed-pending queues an automatic pull (section 8.2)
+  search.queue.onNotFound = (p) => {
+    if (p.kind === 'ollama') ollama.onNotFound(p.name, p.model)
+  }
+  return { deps, ports, scheduler, search, secrets, ollama }
 }
 
 export interface StartupOptions {
@@ -113,6 +166,8 @@ export async function startup(rt: Runtime, state: ReadyState, opts: StartupOptio
   }
   state.migrations = 'ok'
   const parts = startupParts(rt)
+  // the embedding config: env rows seeded, then the registry built from the tables (section 6.5 startup order)
+  await loadEmbeddingConfig(parts)
   await seedBaseRows(parts)
   // step 7: the default provider is the readiness gate; projects on another tag get an embedding_target
   state.embedding = 'loading'
@@ -128,8 +183,12 @@ export async function startup(rt: Runtime, state: ReadyState, opts: StartupOptio
   await syncTargets(parts)
   // step 8
   await rt.scheduler.start()
+  // every process compares the embedding generation id every 15 s (ADR-0069)
+  if (isDynamicRegistry(rt.ports.embeddings)) rt.ports.embeddings.start()
   state.ready = true
   logger.info('ready')
+  // background work that must not delay readiness (the Ollama startup probe and its pulls, ADR-0070)
+  backgroundStartup(rt)
   // the first update check runs in the background, so /admin/status has an answer soon (no-op when off)
   rt.ports.updates.current()
 }
@@ -151,10 +210,40 @@ const startupParts = (rt: Runtime): StartupParts => ({
   syncEmbeddingTargets: () => rt.search.jobs.syncEmbeddingTargets(),
 })
 
+/**
+ * After the migrations, before `_shared` (which needs the default model): seed the env rows and build the
+ * registry from the tables (embedding-providers.md sections 6.5 and 7.3). The seed never fails startup; a reload
+ * that cannot read the tables does (index.ts retries). `SPOOR_EMBEDDING_DEFAULT` naming a provider that is not
+ * configured at all is a StartupError (not retried). A static registry (tests) skips all of this.
+ */
+async function loadEmbeddingConfig(p: StartupParts, opts: { freshGeneration?: boolean } = {}): Promise<void> {
+  const registry = p.embeddings
+  if (!isDynamicRegistry(registry)) return
+  await seedEmbeddingConfig(p.db, registry.env, p.logger)
+  // after a full restore: the restored id may be one another process last read for another config
+  if (opts.freshGeneration) await bumpEmbeddingGeneration(p.db)
+  await registry.reload()
+  const missing = registry.missingEnvDefault()
+  if (missing) throw new StartupError(missing)
+  p.logger.info(
+    { default: registry.defaultProvider.tag, models: registry.list().length },
+    'embedding config loaded',
+  )
+}
+
+/**
+ * The Ollama startup probe and its pulls run here, in the background after the scheduler starts, so a slow or
+ * absent Ollama never delays readiness (ADR-0070). It never throws; the `embedding-probe` job retries every
+ * 5 minutes, so an Ollama that comes up after Spoor is handled too.
+ */
+function backgroundStartup(rt: Runtime): void {
+  void rt.ollama.startupProbe()
+}
+
 /** Steps 5 and 6: the `_shared` row, the job_locks rows, the bootstrap admin. */
 async function seedBaseRows(p: StartupParts): Promise<void> {
   // step 5: the `_shared` project row with the default provider's tag, and the job_locks rows
-  const shared = await ensureSharedProject(p.db, p.embeddings.defaultProvider)
+  const shared = await ensureSharedProject(p.db, p.embeddings.defaultProvider, p.embeddings)
   if (shared.created) p.logger.info('shared project created')
   await p.scheduler.seed()
   // step 6: StartupError (missing SPOOR_ADMIN_*) is not retried by index.ts
@@ -173,11 +262,14 @@ async function syncTargets(p: StartupParts): Promise<void> {
 
 /**
  * The startup steps again after a full restore replaced the database (ADR-0039): migrations forward (a dump of
- * an older schema), `_shared`, the job_locks rows, the bootstrap admin, embedding targets. The provider is
+ * an older schema), the embedding config (seed, a fresh generation id, reload), `_shared`, the job_locks rows,
+ * the bootstrap admin, embedding targets. The provider is
  * ready already, `state` stays ready, and the caller starts the scheduler again.
  */
 export async function startupStepsAfterRestore(p: StartupParts, migrate: () => Promise<void>): Promise<void> {
   await migrate()
+  // the restored tables replace the config: seed env rows, a fresh generation id (every process reloads), reload
+  await loadEmbeddingConfig(p, { freshGeneration: true })
   await seedBaseRows(p)
   await syncTargets(p)
 }
@@ -196,6 +288,7 @@ export interface ShutdownOptions {
  * jobs and waits up to 25 s), let background chunk rebuilds finish, then close the pool.
  */
 export async function shutdown(rt: Runtime, opts: ShutdownOptions = {}): Promise<void> {
+  if (isDynamicRegistry(rt.ports.embeddings)) rt.ports.embeddings.stop()
   await Promise.all([opts.closeServer?.(), rt.scheduler.stop()])
   await opts.drain?.()
   await opts.endPool?.()

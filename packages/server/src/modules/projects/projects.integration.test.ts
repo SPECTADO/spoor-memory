@@ -45,7 +45,13 @@ type ProjectBody = {
   kind: string
   role: string
   settings: { cleanup: { stale_days: number; archive_days: number }; embedding: { provider: string } }
-  embedding: { model: string; target: string | null; remaining: number }
+  embedding: {
+    model: string
+    target: string | null
+    remaining: number
+    target_pending: number
+    target_total: number
+  }
 }
 
 describe('POST /api/v1/projects', () => {
@@ -108,10 +114,12 @@ describe('POST /api/v1/projects', () => {
       name: 'X',
       settings: { embedding: { provider: 'openai' } },
     })
-    expect((await json<ProjectBody>(res)).embedding).toEqual({
+    expect((await json<ProjectBody>(res)).embedding).toMatchObject({
       model: openai.tag,
       target: null,
       remaining: 0,
+      target_pending: 0,
+      target_total: 0,
     })
   })
 
@@ -174,6 +182,21 @@ describe('GET /api/v1/projects', () => {
         role: 'viewer',
         counts: { memories: 3, decisions: 1, docs: 1, library: 1, skills: 2 },
         review_total: 2, // one stale + one recently archived
+        embedding: {
+          model: a.embeddingModel,
+          label: a.embeddingModel,
+          provider_label: 'local',
+          target: null,
+          target_label: null,
+          remaining: null,
+          target_pending: 0,
+          target_total: 0,
+          pending: 0,
+          parked: 0,
+          // the factory's default model is not one of this test's registry: it cannot embed here
+          error: true,
+          pinned: false,
+        },
       },
     ])
     const all = await json<{ items: { slug: string; role: string }[] }>(await ia.get('/api/v1/projects'))
@@ -254,13 +277,25 @@ describe('PATCH /api/v1/projects/:slug', () => {
     await createItem(db(), { projectId: created.id })
     const res = await ia.patch('/api/v1/projects/acme', { settings: { embedding: { provider: 'openai' } } })
     const body = await json<ProjectBody>(res)
-    expect(body.embedding).toEqual({ model: created.embedding.model, target: openai.tag, remaining: 1 })
+    expect(body.embedding).toMatchObject({
+      model: created.embedding.model,
+      target: openai.tag,
+      remaining: 1,
+      target_pending: 0,
+      target_total: 0,
+    })
     expect(body.settings.embedding.provider).toBe('openai')
     expect(jobs.enqueued).toEqual([{ name: 'reembed', projectId: created.id }])
     const back = await json<ProjectBody>(
       await ia.patch('/api/v1/projects/acme', { settings: { embedding: { provider: 'local' } } }),
     )
-    expect(back.embedding).toEqual({ model: created.embedding.model, target: null, remaining: 0 })
+    expect(back.embedding).toMatchObject({
+      model: created.embedding.model,
+      target: null,
+      remaining: 0,
+      target_pending: 0,
+      target_total: 0,
+    })
     expect(jobs.enqueued).toHaveLength(1)
     const missing = await ia.patch('/api/v1/projects/acme', {
       settings: { embedding: { provider: 'voyage' } },
@@ -330,5 +365,120 @@ describe('ensureSharedProject (startup step 5)', () => {
       embeddingModel: provider.tag,
       settings: { embedding: { provider: 'openai' } },
     })
+  })
+})
+
+describe('embedding fields of the project list and of one project (embedding-providers.md section 10.2)', () => {
+  /** `n` chunks of `tag` for a new item: `state` pending (due), parked (`'infinity'`) or embedded. */
+  async function chunks(projectId: string, tag: string, n: number, state: 'pending' | 'parked' | 'done') {
+    const item = await createItem(db(), { projectId })
+    const dims = Number(tag.split('/').at(-1))
+    const vector = `[${new Array(dims).fill(0.1).join(',')}]`
+    for (let i = 0; i < n; i++) {
+      await db().execute(sql`
+        INSERT INTO chunks (item_id, project_id, space, ordinal, item_revision, text, model, dims, embed_attempts,
+                            embed_next_at, embedding)
+        VALUES (${item.id}, ${projectId}, 'memories', ${i}, 1, 'chunk text', ${tag}, ${dims},
+                ${state === 'parked' ? 8 : 0}, ${state === 'parked' ? 'infinity' : '-infinity'},
+                ${state === 'done' ? vector : null}::vector)`)
+    }
+  }
+
+  it('the list counts pending, parked and target chunks per project; a failing model sets error', async () => {
+    const { ia, fake, openai } = await setup()
+    const a = await createProject(db(), { slug: 'alpha', embeddingModel: fake.tag })
+    const b = await createProject(db(), { slug: 'beta', embeddingModel: fake.tag })
+    await db().update(projects).set({ embeddingTarget: openai.tag }).where(eq(projects.id, b.id))
+    await chunks(a.id, fake.tag, 3, 'pending')
+    await chunks(a.id, fake.tag, 2, 'parked')
+    await chunks(a.id, 'local:other/4', 4, 'pending') // a model the project does not use: not counted
+    await chunks(b.id, openai.tag, 2, 'done')
+    await chunks(b.id, openai.tag, 1, 'pending')
+    await chunks(b.id, openai.tag, 1, 'parked')
+    const list = await json<{ items: { slug: string; embedding: Record<string, unknown> }[] }>(
+      await ia.get('/api/v1/projects'),
+    )
+    const by = Object.fromEntries(list.items.map((i) => [i.slug, i.embedding]))
+    expect(by.alpha).toMatchObject({ pending: 3, parked: 2, target: null, target_total: 0, error: false })
+    expect(by.beta).toMatchObject({
+      model: fake.tag,
+      target: openai.tag,
+      target_label: openai.tag,
+      target_pending: 1,
+      target_total: 4,
+      pending: 1,
+      parked: 1,
+      remaining: null,
+      error: false,
+    })
+    // a failure newer than the last success marks the project failing
+    await db().execute(sql`
+      INSERT INTO embedding_model_health (tag, last_error_at, last_error_kind, last_error_level, last_error,
+                                          consecutive_failures)
+      VALUES (${openai.tag}, now(), 'unreachable', 'provider', 'unreachable: connection refused', 2)`)
+    const again = await json<{ items: { slug: string; embedding: { error: boolean } }[] }>(
+      await ia.get('/api/v1/projects'),
+    )
+    expect(again.items.map((i) => [i.slug, i.embedding.error])).toEqual([
+      ['alpha', false],
+      ['beta', true],
+    ])
+
+    // a pinned model shows in the list (the admin projects page marks it)
+    await db()
+      .update(projects)
+      .set({ settings: { embedding: { provider: 'local', model: fake.tag } } })
+      .where(eq(projects.id, a.id))
+    const pinned = await json<{ items: { slug: string; embedding: { pinned: boolean } }[] }>(
+      await ia.get('/api/v1/projects'),
+    )
+    expect(pinned.items.map((i) => [i.slug, i.embedding.pinned])).toEqual([
+      ['alpha', true],
+      ['beta', false],
+    ])
+  })
+
+  it('GET /projects/:slug: pending, parked, pinned, state; the error text for instance admins only', async () => {
+    const { app, ia, fake } = await setup()
+    const p = await createProject(db(), { slug: 'acme', embeddingModel: fake.tag })
+    const ann = await createUser(db())
+    await addMember(db(), p.id, ann.id, 'admin')
+    await chunks(p.id, fake.tag, 2, 'pending')
+    await chunks(p.id, fake.tag, 1, 'parked')
+    const clean = await json<ProjectBody & { embedding: Record<string, unknown> }>(
+      await ia.get('/api/v1/projects/acme'),
+    )
+    expect(clean.embedding).toMatchObject({
+      label: fake.tag,
+      pinned: false,
+      pending: 2,
+      parked: 1,
+      provider_state: 'ok',
+      last_error: null,
+    })
+    await db().execute(sql`
+      INSERT INTO embedding_model_health (tag, last_ok_at, last_error_at, last_error_kind, last_error_level,
+                                          last_error, consecutive_failures)
+      VALUES (${fake.tag}, now() - interval '1 hour', now(), 'auth', 'provider', 'auth: invalid api key <redacted>',
+              1)`)
+    const asAdmin = await json<{ embedding: { last_error: Record<string, unknown> } }>(
+      await ia.get('/api/v1/projects/acme'),
+    )
+    expect(asAdmin.embedding.last_error).toMatchObject({
+      kind: 'auth',
+      message: 'auth: invalid api key <redacted>',
+    })
+    const member = await loginAs(app, ann.email, DEFAULT_PASSWORD)
+    const asMember = await json<{ embedding: { last_error: Record<string, unknown> } }>(
+      await member.get('/api/v1/projects/acme'),
+    )
+    expect(Object.keys(asMember.embedding.last_error).sort()).toEqual(['at', 'kind'])
+    expect(asMember.embedding.last_error.kind).toBe('auth')
+    // a later success clears it
+    await db().execute(sql`UPDATE embedding_model_health SET last_ok_at = now() + interval '1 second'`)
+    const healed = await json<{ embedding: { last_error: unknown } }>(
+      await member.get('/api/v1/projects/acme'),
+    )
+    expect(healed.embedding.last_error).toBeNull()
   })
 })

@@ -3,7 +3,16 @@
  * jobs port that only remembers nudges, and `stubPorts()` bundling them with the src placeholder
  * `NoopSearchPort`. The real ones are bound in src/runtime.ts.
  */
-import type { EmbeddingProvider, EmbeddingRegistry, JobName, JobsPort, Ports } from '../src/ports.js'
+import { resolveProjectSettings } from '@spoor/shared'
+import type {
+  EmbeddingProvider,
+  EmbeddingRegistry,
+  JobName,
+  JobsPort,
+  Ports,
+  ProviderHostClass,
+  ProviderKind,
+} from '../src/ports.js'
 import { NO_UPDATER, NO_UPDATES, NoopSearchPort } from '../src/ports.js'
 
 function l2normalize(v: Float32Array): Float32Array {
@@ -30,18 +39,41 @@ function hash32(s: string): number {
  */
 export class FakeEmbeddingProvider implements EmbeddingProvider {
   readonly name = 'local' as const
+  readonly kind: ProviderKind = 'local'
+  readonly remote: boolean = false
+  readonly hostClass: ProviderHostClass = 'builtin'
   readonly model: string
   readonly variant = 'fake'
   readonly dims: number
   readonly tag: string
   readonly maxInputTokens = 512
+  readonly batch: { initial: number; max: number }
+  readonly coldTimeoutMs: number
+  readonly testTimeoutMs: number
+  readonly #timeoutMs: number
   readonly calls: { kind: 'query' | 'passages'; count: number }[] = []
   failNext = false
 
-  constructor(opts: { dims?: number; model?: string } = {}) {
+  constructor(
+    opts: {
+      dims?: number
+      model?: string
+      batch?: { initial: number; max: number }
+      timeoutMs?: number
+      coldTimeoutMs?: number
+    } = {},
+  ) {
     this.dims = opts.dims ?? 384
     this.model = opts.model ?? 'fake/bag-of-words'
     this.tag = `local:${this.model}@fake/${this.dims}`
+    this.batch = opts.batch ?? { initial: 16, max: 16 }
+    this.#timeoutMs = opts.timeoutMs ?? 20_000
+    this.coldTimeoutMs = opts.coldTimeoutMs ?? this.#timeoutMs
+    this.testTimeoutMs = this.coldTimeoutMs
+  }
+
+  timeoutMs(_inputs: number): number {
+    return this.#timeoutMs
   }
 
   async ready(): Promise<void> {}
@@ -81,6 +113,8 @@ export class FakeEmbeddingProvider implements EmbeddingProvider {
 
 export class StaticEmbeddingRegistry implements EmbeddingRegistry {
   readonly #providers: EmbeddingProvider[]
+  /** Fixed: a static registry never changes. */
+  readonly generation = 'static'
   constructor(
     readonly defaultProvider: EmbeddingProvider,
     others: EmbeddingProvider[] = [],
@@ -95,6 +129,13 @@ export class StaticEmbeddingRegistry implements EmbeddingRegistry {
   }
   list() {
     return [...this.#providers]
+  }
+  /** As the real registries (section 10.3): a pinned model of the provider, else the provider's default. */
+  forSettings(stored: unknown) {
+    const { provider, model } = resolveProjectSettings(stored).embedding
+    if (model === undefined) return this.byName(provider)
+    const pinned = this.byTag(model)
+    return pinned?.name === provider ? pinned : undefined
   }
 }
 

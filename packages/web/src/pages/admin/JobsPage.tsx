@@ -25,6 +25,8 @@ import {
 export const RUNNABLE_JOBS = [
   'cleanup',
   'embed-pending',
+  'embedding-probe',
+  'ollama-pull',
   'reembed',
   'purge-ephemeral',
   'resource-sample',

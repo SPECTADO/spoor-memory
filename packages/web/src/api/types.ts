@@ -17,6 +17,7 @@ import type {
   DeviceLookupResponse,
   DuplicateDismissResponse,
   DuplicateReviewRow,
+  HealthJson as EmbeddingHealthJson,
   ExpiringReviewRow,
   INVITE_STATUSES,
   InviteAcceptRequest,
@@ -24,18 +25,28 @@ import type {
   ItemSummary,
   LastRequestJson,
   LiveAgentJson,
+  LiveAllProject,
+  LiveAllResponse,
   LiveResponse,
   LiveSessionJson,
   LiveStatus,
   LoginRequest,
   MemberJson,
   MeResponse,
+  ModelState,
   memoryTypes,
   ProjectCreateRequest,
+  ProjectEmbeddingLastErrorJson,
   ProjectJson,
+  ProjectListEmbeddingJson,
   ProjectListItem,
   ProjectPatchRequest,
   ProjectRole,
+  ProviderKind,
+  ProviderState,
+  ProviderStatusJson,
+  PullJson,
+  PullStatus,
   PushConflictReviewRow,
   RequestKind,
   RequestRowJson,
@@ -87,13 +98,17 @@ export type {
   ItemSummary,
   LastRequestJson,
   LiveAgentJson,
+  LiveAllProject,
+  LiveAllResponse,
   LiveResponse,
   LiveSessionJson,
   LiveStatus,
   MemberJson,
   MeResponse,
   ProjectCreateRequest,
+  ProjectEmbeddingLastErrorJson,
   ProjectJson,
+  ProjectListEmbeddingJson,
   ProjectListItem,
   ProjectPatchRequest,
   ProjectRole,
@@ -431,7 +446,18 @@ export interface JobRunJson {
   error: string | null
 }
 export interface ProjectJobsJson {
-  embedding: { model: string; target: string | null; remaining: number; providers_enabled: string[] }
+  embedding: {
+    model: string
+    target: string | null
+    remaining: number
+    /** 0.10: re-embed progress in chunks (absent from older servers). */
+    target_pending?: number
+    target_total?: number
+    /** 0.10: target chunks on hold after repeated failures. */
+    parked?: number
+    /** The assignable tags (0.10); provider names on older servers. */
+    providers_enabled: string[]
+  }
   runs: JobRunJson[]
 }
 /** `GET /api/v1/status` (IA, api.md §10.4). */
@@ -455,9 +481,21 @@ export interface InstanceStatusJson {
       tag: string
       max_input_tokens: number
     }
-    providers: { name: string; model: string; dims: number; tag: string; remote: boolean }[]
+    /** 0.10: one entry per provider (before 0.10 one per model: that list is now `models`). */
+    providers: StatusEmbeddingProviderJson[]
+    /** 0.10: every enabled model with its health. */
+    models?: StatusEmbeddingModelJson[]
+    /** 0.10: the instance default model cannot embed (section 6.5). */
+    default_unusable?: boolean
+    /** 0.10: projects whose settings name a model this instance does not enable (they keep it; section 10.3). */
+    projects_on_disabled_model?: { slug: string; name: string; model: string }[]
+    /** 0.10: one entry per Ollama provider. */
+    ollama?: StatusOllamaJson[]
+    /** 0.10: a pull is queued or running; the pull bars poll `GET /embedding/pulls?open=true`. */
+    pull_active?: boolean
     local_threads: number
-    chunks: { model: string; dims: number; chunks: number; pending: number }[]
+    /** `parked` from 0.10 on. */
+    chunks: { model: string; dims: number; chunks: number; pending: number; parked?: number }[]
     projects_by_model: { model: string; projects: number; reembedding: number }[]
   }
   records: {
@@ -509,6 +547,41 @@ export interface InstanceStatusJson {
     overdue: boolean
   } | null
 }
+/** `GET /status` `embedding.providers[]` (0.10). */
+export interface StatusEmbeddingProviderJson {
+  id: string
+  kind: ProviderKind
+  enabled: boolean
+  state: ProviderState
+  status: ProviderStatusJson | null
+}
+/** `GET /status` `embedding.models[]` (0.10). */
+export interface StatusEmbeddingModelJson {
+  tag: string
+  label: string
+  provider: string
+  kind: ProviderKind
+  state: ModelState
+  health: EmbeddingHealthJson | null
+  /** The 0.9.1 per-provider fields, kept on each model. */
+  model?: string
+  dims?: number
+  remote?: boolean
+}
+/** `GET /status` `embedding.ollama[]` (0.10): the Ollama card of the Status page (section 11.2). */
+export interface StatusOllamaJson {
+  provider: string
+  /** null before the first probe. */
+  reachable: boolean | null
+  version: string | null
+  checked_at: string | null
+  error: string | null
+  /** Enabled models (present or missing) and the extra ones the server has. */
+  models: { name: string; enabled: boolean; present: boolean }[]
+  loaded: { name: string; size_vram: number; expires_at: string | null }[]
+  pulls: PullJson[]
+}
+
 // ---- update check and one-click update (api.md §10.4, shared/src/api/update.ts) -------------------------
 export type {
   UpdateInfoJson,
@@ -592,3 +665,75 @@ export {
   EXPORT_TASK_POLL_MS,
   isOpenExportTask,
 } from '@spoor/shared'
+
+// ---- embedding providers and models (0.10, IA; embedding-providers.md section 10, shared/src/api/embedding.ts) --
+
+export type {
+  CatalogModel,
+  ConfigFieldJson,
+  EmbeddingConfigResponse,
+  EmbeddingFailureJson,
+  EmbeddingFailuresResponse,
+  EmbeddingModelOptions,
+  EmbeddingRetryResponse,
+  EmbedErrorLevel,
+  EnabledModelJson,
+  EnabledModelsResponse,
+  ModelCreateRequest,
+  ModelJson,
+  ModelOrigin,
+  ModelState,
+  OllamaProviderJson,
+  ProjectEmbeddingErrorJson,
+  ProviderConfig,
+  ProviderConfigField,
+  ProviderCreateRequest,
+  ProviderDefaultModelResponse,
+  ProviderHostClass,
+  ProviderJson,
+  ProviderKind,
+  ProviderPatchRequest,
+  ProviderState,
+  ProviderStatusJson,
+  ProviderTestRequest,
+  ProviderTestResponse,
+  PullJson,
+  PullReason,
+  PullStatus,
+  PullsResponse,
+  SecretJson,
+  SecretsRekeyResponse,
+} from '@spoor/shared'
+/** The model health of `ModelJson.health` (named apart from `HealthJson`, the `/healthz` answer). */
+export type { EmbeddingHealthJson }
+
+/** `PATCH /embedding/models/:id`: only the label and enabled change. */
+export interface ModelPatchBody {
+  label?: string
+  enabled?: boolean
+}
+/** `PUT /embedding/providers/:id/default-model`; `dry_run` lists the projects that would re-embed. */
+export interface ProviderDefaultModelBody {
+  model: string
+  dry_run?: boolean
+}
+/** `POST /embedding/retry`: at least one filter. */
+export interface EmbeddingRetryBody {
+  model?: string
+  project?: string
+  chunk_ids?: string[]
+}
+/** `GET /embedding/failures` filters. */
+export interface EmbeddingFailureFilters {
+  model?: string
+  project?: string
+  parked?: boolean
+  cursor?: string
+  limit?: number
+}
+/** `GET /embedding/pulls` filters; `open` lists the queued and running ones. */
+export interface EmbeddingPullFilters {
+  provider?: string
+  status?: PullStatus
+  open?: boolean
+}

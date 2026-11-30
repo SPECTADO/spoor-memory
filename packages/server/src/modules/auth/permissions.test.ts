@@ -194,6 +194,21 @@ const MATRIX: Row[] = [
     rest: [],
     mcp: [],
   },
+  // 0.10 (embedding-providers.md section 10): instance-level, cookie only; the picker's list for every user
+  {
+    row: 'embedding providers, models, failures, retry, rekey, defaults',
+    action: 'embedding.manage',
+    web: ['IA'],
+    rest: [],
+    mcp: [],
+  },
+  {
+    row: 'the enabled embedding models (project settings picker)',
+    action: 'embedding.models.read',
+    web: ALL_WEB,
+    rest: [],
+    mcp: [],
+  },
   {
     row: '_shared: agent request log',
     action: 'requests.read',

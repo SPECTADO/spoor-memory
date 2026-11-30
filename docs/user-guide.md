@@ -36,7 +36,11 @@ A project you are not a member of does not exist for you (404). Buttons you cann
 ## 3. Projects
 
 **Projects** lists the projects you can see as cards with item counts, a review badge and your role, plus a card for the shared
-knowledge. Instance admins create projects (New project: name, description, slug; the slug is permanent and becomes part of every
+knowledge. Each card ends with the project's embedding model, its provider and dimensions (for example
+`EmbeddingGemma · Ollama · 768`; hover for the full model tag) and at most one state: **re-embedding · N left** while the
+project moves to another model, **failing** when its model failed last or cannot embed, **N parked** for chunks that failed
+repeatedly and wait for an admin, **N pending** for chunks still waiting for a vector. **Live** in the header opens the live
+sessions of all your projects and shows how many agent sessions run right now. Instance admins create projects (New project: name, description, slug; the slug is permanent and becomes part of every
 URL and handle). The **dashboard** of a project shows counts per space (five cards; active, stale, archived; the library and the skills never stale), the five review sections, the last
 15 changes and **Latest activity**: when an agent last read and last wrote, who, with which agent and which tool. Project
 admins and instance admins also see the newest 8 agent requests there (time, read or write, tool, person, token and agent, and the
@@ -94,6 +98,11 @@ does, and three counters: turns, calls into Spoor memory, and skills used, split
   doing", `live.enabled`): the server then refuses the reports, deletes what
   it stored, and the reporters stop sending; the dashboard then shows no "Agents live now" number. Live sessions are not
   in the audit log, exports or backups.
+- **Live sessions, all projects** (`/live`, the **Live sessions** link in the sidebar outside a project or **Live** on the
+  project list) shows the
+  running sessions of every project you can see, grouped by project; the project name leads to that project's own
+  Live page, which also shows the finished sessions. An instance admin sees every project. It refreshes every five
+  seconds too, and says "No live sessions in your projects." when no agent runs anywhere.
 
 ## 4. Spaces and items
 
@@ -328,12 +337,20 @@ expire after 90 days. The page does not accept a code from a link, on purpose.
 
 ## 9. Admin pages (instance admins)
 
-- **Projects**: every project with counts and review total; create a project.
+- **Projects**: every project with counts and review total, its embedding model (marked **pinned** when the project's
+  settings name the model) and its embedding state (**ok**, or the same state as on the project cards); create a project.
+  Opened from a model on the **Embedding** page, the list shows only the projects that use that model (Show all clears it).
 - **Users**: search, make someone instance admin or shared editor, disable, delete (type the email), **Create reset invite**
   (optionally revoking their API tokens). The last admin cannot be removed.
 - **Invites**: create a link with optional email, project roles, flags and expiry (default 7 days); copy it, it is shown once; revoke
   open ones. Project admins invite from their project's Members page, for their own project only.
 - **Status**: what the deployment runs and holds right now: version, embedding model, record counts, database, runtime.
+  The **Embedding** card lists every enabled model with its state and how many chunks are pending, due and parked; a failing
+  model shows the error kind (hover for the message) and until when it backs off. A warning lists what needs you: the default
+  model cannot embed, projects name a model that is no longer enabled, a model backs off or changed on the Ollama server, or
+  env settings conflict with a stored provider. Each Ollama server has its own card: reachable or not (with the error),
+  version, when it was last checked, which models are present or missing, which are loaded, and a progress bar per download;
+  **Check now** asks the server again. The chunks table has a **Parked** column.
   **Usage over time** opens the Usage page. When the operator has enabled it, this is also where you update Spoor
   ("Updating Spoor" below).
 - **Usage**: what agents did over the last 14 days and how the host is doing. The counts are agent requests from the request log
@@ -352,8 +369,11 @@ Project admins also have **Members** (add by email, change role, remove; the las
 0.40 to 0.90, default 0.70 (the two defaults are 0.75 and 0.50 in a project that embeds with embeddinggemma; suggested links below it are hidden; it always acts at least 0.01 below the duplicate threshold, so
 with threshold 0.85 a saved 0.90 acts as 0.84), **Refuse near-copies from** 0.80 to 1.0 or empty (off; on at 0.90 by default only
 with embeddinggemma; agents then cannot save a reworded copy at or above it whose values agree, and it can not be lower than a
-duplicate threshold you set), embedding provider with a progress bar
-during a re-embed, export and **Prepare Markdown zip** (below), import (a full Spoor export into an empty project; a zip of Markdown files into any project), and for
+duplicate threshold you set), the **embedding model** (a list of every model an instance admin enabled, grouped by provider:
+pick **Provider default** to follow that provider's default model, or a model to pin it; a remote model shows which
+provider and what kind of server, a vendor service or a self-hosted one, will receive item text and search queries) with
+a progress bar during a re-embed and notes on chunks waiting, chunks on hold and the last error (instance admins see the
+message, others a short description), export and **Prepare Markdown zip** (below), import (a full Spoor export into an empty project; a zip of Markdown files into any project), and for
 instance admins delete) and the project **Audit log** (who or which
 agent changed what, via which channel, filterable).
 

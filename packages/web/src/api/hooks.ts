@@ -23,6 +23,10 @@ import type {
   BackupListResponse,
   BackupSettings,
   ContextParams,
+  EmbeddingConfigResponse,
+  EmbeddingFailureFilters,
+  EmbeddingPullFilters,
+  EmbeddingRetryBody,
   ExportTaskJson,
   GraphParams,
   InviteCreateBody,
@@ -35,12 +39,21 @@ import type {
   ItemPatchBody,
   MemberJson,
   MeResponse,
+  ModelCreateRequest,
+  ModelPatchBody,
   Page,
   ProjectCreateRequest,
   ProjectJson,
   ProjectPatchRequest,
   ProjectRestoreRequest,
   ProjectRole,
+  ProviderCreateRequest,
+  ProviderDefaultModelBody,
+  ProviderJson,
+  ProviderPatchRequest,
+  ProviderTestRequest,
+  PullJson,
+  PullsResponse,
   RelationKind,
   RequestFilters,
   RestoreBody,
@@ -327,8 +340,7 @@ export function usePatchProject(slug: string) {
         qc.setQueryData<SkillsResponse>(qk.skills(slug), (prev) => prev && withOptionalSkills(prev, stored))
         void qc.invalidateQueries({ queryKey: qk.skills(slug) })
       }
-      if (body.settings?.embedding?.provider !== undefined)
-        void qc.invalidateQueries({ queryKey: qk.jobs(slug) })
+      if (body.settings?.embedding !== undefined) void qc.invalidateQueries({ queryKey: qk.jobs(slug) })
       if (body.settings?.live !== undefined) {
         // switching live reporting off deletes the sessions: the Live page and the dashboard tile show it at once
         void qc.invalidateQueries({ queryKey: qk.live(slug) })
@@ -390,6 +402,16 @@ export const useLive = (slug: string, enabled = true) =>
     queryKey: qk.live(slug),
     queryFn: ({ signal }) => E.getLive(slug, { signal }),
     enabled,
+    staleTime: 0,
+    refetchInterval: LIVE_REFRESH_MS,
+    refetchIntervalInBackground: false,
+  })
+
+/** The live agent sessions of every project the user may read them in (`/live`), polled like `useLive`. */
+export const useLiveAll = () =>
+  useQuery({
+    queryKey: qk.liveAll(),
+    queryFn: ({ signal }) => E.getLiveAll({ signal }),
     staleTime: 0,
     refetchInterval: LIVE_REFRESH_MS,
     refetchIntervalInBackground: false,
@@ -1118,3 +1140,241 @@ export const useExportTask = (id: string | null) =>
     enabled: !!id,
     refetchInterval: (q) => (q.state.data && !hasOpenTask([q.state.data.task]) ? false : 5_000),
   })
+
+// ---- embedding providers and models (0.10; embedding-providers.md sections 10.2 and 11) ------------------
+
+/** The admin Embedding page's data (IA). Not polled: only writes and the open pulls refresh it. */
+export const useEmbeddingConfig = (enabled = true) =>
+  useQuery({
+    queryKey: qk.embeddingConfig(),
+    queryFn: ({ signal }) => E.getEmbeddingConfig({ signal }),
+    enabled,
+  })
+
+/** The models a project admin may choose, for the settings picker (any signed-in user). */
+export const useEnabledModels = (enabled = true) =>
+  useQuery({
+    queryKey: qk.instanceModels(),
+    queryFn: ({ signal }) => E.listEnabledEmbeddingModels({ signal }),
+    enabled,
+    staleTime: 60_000,
+  })
+
+export const isOpenPull = (p: Pick<PullJson, 'status'>) => p.status === 'queued' || p.status === 'running'
+
+/**
+ * The pages that show what a pull changes: model states, the Status page, the settings picker, and the Pulls tab's
+ * list (the open-pulls query itself is left alone: this runs inside its fetch).
+ */
+function refreshEmbeddingViews(qc: QueryClient) {
+  void qc.invalidateQueries({ queryKey: qk.embeddingConfig() })
+  void qc.invalidateQueries({
+    queryKey: qk.embeddingPulls(),
+    predicate: (q) => (q.queryKey[2] as EmbeddingPullFilters | undefined)?.open !== true,
+  })
+  void qc.invalidateQueries({ queryKey: qk.adminStatus() })
+  void qc.invalidateQueries({ queryKey: qk.instanceModels() })
+}
+
+/**
+ * The queued and running Ollama pulls (`GET /embedding/pulls?open=true`, the light endpoint). Polls every 2 s
+ * while one is open and stops when none is; when a pull ends, the config, the Status page, the picker and the
+ * Pulls tab's list are refreshed (the model's state leaves `pulling`, the row gets its outcome).
+ */
+export function useOpenPulls(enabled = true) {
+  const qc = useQueryClient()
+  const key = qk.embeddingPulls({ open: true })
+  return useQuery({
+    queryKey: key,
+    queryFn: async ({ signal }) => {
+      const before = qc.getQueryData<PullsResponse>(key)?.items.filter(isOpenPull) ?? []
+      const next = await E.listEmbeddingPulls({ open: true }, { signal })
+      const still = new Set(next.items.filter(isOpenPull).map((p) => p.id))
+      if (before.some((p) => !still.has(p.id))) refreshEmbeddingViews(qc)
+      return next
+    },
+    enabled,
+    staleTime: 0,
+    refetchInterval: (q) => (q.state.data?.items.some(isOpenPull) ? 2_000 : false),
+    refetchIntervalInBackground: false,
+  })
+}
+
+/** The Pulls tab: the newest 50 pulls (not polled; `useOpenPulls` follows the running ones). */
+export const useEmbeddingPulls = (filters: { provider?: string } = {}) =>
+  useQuery({
+    queryKey: qk.embeddingPulls(filters),
+    queryFn: ({ signal }) => E.listEmbeddingPulls(filters, { signal }),
+  })
+
+/** The Failures tab, "Load more" by cursor. */
+export const useEmbeddingFailures = (filters: Omit<EmbeddingFailureFilters, 'cursor'> = {}) =>
+  useInfiniteQuery({
+    queryKey: qk.embeddingFailures(filters),
+    queryFn: ({ pageParam, signal }) =>
+      E.listEmbeddingFailures({ ...filters, cursor: pageParam }, { signal }),
+    initialPageParam: undefined as Cursor,
+    getNextPageParam: nextCursor,
+  })
+
+/**
+ * After a config write: the admin page, the Status page, the project lists and every project (a default or a
+ * disabled model re-targets them), and the settings picker.
+ */
+function refreshEmbeddingConfig(qc: QueryClient) {
+  void qc.invalidateQueries({ queryKey: qk.embedding() })
+  void qc.invalidateQueries({ queryKey: qk.adminStatus() })
+  void qc.invalidateQueries({ queryKey: qk.projects() })
+  void qc.invalidateQueries({ queryKey: qk.anyProject() })
+  void qc.invalidateQueries({ queryKey: qk.instanceModels() })
+}
+
+/** Lays a provider answer over the cached config, so the card shows it before the refetch lands. */
+function putProvider(qc: QueryClient, provider: ProviderJson) {
+  qc.setQueryData<EmbeddingConfigResponse>(qk.embeddingConfig(), (old) =>
+    old ? { ...old, providers: old.providers.map((p) => (p.id === provider.id ? provider : p)) } : old,
+  )
+}
+
+export function useCreateEmbeddingProvider() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (body: ProviderCreateRequest) => E.createEmbeddingProvider(body),
+    onSuccess: () => refreshEmbeddingConfig(qc),
+  })
+}
+
+export function usePatchEmbeddingProvider() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: ProviderPatchRequest }) =>
+      E.patchEmbeddingProvider(id, body),
+    onSuccess: (provider) => {
+      putProvider(qc, provider)
+      refreshEmbeddingConfig(qc)
+    },
+  })
+}
+
+export function useDeleteEmbeddingProvider() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => E.deleteEmbeddingProvider(id),
+    onSuccess: () => refreshEmbeddingConfig(qc),
+  })
+}
+
+/** "Test connection". A test of the saved config updates the provider's status, so the config is refreshed. */
+export function useTestEmbeddingProvider() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, body = {} }: { id: string; body?: ProviderTestRequest }) =>
+      E.testEmbeddingProvider(id, body),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: qk.embeddingConfig() }),
+  })
+}
+
+/** Ollama "Check now": the answer is the provider with fresh `status` and `ollama`. */
+export function useProbeEmbeddingProvider() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => E.probeEmbeddingProvider(id),
+    onSuccess: (provider) => {
+      putProvider(qc, provider)
+      void qc.invalidateQueries({ queryKey: qk.adminStatus() })
+    },
+  })
+}
+
+/** Ollama "Pull again": the open pulls list starts polling. */
+export function useStartEmbeddingPull() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ provider, model }: { provider: string; model: string }) =>
+      E.startEmbeddingPull(provider, model),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: qk.embeddingPulls() })
+      refreshEmbeddingViews(qc)
+    },
+  })
+}
+
+/** "Add model": the server test-embeds first (422 `test_failed`), so this can take a minute. */
+export function useCreateEmbeddingModel() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (body: ModelCreateRequest) => E.createEmbeddingModel(body),
+    onSuccess: (model) => {
+      if (model.state === 'pulling') void qc.invalidateQueries({ queryKey: qk.embeddingPulls() })
+      refreshEmbeddingConfig(qc)
+    },
+  })
+}
+
+export function usePatchEmbeddingModel() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: ModelPatchBody }) => E.patchEmbeddingModel(id, body),
+    onSuccess: () => refreshEmbeddingConfig(qc),
+  })
+}
+
+export function useAcceptEmbeddingModelDigest() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => E.acceptEmbeddingModelDigest(id),
+    onSuccess: () => refreshEmbeddingConfig(qc),
+  })
+}
+
+export function useDeleteEmbeddingModel() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => E.deleteEmbeddingModel(id),
+    onSuccess: () => refreshEmbeddingConfig(qc),
+  })
+}
+
+/** A provider's default model. A `dry_run` writes nothing, so it refreshes nothing either. */
+export function useSetProviderDefaultModel() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: ProviderDefaultModelBody }) =>
+      E.putProviderDefaultModel(id, body),
+    onSuccess: (res, { body }) => {
+      if (body.dry_run) return
+      putProvider(qc, res.provider)
+      refreshEmbeddingConfig(qc)
+    },
+  })
+}
+
+/** The instance default model. */
+export function useSetEmbeddingDefault() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (model: string) => E.putEmbeddingDefault(model),
+    onSuccess: () => {
+      refreshEmbeddingConfig(qc)
+      void qc.invalidateQueries({ queryKey: qk.instance() })
+    },
+  })
+}
+
+/** "Retry selected" / "Retry all of this model": the failures list, health and pending counts change. */
+export function useRetryEmbedding() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (body: EmbeddingRetryBody) => E.retryEmbedding(body),
+    onSuccess: () => refreshEmbeddingConfig(qc),
+  })
+}
+
+/** "Re-encrypt": moves the secrets on the previous key to the current one. */
+export function useRekeyEmbeddingSecrets() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: () => E.rekeyEmbeddingSecrets(),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: qk.embeddingConfig() }),
+  })
+}

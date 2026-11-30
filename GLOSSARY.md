@@ -89,7 +89,7 @@ review queue until a human runs the push with `--force` or aligns the file.
 
 **Observation**: A **memory** of type `observation`: a short-lived note with a hard expiry (default 7 days) that cannot be extended by verifying. It leaves reads at once when expired and is archived by the cleanup job.
 
-**Live session**: One agent session as the project's Live page shows it right now: who runs it, the client, model and reasoning effort, what it does (current tool with a short target, or waiting for input), its subagents, and counters for turns, calls into Spoor memory and skills used (from Spoor or other). Reported by Claude Code hooks through `spoor hook report`; a client without hooks appears with what its MCP calls show. Its status is working, quiet, idle, ended or lost. A project keeps every running session and a few finished ones (five in all, always at least one finished); nothing else is stored, and live sessions are not in the audit log, exports or backups. Switched off per project with `live.enabled`.
+**Live session**: One agent session as the project's Live page shows it right now: who runs it, the client, model and reasoning effort, what it does (current tool with a short target, or waiting for input), its subagents, and counters for turns, calls into Spoor memory and skills used (from Spoor or other). Reported by Claude Code hooks through `spoor hook report`; a client without hooks appears with what its MCP calls show. Its status is working, quiet, idle, ended or lost. A project keeps every running session and a few finished ones (five in all, always at least one finished); nothing else is stored, and live sessions are not in the audit log, exports or backups. Switched off per project with `live.enabled`. Since 0.10 `/live` shows the running sessions of every project you can see on one page.
 
 **Request log**: The record of agent requests: one row per MCP tool call, per read of a skill file over MCP and per spoor CLI call, read or write, with the person, token, agent, items and query. Kept 14 days, readable by project and instance admins (ADR-0018); other members see only the last read and write and the daily counts on the dashboard. Not the audit log, which keeps every change forever and holds no reads.
 
@@ -111,7 +111,19 @@ review queue until a human runs the push with `--force` or aligns the file.
 
 **Chunk**: A piece of an item's text (about 400 tokens, 60 overlap, code fences kept whole) with a vector tagged by embedding model; search runs over chunks and scores an item by its best chunk.
 
-**Embedding model tag**: The string that identifies the model, variant and width that produced a chunk's vector (`local:Xenova/multilingual-e5-small@q8/384`). Search reads only vectors whose tag matches the project's active model; a **re-embed** switches it.
+**Embedding model tag**: The string that identifies the model, variant and width that produced a chunk's vector (`local:Xenova/multilingual-e5-small@q8/384`, in general `<provider>:<model>[@<variant>]/<dims>`). Search reads only vectors whose tag matches the project's active model; a **re-embed** switches it. A tag never changes meaning: an **embedding model**'s tag, prompts and options are fixed once it exists.
+
+**Embedding provider** (0.10): A configured service that embeds text, one row of `embedding_providers`: an id (`local`, `openai`, `voyage`, `ollama` are built in and reserved; admins add others), a kind (`local`, `openai`, `voyage`, `ollama`, `openai_compatible`, `cloudflare`, `gemini`), its connection settings, an optional API key stored only encrypted, and one **default model**. Instance admins manage providers on `/admin/embedding`; env variables that are set override and lock single fields.
+
+**Embedding model** (0.10): One model of a **provider** at one width, one row of `embedding_models`, identified by its **embedding model tag**. Every enabled model of an enabled provider can be picked by any project admin. A project either follows its provider's **default model** or **pins** a model (`settings.embedding.model`). A model in use cannot be disabled or deleted.
+
+**Registry snapshot** (0.10): The immutable, in-memory view of the providers and models (database rows plus the env overlay) that each process embeds with. A config change writes a new random `embedding_generation` id; every process compares it every 15 s and at each job run and swaps in a new snapshot, while work in flight keeps the one it started with.
+
+**Parked chunk** (0.10): A pending **chunk** the **embedding queue** stopped trying (`embed_next_at = 'infinity'`) because it failed on its own 8 times, or at once when it is longer than the model's window. It stays full-text searchable; an admin's Retry on `/admin/embedding` (Failures) or a change of the model's request settings starts it again. A re-embed cuts over without waiting for parked chunks.
+
+**Systemic failure** (0.10): An embedding failure that is not blamed on one input: the provider is down, refuses the request format, rate-limits, or nothing of that model was embedded in the same run and a fixed probe text fails too. It backs the model off (1 minute doubling to 30) without charging any chunk, so pending chunks never pile up attempts during an outage.
+
+**Embedding queue** (0.10): How `embed-pending` works through pending **chunks**: per model in `(embed_next_at, id)` order, one request per batch with its own timeout, batch sizes that halve on a timeout and grow after fast answers, failing batches split to find the chunk at fault, and models sharing the run by time. Per-model health (last success, last error, backoff, batch size) is in `embedding_model_health`.
 
 **Review queue**: The human work list of a project, six sections: stale memories, recently archived items, observations about to expire, conflicting memories, **possible duplicates** and **push conflicts**, each with its actions (the last one only names the command to force the push).
 
@@ -145,11 +157,11 @@ treated as untrusted data either way; provenance helps the reader weigh it. Impo
 
 **Export task**: A queued background job that builds a project's **Markdown zip** (a flat, re-importable zip with a root `README.md` index) from the live project or from a backup. Rows live in `export_tasks`; the file is kept 24 hours (ADR-0041).
 
-**Job**: Background work the server runs itself on a schedule, one holder at a time across containers (a database lease): `cleanup` (stale, archive, expire, plus a chunk consistency sweep), `embed-pending`, `reembed`, `purge-ephemeral`, `resource-sample` (one **resource sample** every 5 minutes), `backup` (scheduled **backups**, every 15 minutes it checks whether one is due) and `exports` (cleans up **export tasks**). A write can ask for a job to run soon; an **instance admin** can start one.
+**Job**: Background work the server runs itself on a schedule, one holder at a time across containers (a database lease): `cleanup` (stale, archive, expire, plus a chunk consistency sweep), `embed-pending`, `reembed`, `purge-ephemeral`, `embedding-probe` and `ollama-pull` (0.10: the Ollama probe every 5 minutes and model pulls), `resource-sample` (one **resource sample** every 5 minutes), `backup` (scheduled **backups**, every 15 minutes it checks whether one is due) and `exports` (cleans up **export tasks**). A write can ask for a job to run soon; an **instance admin** can start one.
 
 **Install doc**: The public, secret-free page `/p/<slug>/install.md` (and its machine form `install.json`) that tells an agent how to set up one repository: install the CLI, `spoor login`, `spoor init`. It carries only the server URL, slug, version, the project's digest budget and its memory mode (ADR-0015).
 
-**Re-embed**: The job that rebuilds a project's vectors under a new **embedding model tag** after the provider or the default model changes; search keeps using the old model until one transaction switches the project over (see [docs/operations.md](docs/operations.md) §7).
+**Re-embed**: The job that rebuilds a project's vectors under a new **embedding model tag** after the provider, the pinned model or the provider's default model changes; since 0.10 it only re-chunks (pending chunks of the new tag) and the **embedding queue** embeds them. Search keeps using the old model until one transaction switches the project over (see [docs/operations.md](docs/operations.md) §7).
 
 **Update check**: The server's own read of `deploy/latest-release.json` on GitHub (at most every 6 hours, no identifying data sent, off with `SPOOR_UPDATE_CHECK=off`) to learn the newest stable release. Instance admins see "Update available" in the web UI; the CLI's digest gets one advisory line a day through the `Spoor-Latest-Version` header. The release workflow writes the file once npm and the image are published.
 
@@ -170,6 +182,7 @@ treated as untrusted data either way; provenance helps the reader weigh it. Impo
 - A **project** has many **members** (user plus role), **tokens**, **service tokens** and **items**; the **shared space** is a project without members or tokens.
 - A **space** belongs to a project; an **item** belongs to one project and one space; a space is exactly one of memories, decisions, docs, library, skills.
 - An item has many **revisions** (the latest is the item's current content), many **chunks** per embedding model, **anchors**, tags, and outgoing and incoming **edges**.
+- An **embedding provider** has many **embedding models** and one default model; a project's settings name a provider and, when pinned, one of its models; every chunk's tag names one model.
 - A **memory** may be **superseded** by another memory; an **ADR** by another ADR; both through `supersedes` **edges**. A **draft** ADR points to its memory by `drafted_from`.
 - A **project item** points to a **library page** only with `refines`, `supports`, `depends_on` or a wikilink; a library page is written only by humans (instance admins, project admins and **library editors**) and is never part of the review queue or cleanup.
 - A **skill** belongs to a project or to the **shared space** and is written by the same people as a library page; a project's **active skills** are its own plus the **required** shared ones plus the **optional** shared ones named in its `skills.optional` setting.

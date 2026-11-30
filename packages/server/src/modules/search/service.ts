@@ -2,7 +2,9 @@
  * The search module's SearchPort implementation plus hybrid search (docs/design/search-and-digest.md
  * sections 1 to 5):
  * - prepareChunks: chunk + embed OUTSIDE any transaction, per model of the project's model set (active and,
- *   during a re-embed, target), 20 s timeout; a failure leaves `embedding = NULL` (embed-pending fills it);
+ *   during a re-embed, target), 20 s timeout with an abort signal; a failure leaves `embedding = NULL`
+ *   (embed-pending fills it), and a model that is backing off is not called at all (embedding-providers.md
+ *   section 3.5). Inline outcomes update the model's health (health.ts);
  * - indexItemChunks: inside the item write transaction, lock the model set `FOR SHARE` and replace the item's
  *   chunks for every model of the locked set (a model not prepared gets NULL-embedding chunks);
  * - dedupeCandidates: chunk-0 cosine within (project, space, active model), exclusions per section 5;
@@ -12,7 +14,7 @@
  *   (k = 60), project and shared merged by score; shared skills that are not active in the project
  *   (ADR-0044) are left out unless inactive items are asked for.
  */
-import { spaces } from '@spoor/shared'
+import { type EmbeddingDefaultsRow, spaces } from '@spoor/shared'
 import { eq, type SQL, sql } from 'drizzle-orm'
 import { chunks as chunksTable } from '../../db/schema.js'
 import type { DbOrTx, Tx } from '../../lib/db.js'
@@ -33,6 +35,8 @@ import type {
 } from '../../ports.js'
 import { inactiveSharedSkill } from '../items/index.js'
 import { chunkItem, type TokenCounter } from './chunker.js'
+import { toProviderError } from './embed-queue.js'
+import { EmbeddingHealth } from './health.js'
 import { LocalE5Provider } from './providers/local.js'
 import { dimsOfTag, fallbackCount, withTimeout } from './providers/util.js'
 import { buildTsQuery, makeSnippet, mergeScopes, normalizeQuery, queryTokens } from './query.js'
@@ -182,10 +186,72 @@ const norm = (e: SQL) => sql`lower(regexp_replace(btrim(${e}), '[[:space:]]+', '
 
 // ---- the service --------------------------------------------------------------------------------------
 
+/** The model tag's dims for a pending chunk: the provider's, else the tag's `/<dims>` suffix (section 3.9). */
+function dimsFor(tag: string, provider: EmbeddingProvider | undefined): number {
+  if (provider) return provider.dims
+  const d = dimsOfTag(tag)
+  // a tag without a valid `/<dims>` suffix (manual SQL, a very old restore) cannot be embedded anyway
+  return d !== null && d >= 1 && d <= 2000 ? d : 1
+}
+
 export class SearchService implements SearchPort {
   readonly queryCache = new QueryVectorCache()
+  /** The process's `embedding_model_health` store: inline reads and writes, shared with embed-pending. */
+  readonly health: EmbeddingHealth
 
-  constructor(private readonly deps: ServerDeps) {}
+  constructor(
+    private readonly deps: ServerDeps,
+    opts: { health?: EmbeddingHealth } = {},
+  ) {
+    this.health = opts.health ?? new EmbeddingHealth(deps.db)
+  }
+
+  /** The model row of a tag (the measured recall and dedupe defaults, section 6.2), when the registry has one. */
+  modelRow(tag: string): EmbeddingDefaultsRow | undefined {
+    return this.deps.ports.embeddings.modelRow?.(tag)
+  }
+
+  /**
+   * The provider is ready for an inline call: not backing off (embedding-providers.md section 3.5) and `ready()`
+   * within the 20 s budget. A failed `ready()` is recorded as the model's last error.
+   */
+  async #usable(provider: EmbeddingProvider): Promise<boolean> {
+    if (await this.health.inBackoff(provider.tag)) return false
+    try {
+      await withTimeout(provider.ready(), EMBED_TIMEOUT_MS)
+      return true
+    } catch (err) {
+      await this.#failed(provider, 'embedding provider not ready', err)
+      return false
+    }
+  }
+
+  /**
+   * One inline embedding request (write path or query) under the 20 s budget, with an abort signal. Success and
+   * failure go to the model's health; a failure never changes the backoff or a chunk's attempts (only
+   * embed-pending decides those).
+   */
+  async #inline<T>(
+    provider: EmbeddingProvider,
+    what: string,
+    call: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T | null> {
+    const started = Date.now()
+    try {
+      const got = await withTimeout(call(AbortSignal.timeout(EMBED_TIMEOUT_MS)), EMBED_TIMEOUT_MS)
+      await this.health.inlineSuccess(provider.tag, Date.now() - started).catch(() => {})
+      return got
+    } catch (err) {
+      await this.#failed(provider, what, err)
+      return null
+    }
+  }
+
+  async #failed(provider: EmbeddingProvider, what: string, err: unknown): Promise<void> {
+    const e = toProviderError(err, EMBED_TIMEOUT_MS)
+    this.deps.logger.warn({ tag: provider.tag, kind: e.kind, message: e.message }, what)
+    await this.health.inlineFailure(provider.tag, e).catch(() => {})
+  }
 
   get #registry() {
     return this.deps.ports.embeddings
@@ -194,30 +260,17 @@ export class SearchService implements SearchPort {
   /** Chunk and embed for one model tag (no transaction open). */
   async prepareForTag(tag: string, source: ChunkSource): Promise<PreparedChunk[]> {
     const provider = this.#registry.byTag(tag)
-    let ready = false
-    if (provider) {
-      try {
-        await withTimeout(provider.ready(), EMBED_TIMEOUT_MS)
-        ready = true
-      } catch (err) {
-        this.deps.logger.warn({ tag, err: (err as Error).message }, 'embedding provider not ready')
-      }
-    }
-    const counter = ready && provider ? provider : fallbackCounter(provider?.maxInputTokens)
-    const texts = chunkItem(source, counter)
+    // ready first, so a local model counts with its own tokenizer; a model backing off is not called at all
+    const usable = provider ? await this.#usable(provider) : false
+    const texts = chunkItem(source, usable && provider ? provider : syncCounter(provider))
     let vectors: (Float32Array | null)[] = texts.map(() => null)
-    if (ready && provider) {
-      try {
-        const got = await withTimeout(provider.embedPassages(texts), EMBED_TIMEOUT_MS)
-        if (got.length === texts.length) vectors = got
-      } catch (err) {
-        this.deps.logger.warn(
-          { tag, err: (err as Error).message },
-          'embedding failed; chunks stored as pending',
-        )
-      }
+    if (usable && provider && texts.length > 0) {
+      const got = await this.#inline(provider, 'embedding failed; chunks stored as pending', (signal) =>
+        provider.embedPassages(texts, { signal }),
+      )
+      if (got && got.length === texts.length) vectors = got
     }
-    const dims = provider?.dims ?? dimsOfTag(tag) ?? 1
+    const dims = dimsFor(tag, provider)
     return texts.map((text, ordinal) => ({
       model: tag,
       dims,
@@ -260,7 +313,7 @@ export class SearchService implements SearchPort {
         // the model set changed after prepareChunks (or nothing was prepared): NULL-embedding chunks now
         const provider = this.#registry.byTag(tag)
         const texts = chunkItem(prepared.source, syncCounter(provider))
-        const dims = provider?.dims ?? dimsOfTag(tag) ?? 1
+        const dims = dimsFor(tag, provider)
         rows = texts.map((text, ordinal) => ({ model: tag, dims, ordinal, text, embedding: null }))
       }
       if (rows.some((r) => r.embedding === null)) pending = true
@@ -349,15 +402,12 @@ export class SearchService implements SearchPort {
   async #queryVector(provider: EmbeddingProvider, q: string): Promise<Float32Array | null> {
     const hit = this.queryCache.get(provider.tag, q)
     if (hit) return hit
-    try {
-      await withTimeout(provider.ready(), EMBED_TIMEOUT_MS)
-      const v = await withTimeout(provider.embedQuery(q), EMBED_TIMEOUT_MS)
-      this.queryCache.set(provider.tag, q, v)
-      return v
-    } catch (err) {
-      this.deps.logger.warn({ tag: provider.tag, err: (err as Error).message }, 'query embedding failed')
-      return null
-    }
+    if (!(await this.#usable(provider))) return null
+    const v = await this.#inline(provider, 'query embedding failed', (signal) =>
+      provider.embedQuery(q, { signal }),
+    )
+    if (v) this.queryCache.set(provider.tag, q, v)
+    return v
   }
 
   async #searchScope(

@@ -76,6 +76,7 @@ export function createRoutes(qc: QueryClient): RouteObject[] {
                   children: [
                     { path: '/', element: <Navigate to="/projects" replace /> },
                     { path: '/projects', lazy: page(() => import('./pages/ProjectsPage'), 'ProjectsPage') },
+                    { path: '/live', lazy: page(() => import('./pages/LiveAllPage'), 'LiveAllPage') },
                     { path: '/projects/:slug', element: <ProjectScope />, children: projectRoutes },
                     { path: '/shared', element: <ProjectScope />, children: projectRoutes },
                     { path: '/account', lazy: page(() => import('./pages/AccountPage'), 'AccountPage') },
@@ -83,6 +84,7 @@ export function createRoutes(qc: QueryClient): RouteObject[] {
                     { path: '/admin/users', element: ia(<P.AdminUsersPage />) },
                     { path: '/admin/invites', element: ia(<P.AdminInvitesPage />) },
                     { path: '/admin/status', element: ia(<P.AdminStatusPage />) },
+                    { path: '/admin/embedding', element: ia(<P.AdminEmbeddingPage />) },
                     { path: '/admin/usage', element: ia(<P.AdminUsagePage />) },
                     { path: '/admin/jobs', element: ia(<P.AdminJobsPage />) },
                     { path: '/admin/backups', element: ia(<P.AdminBackupsPage />) },

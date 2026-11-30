@@ -8,6 +8,15 @@ import os from 'node:os'
 import { sql } from 'drizzle-orm'
 import type { ServerDeps } from '../../lib/deps.js'
 import { VERSION } from '../../version.js'
+import {
+  healthJson,
+  isDynamicRegistry,
+  listPulls,
+  modelLabel,
+  modelState,
+  providerStatusRows,
+  readModelHealth,
+} from '../search/index.js'
 
 export interface StatusSources {
   /**
@@ -55,7 +64,7 @@ export class StatusService {
     const backupsLine = this.sources.backups
       ? this.sources.backups().catch(() => null)
       : Promise.resolve(null)
-    const [counts, items, chunks, models, pg, exts, tables, backups] = await Promise.all([
+    const [counts, items, chunks, models, pg, exts, tables, backups, embedding] = await Promise.all([
       db.execute<Record<string, string | number>>(sql`SELECT
         (SELECT count(*) FROM projects WHERE kind = 'project') AS projects,
         (SELECT count(*) FROM users) AS users,
@@ -71,8 +80,9 @@ export class StatusService {
       db.execute<{ space: string; lifecycle: string; n: number }>(
         sql`SELECT space, lifecycle, count(*)::int AS n FROM items GROUP BY 1, 2 ORDER BY 1, 2`,
       ),
-      db.execute<{ model: string; dims: number; chunks: number; pending: number }>(
-        sql`SELECT model, dims, count(*)::int AS chunks, count(*) FILTER (WHERE embedding IS NULL)::int AS pending
+      db.execute<{ model: string; dims: number; chunks: number; pending: number; parked: number }>(
+        sql`SELECT model, dims, count(*)::int AS chunks, count(*) FILTER (WHERE embedding IS NULL)::int AS pending,
+          count(*) FILTER (WHERE embedding IS NULL AND embed_next_at = 'infinity')::int AS parked
           FROM chunks GROUP BY 1, 2 ORDER BY 3 DESC`,
       ),
       db.execute<{ model: string; projects: number; reembedding: number }>(
@@ -95,6 +105,7 @@ export class StatusService {
           ORDER BY 2 DESC`,
       ),
       backupsLine,
+      this.embedding(),
     ])
 
     const c = counts.rows[0] ?? {}
@@ -127,13 +138,7 @@ export class StatusService {
           tag: def.tag,
           max_input_tokens: def.maxInputTokens,
         },
-        providers: ports.embeddings.list().map((p) => ({
-          name: p.name,
-          model: p.model,
-          dims: p.dims,
-          tag: p.tag,
-          remote: p.name !== 'local',
-        })),
+        ...embedding,
         local_threads: config.SPOOR_EMBED_THREADS,
         chunks: chunks.rows,
         projects_by_model: models.rows,
@@ -186,6 +191,125 @@ export class StatusService {
       },
     }
   }
+
+  /**
+   * The 0.10 part of the embedding block (embedding-providers.md sections 10.2 and 11.2): every enabled model with
+   * its state and health, the providers with their state and last probe, whether the instance default can embed,
+   * the projects whose settings name a model this instance does not enable, and each Ollama provider's models,
+   * loaded models and open pulls. `pull_active` tells the page to poll `GET /embedding/pulls`.
+   */
+  async embedding() {
+    const { db, ports } = this.deps
+    const registry = ports.embeddings
+    const [health, status, pulls, projectRows] = await Promise.all([
+      readModelHealth(db),
+      providerStatusRows(db),
+      listPulls(db, { open: true }),
+      db.execute<{ slug: string; name: string; embedding_model: string; settings: unknown }>(
+        sql`SELECT slug, name, embedding_model, settings FROM projects ORDER BY slug COLLATE "C"`,
+      ),
+    ])
+    const models = registry.list().map((p) => ({
+      tag: p.tag,
+      label: modelLabel(registry, p.tag),
+      provider: p.name,
+      kind: p.kind,
+      model: p.model,
+      dims: p.dims,
+      remote: p.remote,
+      state: modelState(registry, p.tag),
+      health: healthJson(health, p.tag),
+    }))
+    const def = registry.defaultProvider
+    const dyn = isDynamicRegistry(registry) ? registry : null
+    const providers = dyn
+      ? [...dyn.snapshot.providers.values()].map((p) => {
+          const st = status.get(p.id)
+          return {
+            id: p.id,
+            kind: p.kind,
+            enabled: p.enabled,
+            state: !p.enabled
+              ? 'disabled'
+              : p.unusable?.kind === 'env_conflict'
+                ? 'env_conflict'
+                : [...dyn.snapshot.models.values()].some(
+                      (m) => m.provider_id === p.id && dyn.stateOf(m.tag)?.kind === 'secret_unavailable',
+                    )
+                  ? 'secret_unavailable'
+                  : 'ok',
+            status: st
+              ? { checked_at: st.checked_at, reachable: st.reachable, version: st.version, error: st.error }
+              : null,
+          }
+        })
+      : [...new Map(registry.list().map((p) => [p.name, p])).values()].map((p) => ({
+          id: p.name,
+          kind: p.kind,
+          enabled: true,
+          state: 'ok',
+          status: null,
+        }))
+    const ollama: StatusOllamaJson[] = dyn
+      ? [...dyn.snapshot.providers.values()]
+          .filter((p) => p.kind === 'ollama')
+          .map((p) => {
+            const st = status.get(p.id)
+            const present = new Set((st?.models ?? []).map((m) => ollamaName(m.name)))
+            const configured = [...dyn.snapshot.models.values()].filter((m) => m.provider_id === p.id)
+            const names = new Set(configured.map((m) => ollamaName(m.model)))
+            return {
+              provider: p.id,
+              reachable: st ? st.reachable : null,
+              version: st?.version ?? null,
+              checked_at: st?.checked_at ?? null,
+              error: st?.error ?? null,
+              models: [
+                ...configured.map((m) => ({
+                  name: m.model,
+                  enabled: m.enabled,
+                  present: present.has(ollamaName(m.model)),
+                })),
+                // what the server has besides (shown in grey)
+                ...(st?.models ?? [])
+                  .filter((m) => !names.has(ollamaName(m.name)))
+                  .map((m) => ({ name: m.name, enabled: false, present: true })),
+              ],
+              loaded: (st?.loaded ?? []).map((l) => ({
+                name: l.name,
+                size_vram: Number(l.size_vram ?? 0),
+                expires_at: l.expires_at ?? null,
+              })),
+              pulls: pulls.filter((x) => x.provider === p.id),
+            }
+          })
+      : []
+    return {
+      models,
+      providers,
+      default_unusable: modelState(registry, def.tag) !== 'ok',
+      projects_on_disabled_model: projectRows.rows
+        .filter((r) => (registry.forSettings ? registry.forSettings(r.settings) : def) === undefined)
+        .map((r) => ({ slug: r.slug, name: r.name, model: r.embedding_model })),
+      ollama,
+      pull_active: pulls.length > 0,
+    }
+  }
 }
 
 export type StatusJson = Awaited<ReturnType<StatusService['get']>>
+
+/** `StatusJson.embedding.ollama[]`: one Ollama provider's last probe and its open pulls. */
+export interface StatusOllamaJson {
+  provider: string
+  reachable: boolean | null
+  version: string | null
+  checked_at: string | null
+  error: string | null
+  models: { name: string; enabled: boolean; present: boolean }[]
+  loaded: { name: string; size_vram: number; expires_at: string | null }[]
+  pulls: Awaited<ReturnType<typeof listPulls>>
+}
+
+/** `name` and `name:latest` are the same Ollama model. */
+const ollamaName = (n: string) => (n.endsWith(':latest') ? n.slice(0, -':latest'.length) : n)

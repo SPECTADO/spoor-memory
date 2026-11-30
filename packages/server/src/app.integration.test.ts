@@ -408,8 +408,11 @@ describe('jobs run the search module through the scheduler', () => {
       settings: { embedding: { provider: 'openai' } },
     })
     expect(patched.status).toBe(200)
-    expect(await rt.scheduler.runNow('reembed')).toEqual({ started: true })
-    await rt.scheduler.idle()
+    // re-embed writes pending target chunks (ADR-0065), embed-pending embeds them, the next re-embed cuts over
+    for (const job of ['reembed', 'embed-pending', 'reembed'] as const) {
+      expect(await rt.scheduler.runNow(job)).toEqual({ started: true })
+      await rt.scheduler.idle()
+    }
     const p = await db().execute<{ embedding_model: string; embedding_target: string | null }>(
       sql`SELECT embedding_model, embedding_target FROM projects WHERE slug = 'acme'`,
     )

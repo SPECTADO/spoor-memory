@@ -60,6 +60,16 @@ export const ACTIONS = [
    * Markdown zips (ADR-0038 to ADR-0041). Instance admins in the web UI only, never a token.
    */
   'backups.manage',
+  /**
+   * Embedding providers, models, tests, probes, pulls, failures, retry, rekey and both defaults
+   * (embedding-providers.md section 10, 0.10). Instance admins in the web UI only, never a token or MCP.
+   */
+  'embedding.manage',
+  /**
+   * The list of models a project may pick (`GET /embedding/models/enabled`, 0.10): any signed-in user. Labels,
+   * dims and host classes only; no URLs, config or health.
+   */
+  'embedding.models.read',
 ] as const
 export type Action = (typeof ACTIONS)[number]
 
@@ -129,7 +139,10 @@ function canWeb(p: WebPrincipal, action: Action, t: Target): boolean {
     case 'users.manage':
     case 'invite.instance':
     case 'backups.manage':
+    case 'embedding.manage':
       return ia
+    case 'embedding.models.read':
+      return true
   }
 }
 

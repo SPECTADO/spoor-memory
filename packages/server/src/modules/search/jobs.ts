@@ -1,13 +1,16 @@
 /**
  * Background work of the search module, exposed for the jobs module (scheduler, leases, job_runs) to run
- * (docs/design/search-and-digest.md section 3, cleanup-and-jobs.md section 4):
- * - `embedPending`: fill `chunks.embedding IS NULL` for tags a provider in this image serves, 16 per batch
- *   (local) or 64 (remote);
- * - `reembed`: per project with `embedding_target`: create the target's partial HNSW index, re-chunk/embed
- *   items 16 at a time, cut over under `FOR UPDATE`, delete old-model chunks, drop unused indexes. Projects
- *   whose ACTIVE tag has no provider (default-model upgrade, FTS-only per I36) go first;
- * - `syncEmbeddingTargets`: at startup, a project whose provider's tag differs from its active model gets
- *   `embedding_target` (e.g. the image's default model was upgraded);
+ * (docs/design/search-and-digest.md section 3, embedding-providers.md sections 3.4 and 3.8, cleanup-and-jobs.md
+ * section 4):
+ * - `embedPending`: the only background embedding path. Runs the embedding queue (embed-queue.ts, ADR-0075) over
+ *   the due chunks (`embedding IS NULL AND embed_next_at <= now()`) of every tag a usable provider serves;
+ * - `reembed`: per project with `embedding_target`: create the target's partial HNSW index, re-chunk items 16 at
+ *   a time into pending target chunks (no provider call, ADR-0065), nudge embed-pending, cut over under
+ *   `FOR UPDATE` once every target chunk is embedded or parked, delete old-model chunks, drop unused indexes.
+ *   Projects whose ACTIVE tag has no provider (default-model upgrade, FTS-only per I36) go first;
+ * - `syncEmbeddingTargets`: at startup and after a provider default changes, a project whose settings resolve
+ *   (`forSettings`: pinned model, else the provider default) to a tag other than its active model gets
+ *   `embedding_target` (e.g. the env model or the provider default changed);
  * - `consistencySweep`: items with no chunk for the active model at their current revision are re-chunked
  *   (at most 200 per run), for the hourly cleanup job.
  * Every step is idempotent and can be re-run after a crash.
@@ -26,9 +29,24 @@ import {
 } from '../../ports.js'
 import { resolveSettings } from '../projects/index.js'
 import { chunkItem } from './chunker.js'
-import { assertSafeDims, assertSafeTag, withTimeout } from './providers/util.js'
+import {
+  type BlameResult,
+  emptyEmbedStats,
+  PARK_AT,
+  type QueueClock,
+  type QueueStore,
+  runEmbedQueue,
+  Stop,
+} from './embed-queue.js'
+import { EmbeddingHealth } from './health.js'
+import { dropHnswIndexIfUnused, ensureHnswIndex } from './hnsw.js'
+import { ERROR_TEXT_MAX, type ProviderError } from './providers/errors.js'
+import { withTimeout } from './providers/util.js'
 import { EMBED_TIMEOUT_MS, itemsMissingActiveChunks, type SearchService } from './service.js'
-import { tagLiteral, vectorLiteral, vectorType } from './sql.js'
+import { vectorLiteral } from './sql.js'
+import { BatchTuner } from './tuner.js'
+
+export { dropHnswIndexIfUnused, ensureHnswIndex } from './hnsw.js'
 
 /**
  * The scheduler's `BatchContext` (src/ports.ts), every part optional so the functions also run on their own
@@ -37,25 +55,9 @@ import { tagLiteral, vectorLiteral, vectorType } from './sql.js'
 export type JobContext = Partial<BatchContext>
 
 const DEFAULT_DEADLINE_MS = 4 * 60_000
-/**
- * Chunks per embed-pending batch. Local (in-process ONNX, 2 threads): 16, well inside EMBED_TIMEOUT_MS
- * (a timed-out batch is thrown away and retried a minute later) and short enough not to hold the
- * process-wide embedding queue that query embeddings share. Remote providers batch more per call.
- */
-const PENDING_BATCH_LOCAL = 16
-const PENDING_BATCH_REMOTE = 64
 const REEMBED_BATCH = 16
 const DELETE_BATCH = 1000
 const SWEEP_MAX = 200
-
-class Stop extends Error {
-  constructor(
-    readonly why: 'aborted' | 'deadline' | 'lease',
-    readonly lost?: LeaseLostError,
-  ) {
-    super(why)
-  }
-}
 
 function guard(ctx: JobContext, started: number): void {
   if (ctx.signal?.aborted) throw new Stop('aborted')
@@ -85,52 +87,113 @@ function stopped<S extends JobStats>(err: unknown, ctx: JobContext, stats: S): S
 
 // ---- embed-pending ----------------------------------------------------------------------------------------
 
+/** What embed-pending keeps between runs in one process: the health store (with its inline cache) and the tuner. */
+export interface EmbedQueueState {
+  health: EmbeddingHealth
+  tuner: BatchTuner
+  /** For tests: the clock of the request timeouts and the deadline checks. */
+  clock?: QueueClock
+  /** A model answered `not_found`; the Ollama manager (S5) queues a pull. A no-op until then. */
+  onNotFound?: (provider: EmbeddingProvider, tag: string) => void
+}
+
+/** The queue's store over the `chunks` table (embedding-providers.md sections 3.2 and 3.4). */
+export function chunkQueueStore(db: ServerDeps['db']): QueueStore {
+  return {
+    async dueTags() {
+      const res = await db.execute<{ model: string }>(sql`
+        SELECT model FROM chunks WHERE embedding IS NULL AND embed_next_at <= now() GROUP BY model ORDER BY model`)
+      return res.rows.map((r) => r.model)
+    },
+    async dueRows(tag, limit) {
+      const res = await db.execute<{ id: string; text: string }>(sql`
+        SELECT id::text AS id, text FROM chunks
+        WHERE embedding IS NULL AND model = ${tag} AND embed_next_at <= now()
+        ORDER BY embed_next_at, id LIMIT ${limit}`)
+      return res.rows
+    },
+    async write(tag, dims, rows, vectors) {
+      if (rows.length === 0) return 0
+      const ids = rows.map((r) => r.id)
+      const vecs = vectors.map((v) => vectorLiteral(v))
+      // `dims` is set with the vector: the tag encodes it, and a row stored with another value would fail the
+      // vector-width CHECK (the 0014 repair covers only tags that end in their dims)
+      const res = await db.execute(sql`
+        UPDATE chunks c SET embedding = v.e::vector, dims = ${dims}, embed_error = NULL
+        FROM (SELECT unnest(${`{${ids.join(',')}}`}::bigint[]) AS id, unnest(${pgTextArray(vecs)}::text[]) AS e) v
+        WHERE c.id = v.id AND c.embedding IS NULL AND c.model = ${tag}`)
+      return res.rowCount ?? 0
+    },
+    async blame(row, err) {
+      const park = err.kind === 'too_long'
+      const res = await db.execute<{ parked: boolean }>(sql`
+        UPDATE chunks SET
+          embed_attempts = least(embed_attempts + 1, 32767),
+          embed_next_at = CASE
+            WHEN ${park} OR embed_attempts + 1 >= ${PARK_AT} THEN 'infinity'::timestamptz
+            ELSE now() + least(power(2, least(embed_attempts + 1, 16)) * interval '1 minute', interval '6 hours')
+          END,
+          embed_error = ${errorText(err)}
+        WHERE id = ${row.id} AND embedding IS NULL
+        RETURNING embed_next_at = 'infinity'::timestamptz AS parked`)
+      const r = res.rows[0]
+      return (r === undefined ? 'gone' : r.parked ? 'parked' : 'blamed') satisfies BlameResult
+    },
+    async defer(row, err) {
+      await db.execute(sql`
+        UPDATE chunks SET embed_next_at = greatest(embed_next_at, now()), embed_error = ${errorText(err)}
+        WHERE id = ${row.id} AND embedding IS NULL`)
+    },
+    async countDue(tags) {
+      const res = await db.execute<{ n: number }>(sql`
+        SELECT count(*)::int AS n FROM chunks
+        WHERE embedding IS NULL AND embed_next_at <= now()
+          AND model IN (SELECT jsonb_array_elements_text(${JSON.stringify(tags)}::jsonb))`)
+      return res.rows[0]?.n ?? 0
+    },
+  }
+}
+
+function errorText(err: ProviderError): string {
+  return err.message.slice(0, ERROR_TEXT_MAX)
+}
+
 /**
- * Fill NULL embeddings until none are left, the deadline, or abort: 16 per batch with the local model, 64
- * with a remote provider. The main embedding path of imports (they store pending chunks).
+ * One run of the embedding queue (embed-queue.ts) over the chunks table, until nothing is due, the deadline
+ * (4 minutes), or abort. `state` is the process's health store and tuner (the search module passes its own);
+ * without it a fresh pair is used (tests, one-off calls).
  */
-export async function embedPending(deps: ServerDeps, ctx: JobContext = {}): Promise<JobStats> {
+export async function embedPending(
+  deps: ServerDeps,
+  ctx: JobContext = {},
+  state?: EmbedQueueState,
+): Promise<JobStats> {
   const started = Date.now()
-  const stats = { embedded: 0, batches: 0, failed: 0, skipped_tags: [] as string[] }
-  const tags = await deps.db.execute<{ model: string }>(
-    sql`SELECT DISTINCT model FROM chunks WHERE embedding IS NULL ORDER BY model`,
-  )
+  const stats = emptyEmbedStats()
+  const queue = state ?? { health: new EmbeddingHealth(deps.db), tuner: new BatchTuner() }
+  const registry = deps.ports.embeddings as typeof deps.ports.embeddings & {
+    refreshIfStale?: () => Promise<void>
+  }
   try {
-    for (const { model } of tags.rows) {
-      const provider = deps.ports.embeddings.byTag(model)
-      if (!provider) {
-        stats.skipped_tags.push(model) // no provider in this image (FTS-only until cut-over)
-        continue
-      }
-      let lastId = 0
-      for (;;) {
-        guard(ctx, started)
-        const batch = await deps.db.execute<{ id: string | number; text: string }>(sql`
-          SELECT id, text FROM chunks
-          WHERE embedding IS NULL AND model = ${model} AND dims = ${provider.dims} AND id > ${lastId}
-          ORDER BY id LIMIT ${provider.name === 'local' ? PENDING_BATCH_LOCAL : PENDING_BATCH_REMOTE}`)
-        if (batch.rows.length === 0) break
-        lastId = Number(batch.rows[batch.rows.length - 1]?.id)
-        let vectors: Float32Array[]
-        try {
-          await withTimeout(provider.ready(), EMBED_TIMEOUT_MS)
-          vectors = await withTimeout(provider.embedPassages(batch.rows.map((r) => r.text)), EMBED_TIMEOUT_MS)
-        } catch (err) {
-          stats.failed += batch.rows.length
-          deps.logger.warn({ tag: model, err: (err as Error).message }, 'embed-pending batch failed')
-          break // next tag; this one is retried next minute
-        }
-        const ids = batch.rows.map((r) => String(r.id))
-        const vecs = vectors.map((v) => vectorLiteral(v))
-        const res = await deps.db.execute(sql`
-          UPDATE chunks c SET embedding = v.e::vector
-          FROM (SELECT unnest(${`{${ids.join(',')}}`}::bigint[]) AS id, unnest(${pgTextArray(vecs)}::text[]) AS e) v
-          WHERE c.id = v.id AND c.embedding IS NULL`)
-        stats.embedded += res.rowCount ?? 0
-        stats.batches++
-        await renew(ctx)
-      }
-    }
+    // the dynamic registry (ADR-0069) checks its generation id once per run; the static one has nothing to do
+    await registry.refreshIfStale?.()
+    await runEmbedQueue(
+      {
+        registry,
+        store: chunkQueueStore(deps.db),
+        health: queue.health,
+        tuner: queue.tuner,
+        logger: deps.logger,
+        ...(queue.clock ? { clock: queue.clock } : {}),
+        ...(queue.onNotFound ? { onNotFound: queue.onNotFound } : {}),
+      },
+      {
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+        deadline: ctx.deadline ?? started + DEFAULT_DEADLINE_MS,
+        ...(ctx.renewLease ? { renewLease: ctx.renewLease } : {}),
+      },
+      stats,
+    )
   } catch (err) {
     return stopped(err, ctx, stats)
   }
@@ -140,44 +203,6 @@ export async function embedPending(deps: ServerDeps, ctx: JobContext = {}): Prom
 /** A Postgres text[] literal of vector strings (they contain only digits, `.`, `-`, `e`, `,`, brackets). */
 function pgTextArray(values: string[]): string {
   return `{${values.map((v) => `"${v}"`).join(',')}}`
-}
-
-// ---- HNSW index management ----------------------------------------------------------------------------
-
-/** Create the tag's partial expression HNSW index if missing; an invalid leftover is dropped and recreated. */
-export async function ensureHnswIndex(deps: ServerDeps, tag: string, dims: number): Promise<string> {
-  assertSafeTag(tag)
-  assertSafeDims(dims)
-  const nameRes = await deps.db.execute<{ name: string }>(
-    sql`SELECT 'chunks_hnsw_' || left(md5(${tag}), 12) AS name`,
-  )
-  const name = nameRes.rows[0]?.name as string
-  const state = await deps.db.execute<{ valid: boolean }>(sql`
-    SELECT ix.indisvalid AS valid FROM pg_class c JOIN pg_index ix ON ix.indexrelid = c.oid
-    WHERE c.relname = ${name} AND c.relkind = 'i'`)
-  const existing = state.rows[0]
-  if (existing?.valid) return name
-  if (existing && !existing.valid)
-    await deps.db.execute(sql.raw(`DROP INDEX CONCURRENTLY IF EXISTS "${name}"`))
-  // CONCURRENTLY cannot run inside a transaction: a single autocommit statement on the pool
-  await deps.db.execute(
-    sql`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${sql.raw(`"${name}"`)} ON chunks USING hnsw ((embedding::${vectorType(dims)}) vector_cosine_ops) WITH (m = 16, ef_construction = 64) WHERE model = ${tagLiteral(tag)}`,
-  )
-  return name
-}
-
-export async function dropHnswIndexIfUnused(deps: ServerDeps, tag: string): Promise<boolean> {
-  assertSafeTag(tag)
-  const used = await deps.db.execute(
-    sql`SELECT 1 FROM projects WHERE embedding_model = ${tag} OR embedding_target = ${tag} LIMIT 1`,
-  )
-  if (used.rows.length > 0) return false
-  const nameRes = await deps.db.execute<{ name: string }>(
-    sql`SELECT 'chunks_hnsw_' || left(md5(${tag}), 12) AS name`,
-  )
-  const name = nameRes.rows[0]?.name as string
-  await deps.db.execute(sql.raw(`DROP INDEX CONCURRENTLY IF EXISTS "${name}"`))
-  return true
 }
 
 // ---- re-embed -----------------------------------------------------------------------------------------
@@ -192,22 +217,17 @@ type ItemContent = {
   body: string
 }
 
-/** Re-chunk and embed one item for `tag` and replace its `tag` chunks, unless the item changed meanwhile. */
+/**
+ * Re-chunk one item for `tag` and replace its `tag` chunks with pending ones, unless the item changed meanwhile.
+ * No provider call (ADR-0065): embed-pending fills the vectors. The rows are due at `now()`, behind fresh writes
+ * (`-infinity`), so a re-embed backlog does not delay new memories of the same model.
+ */
 async function rebuildItemChunks(
   deps: ServerDeps,
   provider: EmbeddingProvider,
   item: ItemContent,
-): Promise<'done' | 'changed' | 'pending'> {
+): Promise<number | 'changed'> {
   const texts = chunkItem({ title: item.title, tags: item.tags, body: item.body }, provider)
-  let vectors: (Float32Array | null)[] = texts.map(() => null)
-  try {
-    vectors = await withTimeout(provider.embedPassages(texts), EMBED_TIMEOUT_MS)
-  } catch (err) {
-    deps.logger.warn(
-      { tag: provider.tag, err: (err as Error).message },
-      're-embed: embedding failed, stored as pending',
-    )
-  }
   return withTx(deps.db, async (tx) => {
     const cur = await tx.execute<{ revision: number }>(
       sql`SELECT revision FROM items WHERE id = ${item.id} FOR UPDATE`,
@@ -224,10 +244,11 @@ async function rebuildItemChunks(
         text,
         model: provider.tag,
         dims: provider.dims,
-        embedding: vectors[ordinal] ? Array.from(vectors[ordinal] as Float32Array) : null,
+        embedding: null,
+        embedNextAt: sql`now()`,
       })),
     )
-    return vectors.some((v) => v === null) ? ('pending' as const) : ('done' as const)
+    return texts.length
   })
 }
 
@@ -253,16 +274,25 @@ async function deleteOldChunks(deps: ServerDeps, projectId: string, ctx: JobCont
 
 /**
  * One run of the `reembed` job over every project with a target (and every project with leftover old-model
- * chunks). Returns stats incl. `remaining` (items still without target chunks).
+ * chunks). Returns stats incl. `remaining` (items still without target chunks), `pending` (target chunks still
+ * without a vector, not parked) and `parked` (target chunks parked by embed-pending).
+ *
+ * Cut-over (ADR-0065) happens when no item lacks a target chunk, every target chunk is embedded or parked, and the
+ * target model is not backing off. A parked chunk only lacks a vector; full-text search still finds its item.
  */
 export async function reembed(deps: ServerDeps, ctx: JobContext = {}): Promise<JobStats> {
   const started = Date.now()
   const registry = deps.ports.embeddings
+  // the dynamic registry (ADR-0069) checks its generation id once per run, as embed-pending does
+  await (registry as { refreshIfStale?: () => Promise<unknown> }).refreshIfStale?.()
   const stats = {
     projects: 0,
     items: 0,
     changed: 0,
+    chunks: 0,
     pending: 0,
+    parked: 0,
+    backoff: 0,
     cutovers: 0,
     deleted: 0,
     remaining: 0,
@@ -308,7 +338,8 @@ export async function reembed(deps: ServerDeps, ctx: JobContext = {}): Promise<J
         }
         // 1. the target's HNSW index
         await ensureHnswIndex(deps, target, provider.dims)
-        // 2. items without current target chunks, 16 at a time
+        // 2. items without current target chunks, 16 at a time, written as pending chunks
+        let written = 0
         let more = true
         while (more) {
           guard(ctx, started)
@@ -320,33 +351,59 @@ export async function reembed(deps: ServerDeps, ctx: JobContext = {}): Promise<J
           for (const item of batch.rows) {
             const r = await rebuildItemChunks(deps, provider, item)
             if (r === 'changed') stats.changed++
-            else stats.items++
-            if (r === 'pending') stats.pending++
+            else {
+              stats.items++
+              written += r
+            }
           }
           // an item written meanwhile got target chunks from its own write (the model set includes the target)
           more = batch.rows.length === REEMBED_BATCH
           if (batch.rows.length > 0) await renew(ctx)
         }
+        stats.chunks += written
         // 3. cut over, re-checked under FOR UPDATE
         const cut = await withTx(deps.db, async (tx) => {
           const cur = await tx.execute<{ embedding_target: string | null }>(
             sql`SELECT embedding_target FROM projects WHERE id = ${p.id} FOR UPDATE`,
           )
-          if (cur.rows[0]?.embedding_target !== target) return { done: false, remaining: 0 }
-          const missing = await tx.execute<{ n: number }>(sql`
-            SELECT count(*)::int AS n FROM items i WHERE i.project_id = ${p.id} AND NOT EXISTS (
-              SELECT 1 FROM chunks c WHERE c.item_id = i.id AND c.model = ${target} AND c.item_revision = i.revision)`)
-          const nulls = await tx.execute(sql`
-            SELECT 1 FROM chunks WHERE project_id = ${p.id} AND model = ${target} AND embedding IS NULL LIMIT 1`)
-          const remaining = missing.rows[0]?.n ?? 0
-          if (remaining > 0 || nulls.rows.length > 0) return { done: false, remaining }
+          if (cur.rows[0]?.embedding_target !== target) {
+            return { done: false, remaining: 0, pending: 0, parked: 0, backoff: false }
+          }
+          const counts = await tx.execute<{
+            remaining: number
+            pending: number
+            parked: number
+            backoff: boolean
+          }>(sql`
+            SELECT
+              (SELECT count(*)::int FROM items i WHERE i.project_id = ${p.id} AND NOT EXISTS (
+                 SELECT 1 FROM chunks c WHERE c.item_id = i.id AND c.model = ${target}
+                   AND c.item_revision = i.revision)) AS remaining,
+              (SELECT count(*)::int FROM chunks WHERE project_id = ${p.id} AND model = ${target}
+                 AND embedding IS NULL AND embed_next_at <> 'infinity') AS pending,
+              (SELECT count(*)::int FROM chunks WHERE project_id = ${p.id} AND model = ${target}
+                 AND embedding IS NULL AND embed_next_at = 'infinity') AS parked,
+              EXISTS (SELECT 1 FROM embedding_model_health WHERE tag = ${target} AND backoff_until > now())
+                AS backoff`)
+          const c = counts.rows[0] ?? { remaining: 0, pending: 0, parked: 0, backoff: false }
+          const state = { remaining: c.remaining, pending: c.pending, parked: c.parked }
+          // a target that is backing off keeps its project waiting: its parked chunks may not be the inputs' fault
+          if (c.remaining > 0 || c.pending > 0 || c.backoff)
+            return { done: false, ...state, backoff: c.backoff }
           await tx.execute(
             sql`UPDATE projects SET embedding_model = ${target}, embedding_target = NULL WHERE id = ${p.id}`,
           )
-          return { done: true, remaining: 0 }
+          return { done: true, ...state, backoff: false }
         })
         stats.remaining += cut.remaining
-        if (!cut.done) continue // NULL target chunks: embed-pending fills them, the cut-over retries next run
+        stats.pending += cut.pending
+        stats.parked += cut.parked
+        if (cut.backoff) stats.backoff++
+        if (!cut.done) {
+          // pending target chunks: embed-pending fills them (nudged now), the cut-over retries next run
+          if (written > 0 || cut.pending > 0) deps.ports.jobs.enqueue('embed-pending', { projectId: p.id })
+          continue
+        }
         stats.cutovers++
       }
       // 4. old-model chunks, then indexes no project uses any more
@@ -371,8 +428,11 @@ export async function reembed(deps: ServerDeps, ctx: JobContext = {}): Promise<J
 // ---- startup and consistency ------------------------------------------------------------------------------
 
 /**
- * Startup (deployment step 7): every project whose configured provider's tag differs from its active model
- * gets that tag as `embedding_target` (unless already set to it). Returns the project ids that changed.
+ * Startup (deployment step 7), a changed provider default and a reload: every project whose settings resolve
+ * (`registry.forSettings`: the pinned model, else the provider's default model) to a tag other than its active
+ * model gets that tag as `embedding_target` (unless already set to it). A project whose model or provider is
+ * not enabled keeps its active model, with a warning (`projects_on_disabled_model` on the Status page). Returns
+ * the project ids that changed.
  */
 export async function syncEmbeddingTargets(deps: ServerDeps): Promise<string[]> {
   const rows = await deps.db.execute<{
@@ -383,10 +443,14 @@ export async function syncEmbeddingTargets(deps: ServerDeps): Promise<string[]> 
   }>(sql`SELECT id, embedding_model, embedding_target, settings FROM projects ORDER BY id`)
   const changed: string[] = []
   for (const r of rows.rows) {
-    const provider = deps.ports.embeddings.byName(resolveSettings(r.settings).embedding.provider)
+    const provider = deps.ports.embeddings.forSettings(r.settings)
     if (!provider) {
-      // e.g. a remote provider whose key is gone: never re-embed a project to another provider silently
-      deps.logger.warn({ project: r.id }, 'project names an embedding provider this instance does not enable')
+      // e.g. a remote provider whose key is gone, or a disabled pinned model: never re-embed a project to
+      // another model silently
+      deps.logger.warn(
+        { project: r.id, settings: resolveSettings(r.settings).embedding },
+        'project names an embedding model this instance does not enable',
+      )
       continue
     }
     const tag = provider.tag

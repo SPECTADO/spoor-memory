@@ -1,72 +1,135 @@
 /**
- * Embeddings from an Ollama server over `fetch` (ADR-0026, docs/design/search-and-digest.md section 2).
- * Opt-in: the provider exists only when SPOOR_OLLAMA_URL is set. Chunk text goes to that host and nowhere
- * else; there is no key. Ollama applies no task prompt of its own, so the prefixes a model was trained with
- * are added here, as the local provider does for e5.
+ * Embeddings from an Ollama server over `fetch` (ADR-0026, docs/design/embedding-providers.md section 4.3).
+ * Chunk text goes to the provider's `base_url` and nowhere else. Ollama applies no task prompt of its own, so the
+ * prefixes a model was trained with come from the model row (filled from the catalog, section 6.1) and are added
+ * here, as the local provider does for e5. An optional bearer key covers an Ollama behind an authenticating proxy
+ * or ollama.com; it is kept in a `#private` field and never serialised.
  */
-import type { EmbeddingProvider } from '../../../ports.js'
-import type { FetchFn } from './remote.js'
-import { batches, fallbackCount, l2normalize, providerTag, remoteError } from './util.js'
+import type { EmbeddingProvider, EmbedOptions } from '../../../ports.js'
+import { classifyNetwork } from './errors.js'
+import { assertOutboundUrl, embeddingResponseCap, type LookupFn } from './http.js'
+import { catalogModelRow, type ModelRowInput, sendsDimensions } from './model-input.js'
+import {
+  batches,
+  checkVectors,
+  type FetchFn,
+  fallbackCount,
+  postJson,
+  providerTag,
+  raceSignal,
+} from './util.js'
 
-const BATCH = 32
-const REQUEST_TIMEOUT_MS = 20_000
+/** Moved to @spoor/shared with the catalog (section 4.2); re-exported for existing imports. */
+export { ollamaModelFamily } from '@spoor/shared'
 
-interface ModelProfile {
-  query: string
-  passage: string
-  maxInputTokens: number
+/** The effective provider config (env over DB, section 7) of an `ollama` provider. */
+export interface OllamaProviderConfig {
+  /** The provider id (`ollama`, or another id of kind `ollama`): the tag prefix. */
+  readonly id: string
+  readonly baseUrl: string
+  /** Sent as `keep_alive` when set: `-1`, `0`, or a duration such as `30m`. */
+  readonly keepAlive?: string
+  readonly allowPlainHttp?: boolean
 }
 
-/**
- * Prompts and input limits by model family (the name without registry path and `:tag`). A retrieval model
- * embedded without its prompts ranks clearly worse (embeddinggemma: body MRR 0.72 against 0.97 with them).
- * The chunker passes chunk text only, so embeddinggemma's document prompt carries `title: none`.
- */
-const PROFILES: Record<string, ModelProfile> = {
-  embeddinggemma: {
-    query: 'task: search result | query: ',
-    passage: 'title: none | text: ',
-    maxInputTokens: 2048,
-  },
-  'nomic-embed-text': { query: 'search_query: ', passage: 'search_document: ', maxInputTokens: 2048 },
-  'nomic-embed-text-v2-moe': { query: 'search_query: ', passage: 'search_document: ', maxInputTokens: 512 },
+export interface OllamaProviderInput {
+  readonly provider: OllamaProviderConfig
+  readonly model: ModelRowInput
+  /** The decrypted bearer key, when one is configured. */
+  readonly secret?: string | null
+  readonly fetch?: FetchFn
+  /** DNS lookup of the destination check before each request (tests). */
+  readonly lookup?: LookupFn
+  /** Gets Ollama's `load_duration` of a request that loaded the model (debug level). */
+  readonly logger?: { debug: (obj: object, msg: string) => void }
 }
 
-/** Any other model: no prompt, and the smallest window common among embedding models. */
-const UNKNOWN: ModelProfile = { query: '', passage: '', maxInputTokens: 512 }
-
-/** `hf.co/org/EmbeddingGemma:300m` -> `embeddinggemma` */
-export function ollamaModelFamily(model: string): string {
-  const last = model.slice(model.lastIndexOf('/') + 1)
-  const colon = last.indexOf(':')
-  return (colon === -1 ? last : last.slice(0, colon)).toLowerCase()
+/** The 0.9.1 env shape (`SPOOR_OLLAMA_URL`, `…_EMBED_MODEL`, `…_EMBED_DIMS`): provider `ollama`, catalog row. */
+export interface OllamaEnvOptions {
+  readonly baseUrl: string
+  readonly model: string
+  readonly dims: number
+  readonly fetch?: FetchFn
 }
 
 interface EmbedResponse {
   embeddings?: unknown
+  load_duration?: unknown
+}
+
+/** `keep_alive` as Ollama parses it: a bare number means seconds, a string needs a unit (`-1` alone would not). */
+export function ollamaKeepAlive(value: string): string | number {
+  return /^-?\d+$/.test(value) ? Number(value) : value
+}
+
+function isRowInput(opts: OllamaProviderInput | OllamaEnvOptions): opts is OllamaProviderInput {
+  return typeof opts.model === 'object'
 }
 
 export class OllamaProvider implements EmbeddingProvider {
-  readonly name = 'ollama' as const
-  readonly variant = ''
+  readonly name: string
+  readonly kind = 'ollama' as const
+  readonly remote = true
+  readonly hostClass = 'self_hosted' as const
+  readonly batch = { initial: 8, max: 32 }
+  /** A cold Ollama loads the model before it answers. */
+  readonly coldTimeoutMs = 120_000
+  readonly testTimeoutMs = 120_000
   readonly model: string
+  readonly variant: string
   readonly dims: number
   readonly maxInputTokens: number
+  readonly tag: string
+  /** Ollama's `load_duration` of the last answer in ms (the test embed shows it); null before the first. */
+  lastLoadMs: number | null = null
   readonly #baseUrl: string
-  readonly #profile: ModelProfile
+  readonly #queryPrefix: string
+  readonly #passagePrefix: string
+  readonly #sendDimensions: boolean
+  readonly #keepAlive: string | number | undefined
+  readonly #allowPlainHttp: boolean
+  readonly #secret: string | null
+  /** Check the destination before each request (section 9.5); not on the 0.9.1 env path. */
+  readonly #checkUrl: boolean
   readonly #fetch: FetchFn
+  readonly #lookup: LookupFn | undefined
+  readonly #logger: OllamaProviderInput['logger']
 
-  constructor(opts: { baseUrl: string; model: string; dims: number; fetch?: FetchFn }) {
-    this.#baseUrl = opts.baseUrl.replace(/\/+$/, '')
-    this.model = opts.model
-    this.dims = opts.dims
-    this.#profile = PROFILES[ollamaModelFamily(opts.model)] ?? UNKNOWN
-    this.maxInputTokens = this.#profile.maxInputTokens
-    this.#fetch = opts.fetch ?? ((input, init) => fetch(input, init))
+  /**
+   * From the provider config, the model row and the secret (section 4.2), or from the 0.9.1 env shape (provider
+   * `ollama`, the row from the catalog), which the env registry uses until the dynamic registry replaces it.
+   */
+  constructor(opts: OllamaProviderInput | OllamaEnvOptions) {
+    const input: OllamaProviderInput = isRowInput(opts)
+      ? opts
+      : {
+          provider: { id: 'ollama', baseUrl: opts.baseUrl },
+          model: catalogModelRow('ollama', opts.model, opts.dims),
+          fetch: opts.fetch,
+        }
+    const row = input.model
+    this.name = input.provider.id
+    this.model = row.model
+    this.variant = row.variant
+    this.dims = row.dims
+    this.maxInputTokens = row.maxInputTokens
+    this.tag = providerTag(this.name, this.model, this.variant, this.dims)
+    this.#baseUrl = input.provider.baseUrl.replace(/\/+$/, '')
+    this.#queryPrefix = row.queryPrefix
+    this.#passagePrefix = row.passagePrefix
+    this.#sendDimensions = sendsDimensions(row)
+    this.#keepAlive = input.provider.keepAlive ? ollamaKeepAlive(input.provider.keepAlive) : undefined
+    this.#allowPlainHttp = input.provider.allowPlainHttp === true
+    this.#secret = input.secret ? input.secret : null
+    this.#checkUrl = isRowInput(opts)
+    this.#fetch = input.fetch ?? ((url, init) => fetch(url, init))
+    this.#lookup = input.lookup
+    this.#logger = input.logger
   }
 
-  get tag(): string {
-    return providerTag(this.name, this.model, this.variant, this.dims)
+  /** 15 s + 1.5 s per input, at most 180 s (often a CPU). */
+  timeoutMs(inputs: number): number {
+    return Math.min(15_000 + 1_500 * inputs, 180_000)
   }
 
   /** No network call: Ollama loads a model on first use, and an outage only leaves embeddings pending. */
@@ -81,41 +144,74 @@ export class OllamaProvider implements EmbeddingProvider {
     return this.maxInputTokens >= 2048 ? Math.ceil(text.length / 3) : fallbackCount(text)
   }
 
-  async embedQuery(text: string): Promise<Float32Array> {
-    const [v] = await this.#embed([this.#profile.query + text])
+  async embedQuery(text: string, opts: EmbedOptions = {}): Promise<Float32Array> {
+    const signal = opts.signal ?? AbortSignal.timeout(this.timeoutMs(1))
+    const [v] = await this.#embed([this.#queryPrefix + text], signal)
     return v as Float32Array
   }
 
-  async embedPassages(texts: string[]): Promise<Float32Array[]> {
+  /** One request for up to `batch.max` texts (one job batch); more are split, all under the one signal. */
+  async embedPassages(texts: string[], opts: EmbedOptions = {}): Promise<Float32Array[]> {
+    const signal = opts.signal ?? AbortSignal.timeout(this.timeoutMs(Math.min(texts.length, this.batch.max)))
     const out: Float32Array[] = []
-    for (const b of batches(texts, BATCH)) {
-      out.push(...(await this.#embed(b.map((t) => this.#profile.passage + t))))
+    for (const b of batches(texts, this.batch.max)) {
+      out.push(
+        ...(await this.#embed(
+          b.map((t) => this.#passagePrefix + t),
+          signal,
+        )),
+      )
     }
     return out
   }
 
-  /** `POST /api/embed`; `truncate: false` so an input over the model's window fails instead of losing its tail. */
-  async #embed(input: string[]): Promise<Float32Array[]> {
-    const res = await this.#fetch(`${this.#baseUrl}/api/embed`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model: this.model, input, truncate: false }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    })
-    if (!res.ok) throw remoteError('ollama', res.status)
-    const rows = ((await res.json()) as EmbedResponse).embeddings
-    if (!Array.isArray(rows) || rows.length !== input.length) {
-      throw new Error(
-        `ollama embeddings response has ${Array.isArray(rows) ? rows.length : 'no'} vectors, expected ${input.length}`,
-      )
+  /**
+   * `POST /api/embed`; `truncate: false` so an input over the model's window fails (`too_long`) instead of losing
+   * its tail; `dimensions` only with `options.send_dimensions`; `keep_alive` when configured. The destination is
+   * checked first (section 9.5; the 0.9.1 env path, an operator's own URL, skips it). Errors are `ProviderError`s with Ollama's own `error` text, cleaned (section 3.6).
+   */
+  async #embed(input: string[], signal: AbortSignal): Promise<Float32Array[]> {
+    if (this.#checkUrl) await this.#assertDestination(signal)
+    const body: Record<string, unknown> = { model: this.model, input, truncate: false }
+    if (this.#keepAlive !== undefined) body.keep_alive = this.#keepAlive
+    if (this.#sendDimensions) body.dimensions = this.dims
+    const headers: Record<string, string> = { 'content-type': 'application/json' }
+    if (this.#secret !== null) headers.authorization = `Bearer ${this.#secret}`
+    const res = (await postJson(this.#fetch, {
+      url: `${this.#baseUrl}/api/embed`,
+      headers,
+      body,
+      signal,
+      cap: embeddingResponseCap(input.length, this.dims),
+      sanitize: { secrets: [this.#secret], baseUrl: this.#baseUrl, providerId: this.name },
+    })) as EmbedResponse | null
+    const vectors = checkVectors(res?.embeddings, input.length, this.dims)
+    this.#noteLoad(res?.load_duration)
+    return vectors
+  }
+
+  /** Refuse a blocked destination or a key over plain http, also by the addresses the host resolves to now. */
+  async #assertDestination(signal: AbortSignal): Promise<void> {
+    try {
+      const check = assertOutboundUrl(this.#baseUrl, {
+        withSecret: this.#secret !== null,
+        allowPlainHttp: this.#allowPlainHttp,
+        resolve: true,
+        lookup: this.#lookup,
+      })
+      await raceSignal(check, signal)
+      signal.throwIfAborted()
+    } catch (err) {
+      throw classifyNetwork(err)
     }
-    return rows.map((v: unknown) => {
-      if (!Array.isArray(v) || v.length !== this.dims) {
-        throw new Error(
-          `ollama returned a vector of width ${Array.isArray(v) ? v.length : 'none'}, expected ${this.dims} (check SPOOR_OLLAMA_EMBED_DIMS)`,
-        )
-      }
-      return l2normalize(Float32Array.from(v as number[]))
-    })
+  }
+
+  /** `load_duration` is in nanoseconds; a cold load explains a slow first batch. */
+  #noteLoad(raw: unknown): void {
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return
+    this.lastLoadMs = Math.round(raw / 1e6)
+    if (this.lastLoadMs > 0) {
+      this.#logger?.debug({ tag: this.tag, load_ms: this.lastLoadMs }, 'ollama loaded the model')
+    }
   }
 }

@@ -32,6 +32,7 @@ import { type AuditActor, systemActor, webActor, writeAudit } from '../../lib/au
 import { type DbOrTx, withTx } from '../../lib/db.js'
 import type { ServerDeps } from '../../lib/deps.js'
 import { ApiError } from '../../lib/errors.js'
+import { createSecrets, type Secrets } from '../../lib/secrets.js'
 import { VERSION } from '../../version.js'
 import type { UserContext } from '../auth/index.js'
 import type { JobContext, JobStats } from '../jobs/index.js'
@@ -79,6 +80,11 @@ export interface BackupServiceOptions {
   restore?: RestoreServiceOptions
   /** Single-project restore overrides (tests: a hook after the safety archive). */
   projectRestore?: ProjectRestoreOptions
+  /**
+   * The key ids of `SPOOR_SECRETS_KEY` / `_PREVIOUS` (backup.json `secrets_key_id`, the restore-prepare
+   * warnings). Default: built from config, the same keys the runtime's secrets box uses.
+   */
+  secrets?: Pick<Secrets, 'keyId' | 'previousKeyId'>
 }
 
 export type BackupAvailability =
@@ -120,6 +126,8 @@ export const toRetention = (b: BundleEntry): RetentionBundle => ({
 export class BackupService {
   readonly lock: HeavyLock
   readonly tools: PgTools
+  /** Key ids only (never a key): see {@link BackupServiceOptions.secrets}. */
+  readonly secrets: Pick<Secrets, 'keyId' | 'previousKeyId'>
   readonly #now: () => Date
   #probe: { at: number; value: PgToolsProbe } | null = null
   #background: Promise<void> = Promise.resolve()
@@ -137,6 +145,12 @@ export class BackupService {
         pgConnectionEnv(deps.config.DATABASE_URL),
       )
     this.#now = opts.now ?? (() => new Date())
+    this.secrets =
+      opts.secrets ??
+      createSecrets({
+        current: deps.config.SPOOR_SECRETS_KEY,
+        previous: deps.config.SPOOR_SECRETS_KEY_PREVIOUS,
+      })
   }
 
   /** `SPOOR_BACKUP_DIR`, null when unset. */
@@ -369,6 +383,7 @@ export class BackupService {
         logger: this.deps.logger,
         root,
         version: VERSION,
+        secretsKeyId: this.secrets.keyId(),
       },
       {
         kind,

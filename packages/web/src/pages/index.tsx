@@ -7,6 +7,7 @@ import { NotFound } from '../ui'
 export {
   AdminAuditPage,
   AdminBackupsPage,
+  AdminEmbeddingPage,
   AdminInvitesPage,
   AdminJobsPage,
   AdminProjectsPage,
