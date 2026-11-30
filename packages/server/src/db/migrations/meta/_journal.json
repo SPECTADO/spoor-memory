@@ -99,6 +99,20 @@
       "when": 1795887080934,
       "tag": "0013_live_sessions",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1796036956976,
+      "tag": "0014_embedding_queue",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1796038218734,
+      "tag": "0015_embedding_providers",
+      "breakpoints": true
     }
   ]
 }

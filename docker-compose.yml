@@ -36,7 +36,8 @@ services:
       SPOOR_ADMIN_PASSWORD: ${SPOOR_ADMIN_PASSWORD:?set SPOOR_ADMIN_PASSWORD in .env}
       SPOOR_ADMIN_NAME: ${SPOOR_ADMIN_NAME:-Admin}
       LOG_LEVEL: ${LOG_LEVEL:-info}
-      SPOOR_EMBEDDING_DEFAULT: ${SPOOR_EMBEDDING_DEFAULT:-local}
+      # empty = the admin UI decides the instance default, else local; a value locks it (embedding-providers.md 7.2)
+      SPOOR_EMBEDDING_DEFAULT: ${SPOOR_EMBEDDING_DEFAULT:-}
       SPOOR_EMBED_THREADS: ${SPOOR_EMBED_THREADS:-2}
       SPOOR_OPENAI_API_KEY: ${SPOOR_OPENAI_API_KEY:-}
       SPOOR_OPENAI_EMBED_MODEL: ${SPOOR_OPENAI_EMBED_MODEL:-}
@@ -47,6 +48,7 @@ services:
       SPOOR_OLLAMA_URL: ${SPOOR_OLLAMA_URL:-}
       SPOOR_OLLAMA_EMBED_MODEL: ${SPOOR_OLLAMA_EMBED_MODEL:-}
       SPOOR_OLLAMA_EMBED_DIMS: ${SPOOR_OLLAMA_EMBED_DIMS:-}
+      SPOOR_OLLAMA_AUTO_PULL: ${SPOOR_OLLAMA_AUTO_PULL:-}
       SPOOR_TRUST_PROXY: ${SPOOR_TRUST_PROXY:-}
       SPOOR_PUSH_CONCURRENCY: ${SPOOR_PUSH_CONCURRENCY:-}
       SPOOR_UPDATE_CHECK: ${SPOOR_UPDATE_CHECK:-}
@@ -56,6 +58,12 @@ services:
       SPOOR_PG_BIN_DIR: ${SPOOR_PG_BIN_DIR:-/usr/lib/postgresql/17/bin}
       # one-click update: empty = off; the same value reaches the updater service below
       SPOOR_UPDATER_SECRET: ${SPOOR_UPDATER_SECRET:-}
+      # encrypts provider API keys stored in the database (ADR-0067); empty = keys come from env only.
+      # The _FILE variants read a mounted file (Docker secrets); set a variable or its _FILE, not both
+      SPOOR_SECRETS_KEY: ${SPOOR_SECRETS_KEY:-}
+      SPOOR_SECRETS_KEY_FILE: ${SPOOR_SECRETS_KEY_FILE:-}
+      SPOOR_SECRETS_KEY_PREVIOUS: ${SPOOR_SECRETS_KEY_PREVIOUS:-}
+      SPOOR_SECRETS_KEY_PREVIOUS_FILE: ${SPOOR_SECRETS_KEY_PREVIOUS_FILE:-}
     networks: [default, updater]
     volumes:
       # a named volume; a bind mount (./backups:/var/lib/spoor/backups) works too if uid 1000 can write it

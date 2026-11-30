@@ -63,10 +63,24 @@ export interface EmbeddingProvider {
   readonly maxInputTokens: number; // 512 for e5; 8191 openai; 32000 voyage; 2048 ollama embeddinggemma
   ready(): Promise<void>;          // load model / check key; readiness gate for /healthz
   countTokens(text: string): number;               // chunker only
-  embedQuery(text: string): Promise<Float32Array>;  // L2-normalised
-  embedPassages(texts: string[]): Promise<Float32Array[]>; // L2-normalised, same order
+  embedQuery(text: string, opts?: { signal?: AbortSignal }): Promise<Float32Array>;  // L2-normalised
+  embedPassages(texts: string[], opts?: { signal?: AbortSignal }): Promise<Float32Array[]>; // same order
+  // 0.10 (embedding-providers.md §4.1): kind, remote, hostClass, batch {initial, max}, timeoutMs(n),
+  // coldTimeoutMs, testTimeoutMs
 }
 ```
+- **Errors (0.10, ADR-0073).** Every provider throws `ProviderError {kind, status?, message, retryAfterMs?}`
+  (`providers/errors.ts`), with `message = <kind>: <text>`. The text is a short field of the provider's JSON error
+  body (`error`, `error.message`, `message`, `errors[0].message`, read with a 64 KiB cap) or the HTTP status line,
+  or for a network failure a fixed text from `err.code` (`connection refused`, `host not found`, ...). It is
+  cleaned before it is stored or logged: the provider's key in every form, `Bearer …`, `sk-…`, `AIza…`, `key=`,
+  `token=` and opaque 32+ character runs become `[redacted]`, the base URL and host become `<provider id>`,
+  control characters go, and it is cut to 300 characters. This replaces the 0.9 rule "the status, never the
+  body": instance admins see the cleaned text (Status and Embedding pages, `job_runs`), project members only the
+  kind. A wrong vector width is `dims_mismatch` (`the model returned width 1024, the model is set to 768`).
+  Every request passes the caller's abort signal to `fetch`, refuses redirects and caps the response body
+  (`inputs × dims × 24 B + 64 KiB`). `embedPassages` sends **one request** when `texts.length <= batch.max`
+  (32 Ollama, 128 OpenAI and Voyage, 16 local); the embedding queue never asks for more.
 - **local** (default; always available, no key): `pipeline('feature-extraction',
   'Xenova/multilingual-e5-small', { dtype: 'q8', session_options: { intraOpNumThreads:
   SPOOR_EMBED_THREADS ?? 2 } })`. It runs with `env.localModelPath = SPOOR_MODEL_DIR`,
@@ -87,11 +101,11 @@ export interface EmbeddingProvider {
 - **openai** (enabled when `SPOOR_OPENAI_API_KEY` is set): `POST /v1/embeddings`. The model comes from
   `SPOOR_OPENAI_EMBED_MODEL` (default `text-embedding-3-small`) and the dims from
   `SPOOR_OPENAI_EMBED_DIMS` (default 1536, sent as `dimensions` for the `text-embedding-3*` models, the only
-  ones that accept it). Batches of 64.
+  ones that accept it). One request per call up to 128 inputs (0.9: batches of 64).
   `countTokens = ceil(chars/3)`.
 - **voyage** (enabled when `SPOOR_VOYAGE_API_KEY` is set): `POST https://api.voyageai.com/v1/embeddings`
   with `input_type: 'query' | 'document'`. The model comes from `SPOOR_VOYAGE_EMBED_MODEL` and the dims
-  from `SPOOR_VOYAGE_EMBED_DIMS` (sent as `output_dimension`). Batches of 64. Model names and defaults
+  from `SPOOR_VOYAGE_EMBED_DIMS` (sent as `output_dimension`). One request per call up to 128 inputs. Model names and defaults
   must be verified against the vendor docs at implementation time.
 - **ollama** (enabled when `SPOOR_OLLAMA_URL` is set, ADR-0026): `POST {url}/api/embed` with
   `{ model, input, truncate: false }`, no key. The model comes from `SPOOR_OLLAMA_EMBED_MODEL` (default
@@ -99,21 +113,88 @@ export interface EmbeddingProvider {
   width is refused). Ollama adds no task prompt, so the provider does, by model family (the name without path
   and `:tag`): `embeddinggemma` gets `task: search result | query: ` and `title: none | text: `,
   `nomic-embed-text` (also `-v2-moe`) gets `search_query: ` and `search_document: `, any other model gets
-  none. Without its prompts embeddinggemma ranks clearly worse (body MRR 0.72 against 0.97). Batches of 32.
+  none. Without its prompts embeddinggemma ranks clearly worse (body MRR 0.72 against 0.97). One request per
+  call up to 32 inputs; the queue starts at 8 (embedding-providers.md §3.5).
   Ollama exposes no tokenizer: `countTokens = ceil(chars/3)` for the 2048-token models and the conservative
   one-per-code-point count for the others (`maxInputTokens` 512), so `truncate: false` never rejects a
   chunk. `ready()` makes no request. Tag: `ollama:embeddinggemma/768`.
+- **Providers built from a model row (0.10, ADR-0071; embedding-providers.md §4.3).** `OpenAICompatibleProvider`
+  (`providers/openai-compatible.ts`), `CloudflareProvider` (`providers/cloudflare.ts`) and `GeminiProvider`
+  (`providers/gemini.ts`) share the base `RowProvider` (`providers/row-provider.ts`). Each is built from the
+  effective provider config, the model row (model, variant, dims, window, prefixes, options) and the decrypted
+  secret, which it keeps in a `#private` field. The row's prefixes are added to every query and passage, and
+  `countTokens` is `ceil(chars/3)` for windows of at least 2048 tokens and the one-per-code-point count below.
+  Before each request, `assertOutboundUrl` checks the destination after a DNS lookup (§9.5 of that design), and
+  the request then goes out with `redirect: 'error'` and the response caps. `ready()` only checks that a
+  required key is there. A config the class cannot use (a bad model name or account id, no `base_url`) throws
+  `ProviderConfigError` when the object is built.
+  - **openai / openai_compatible:** `POST {base}/embeddings` with `{model, input, encoding_format: 'float'}`,
+    plus `dimensions` when the row has `send_dimensions`. `encoding_format` is left out when the provider sets
+    `send_encoding_format: false`. The base is fixed for `openai` (`https://api.openai.com/v1`, key required)
+    and is the admin's `base_url` for `openai_compatible` (key optional, `self_hosted` on a loopback, RFC 1918
+    or single-label host, `vendor` otherwise). Batches: 64/128 for openai, 16/64 for compatible servers, which
+    get the longer timeouts of §3.5 and a 120 s cold timeout.
+  - **cloudflare:** `POST https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}` with the
+    API token as bearer. The model id is kept as is (`@cf/baai/bge-m3`), and `buildPath` refuses any name that
+    changes the path. The body follows the row's `request_format`: `text` gives `{text, pooling?}` (BGE, Qwen3),
+    `input` gives `{input, dimensions?}` (embeddinggemma-2) and `contexts` gives `{contexts: [{text}]}`. The
+    answer is the `{success, errors, result}` envelope, with `result.data` as `number[][]` or as
+    `[{index, embedding}]`. `success: false` is an error even with HTTP 200. `truncate_inputs` is never sent.
+    Batches: 32/100.
+  - **gemini:** `POST https://generativelanguage.googleapis.com/v1beta/models/{model}:batchEmbedContents` with
+    the key in `x-goog-api-key`, never in the URL. Each request is
+    `{model: 'models/{model}', content: {parts: [{text}]}, embedContentConfig: {outputDimensionality, taskType?}}`.
+    `outputDimensionality` is always sent, because the default 3072 is more than Spoor stores. `taskType` comes
+    from the row's `task_type_query` / `task_type_passage` (gemini-embedding-001). gemini-embedding-2 takes no
+    task type, so its prompts come from the row's prefixes. The answer is `{embeddings: [{values}]}` in request
+    order. Every vector is normalised, since 001 below 3072 is not. Batches: 32/100 (the docs give no limit).
+  The registry wiring (`buildProvider` per kind) comes with the dynamic registry.
 - Remote providers send chunk text off the instance (for `ollama`, to the configured host). The settings UI says this before an admin
   selects one.
-- The registry builds providers once from env. `SPOOR_EMBEDDING_DEFAULT` (default `local`) is the
-  provider new projects get. A project's `settings.embedding.provider` names the provider it uses.
-  Every chunk row carries `model = provider.tag`. Search and dedupe read only rows with
+- **The registry (0.10, ADR-0066, ADR-0069; embedding-providers.md §6.5 and §7).** `DynamicEmbeddingRegistry`
+  (`providers/registry.ts`) serves one immutable snapshot: one provider object per enabled model of an enabled
+  provider, built by `buildProvider(row, provider, secret)` from the `embedding_models` row, the effective provider
+  config and the decrypted secret. The tables are `embedding_providers` and `embedding_models`; env is an
+  in-memory overlay (`providers/env.ts`): a variable **set and non-empty in the raw environment** beats the
+  database, which beats the built-in default, field by field, and locks the field. The zod defaults of
+  `SPOOR_OPENAI_EMBED_*` and `SPOOR_OLLAMA_EMBED_*` are the built-in layer and lock nothing. Env-enabled
+  providers (`openai`, `voyage`, `ollama`) are always enabled; their env model is the provider's default model
+  while env names it (otherwise while the database names none).
+  - **Startup:** after the migrations, `seedEmbeddingConfig` (`providers/seed.ts`) inserts, under the advisory
+    lock `spoor-embedding-config`, the built-in `local` rows when missing, each env provider, and each env model
+    with exactly 0.9.1's tag, prompts, window and request options (`envModelProfile`: Ollama names outside the
+    three families 0.9.1 had prompts for keep no prompt and 512 tokens). It never changes an existing row and
+    never fails startup. Then `reload()` builds the snapshot, before `_shared` (which needs the default).
+  - **Reload:** reads both tables and `instance_settings` in one repeatable-read transaction, applies the env
+    overlay, opens stored secrets (lib/secrets.ts), and swaps the snapshot in one assignment. An object whose
+    inputs (provider config, model row, `secret_enc`, never the plaintext) did not change is reused. In-flight
+    work keeps its object. A row with an unsafe tag is skipped (`invalid_tag`); a model that cannot embed now
+    (`secret_unavailable`, `env_conflict`, a kind not wired yet) stays listed as an `UnusableModel` whose `state`
+    tells embed-pending to skip it and whose `ready()` resolves.
+  - **Across processes:** every config write replaces `instance_settings.embedding_generation` with a fresh
+    uuid in its transaction (`bumpEmbeddingGeneration`). Every process reads the id every 15 s and at each
+    embed-pending and re-embed run (`refreshIfStale`), and reloads when it differs (`!==`, so a restored older id
+    reloads too). A failed reload keeps the old snapshot. A project write that names a model the snapshot does
+    not know reloads first (`forSettingsFresh`).
+  - **The instance default:** the default model of the provider `SPOOR_EMBEDDING_DEFAULT` names (no default
+    value; any provider id; an id configured nowhere is a startup error), else
+    `instance_settings.embedding.default_model`, else `local`. An unusable default stays the default (its
+    chunks wait as pending); only a missing or disabled one falls back to `local`, with a warning.
+  - `createEmbeddingRegistry(config)` (tests) freezes the env-only snapshot.
+
+  A project's `settings.embedding.provider` names the provider it uses (and `model` a pinned model, §10.3 of
+  embedding-providers.md). Every chunk row carries `model = provider.tag`. Search and dedupe read only rows with
   `model = projects.embedding_model`, so vectors from any other model are ignored.
 
 ## 3. Write path, pending embeddings, re-embed
 
 - **Write**: read the project's `embedding_model` / `embedding_target`, chunk the item, then call
-  `embedPassages` for those models *before* opening the transaction, with a 20 s timeout. Then, in one
+  `embedPassages` for those models *before* opening the transaction, with a 20 s timeout that aborts the
+  request. A model that is backing off (embedding-providers.md §3.3; read from `embedding_model_health`, cached
+  for 10 s per process) is not called at all: its chunks are stored pending at once, so writes do not wait 20 s
+  each while a provider is down. An inline success clears the model's backoff; an inline failure records the
+  model's last error only (never a backoff or a chunk attempt). Pending chunks carry the tag's dims (the
+  provider's, else the tag's `/<dims>` suffix) and are due at `-infinity`. Then, in one
   transaction: `SELECT embedding_model, embedding_target FROM projects WHERE id=$p FOR SHARE` (this
   serialises against the re-embed cut-over, which takes `FOR UPDATE`), then OCC update + revision +
   chunks + wikilink edges + audit. Chunks are written for **every** model in the locked set; a model that
@@ -126,13 +207,40 @@ export interface EmbeddingProvider {
   `embedding_pending` ([api.md](api.md) §7.2). The items are findable by keyword at once and by meaning after the job has run.
   The cause was the import of an existing repository: embedding up to 100 files inline kept one request open for minutes on the
   single process-wide embedding queue (ADR-0027).
-- **embed-pending job** (every minute): select up to 16 chunks with the local provider and up to 64 with a remote one (OpenAI, Voyage, Ollama):
-  a local batch must finish inside `EMBED_TIMEOUT_MS` (a timed-out batch is thrown away and retried a minute later) and must not hold the
-  embedding queue that query embeddings share. It takes chunks
-  `WHERE embedding IS NULL AND model = <a tag in use that has a provider>` and embed them. It updates with
-  `UPDATE chunks SET embedding = $v WHERE id = $id AND embedding IS NULL`. This is idempotent; a chunk
-  deleted meanwhile updates 0 rows. Tags with no provider in this image are skipped (see the default-model
-  upgrade below).
+- **embed-pending job** (every minute, 4-minute budget; embedding-providers.md §3, ADR-0075): the only background
+  embedding path. It runs the **embedding queue** (`modules/search/embed-queue.ts`) over the due chunks,
+  `embedding IS NULL AND embed_next_at <= now()`, in the order `embed_next_at, id` (index `chunks_pending_idx`):
+  - Every tag with due chunks and a usable provider gets turns; the next request goes to the tag that used the
+    least request time in this run, so a slow Ollama does not hold back a fast model. Tags with no provider here
+    (`skipped_tags`), in a delaying state, or whose model is backing off (`backoff_tags`) are skipped.
+  - One HTTP request per batch, with its own timeout that aborts the `fetch` (`timeoutMs(n)`, e.g. Ollama
+    15 s + 1.5 s per input; the provider's cold timeout for the first request after 10 idle minutes). The batch
+    size comes from a per-process tuner (`tuner.ts`): it starts at the provider's `batch.initial`, halves on a
+    timeout or a rate limit, and doubles after 3 fast successes, never above `batch.max`. No request starts that
+    cannot finish before the run's deadline, and the lease is renewed before every request.
+  - Every successful request is written at once (`UPDATE ... WHERE embedding IS NULL`, clearing `embed_error`):
+    partial successes are kept.
+  - A provider-level failure (`unreachable`, `auth`) backs off every model of the provider, a model-level one
+    (`not_found`, `rate_limited`, `dims_mismatch`) the model: `embedding_model_health.backoff_until = now() +
+    max(min(2^(f-1) minutes, 30 min), Retry-After)`. Neither counts against a chunk.
+  - A timeout is never bisected: it halves the size for later requests and ends the tag's turn in this run.
+  - An input-level failure (`too_long`, `bad_input`, `server`, `bad_response`) is **bisected**. A failing chunk
+    is blamed only when the same tag had a successful request in this run (**blame needs proof**); without one,
+    an embed of a fixed probe text decides: a success is the proof, a failure makes it **systemic** (a wrong
+    request format, an unsupported field): the model backs off and no chunk gets an attempt. Three failed leaves
+    in a row with no success between stop the bisection.
+  - A blamed chunk gets `embed_attempts + 1`, its error and `embed_next_at = now() + min(2^attempts min, 6 h)`.
+    The 8th blamed failure, or at once an input over the model's window (`too_long`), **parks** it:
+    `embed_next_at = 'infinity'`, never read again until an admin retries it or a request-relevant setting of the
+    provider changes. A lone chunk that times out with nothing proven in the run gets no attempt; it is moved
+    behind the others (`embed_next_at = now()`) and the tag's timeout is doubled (a slow, cold model).
+  - An abort from the job's own signal (shutdown, lost lease) ends the run without recording anything.
+
+  Before 0.10 the job read the lowest-id 64 chunks of a tag every run and gave up on the tag at the first failed
+  batch, under one 20 s timeout for the whole batch: a batch that always failed or timed out (Ollama on a CPU)
+  blocked every later chunk of the tag for ever. Run recording is in [cleanup-and-jobs.md](cleanup-and-jobs.md)
+  §4; per-model health (last success, last error, backoff, batch size, latency) is in `embedding_model_health`
+  ([data-model.md](data-model.md)).
 - **Consistency sweep** (hourly, inside the `cleanup` job): items with no chunk for the active model at
   their current revision (`NOT EXISTS (… c.model = embedding_model AND c.item_revision = i.revision)`) are
   re-chunked, at most 200 per run, and counted in `job_runs.stats.rechunked`. Nothing should match; a
@@ -146,23 +254,30 @@ export interface EmbeddingProvider {
   1. If the target's HNSW index is missing, create it:
      `CREATE INDEX CONCURRENTLY IF NOT EXISTS chunks_hnsw_<md5(tag)[0:12]> ON chunks USING hnsw
      ((embedding::vector(<dims>)) vector_cosine_ops) WITH (m=16, ef_construction=64) WHERE model = '<tag>'`.
-     This runs outside a transaction. An index left invalid by a crash is dropped and recreated.
+     This runs outside a transaction. An index left invalid by a crash is dropped and recreated. Since 0.10
+     project create also ensures the index of the new project's model (cheap when it exists), so a project
+     created directly on a model no other project uses does not run vector search as a sequential scan.
   2. Pick the next 16 items with no current target chunks:
      `SELECT i.id FROM items i WHERE i.project_id=$p AND NOT EXISTS (SELECT 1 FROM chunks c WHERE
      c.item_id=i.id AND c.model=$target AND c.item_revision=i.revision) ORDER BY i.id LIMIT 16`.
-     Re-chunk each with the target provider's tokenizer and embed it. In one transaction per item,
-     delete that item's target chunks and insert the new ones.
+     Re-chunk each with the target provider's tokenizer. In one transaction per item, delete that item's target
+     chunks and insert the new ones **without vectors**, due at `now()` (0.10, ADR-0065: the re-embed job never
+     calls the provider; fresh writes, due at `-infinity`, go first). Then nudge `embed-pending`.
   3. When step 2 returns nothing, run one transaction that takes `FOR UPDATE` on the project row and
-     re-checks: no item without target chunks at its current revision **and** no target chunk with
-     `embedding IS NULL` (a remote provider that failed leaves NULL chunks, which are not done). Only then
-     set `embedding_model = target, embedding_target = NULL`. Search switches atomically here. While
-     NULL target chunks remain, `embed-pending` fills them and the job retries the cut-over next minute.
+     re-checks: no item without target chunks at its current revision, every target chunk embedded **or
+     parked**, and the target model not backing off. Only then set `embedding_model = target,
+     embedding_target = NULL`. Search switches atomically here. A parked chunk only lacks a vector; full-text
+     search still finds its item. While target chunks are pending, `embed-pending` fills them and the job retries
+     the cut-over next minute.
   4. Delete the old-model chunks of the project in batches of 1000. If no project uses the old tag any
      more, `DROP INDEX CONCURRENTLY` its HNSW index.
 
   Writes during a re-embed build chunks for both the active and the target model (§1.8), under the
   `FOR SHARE` lock above, so no write can commit chunks for a model set that a cut-over has replaced, and
-  the job converges. Every step can be re-run after a crash. Progress shows as `job_runs.stats.remaining`.
+  the job converges. Every step can be re-run after a crash. Progress is counted in chunks (0.10):
+  `GET /projects/:slug` and `GET /projects/:slug/jobs` return `target_pending` (target chunks without a vector,
+  not parked) and `target_total` next to `remaining` (items without a target chunk), and the job's stats carry
+  `remaining`, `pending` and `parked`.
 - **Default-model upgrade** (a new image ships a different local model or variant): the image carries
   only the new weights, so no provider exists for the projects' active tag until the cut-over. During
   that window the project runs **FTS-only**: `embedQuery` for the active tag is impossible, so search and

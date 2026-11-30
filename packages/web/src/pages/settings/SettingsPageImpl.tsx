@@ -5,11 +5,22 @@
  */
 import type { ProjectJson } from '@spoor/shared'
 import { useState } from 'react'
-import { Link, useNavigate, useSearchParams } from 'react-router'
+import { useNavigate } from 'react-router'
 import { useDeleteProject, useMe, useProject } from '../../api/hooks'
 import { RequireRole } from '../../components/RequireRole'
 import { isShared, useProjectSlug } from '../../lib/paths'
-import { Button, ConfirmDialog, cx, ErrorState, NotFound, PageHeader, SkeletonRows, useToast } from '../../ui'
+import {
+  Button,
+  ConfirmDialog,
+  ErrorState,
+  NotFound,
+  PageHeader,
+  SkeletonRows,
+  type TabItem,
+  Tabs,
+  useTabParam,
+  useToast,
+} from '../../ui'
 import { AuditPanel } from './AuditPanel'
 import { EmbeddingPanel } from './EmbeddingPanel'
 import { ExportImportPanel } from './ExportImportPanel'
@@ -32,14 +43,8 @@ function SettingsBody() {
   const shared = isShared(slug)
   const me = useMe()
   const project = useProject(slug)
-  const [params] = useSearchParams()
-
-  if (project.isPending) return <SkeletonRows rows={4} />
-  if (project.isError || !project.data)
-    return <ErrorState error={project.error} onRetry={() => project.refetch()} />
-
   const isIa = me.data?.user.is_admin === true
-  const tabs: { key: Tab; label: string }[] = [
+  const tabs: TabItem<Tab>[] = [
     { key: 'general', label: 'General' },
     ...(shared
       ? []
@@ -51,31 +56,19 @@ function SettingsBody() {
     { key: 'audit', label: 'Audit log' },
     ...(isIa && !shared ? [{ key: 'danger' as const, label: 'Danger zone' }] : []),
   ]
-  const asked = params.get('tab')
-  const tab = tabs.find((t) => t.key === asked)?.key ?? 'general'
+  const tab = useTabParam(
+    tabs.map((t) => t.key),
+    'general',
+  )
+
+  if (project.isPending) return <SkeletonRows rows={4} />
+  if (project.isError || !project.data)
+    return <ErrorState error={project.error} onRetry={() => project.refetch()} />
 
   return (
     <section>
       <PageHeader title={`${project.data.name} settings`} />
-      <nav aria-label="Settings sections" className="mb-6">
-        <ul className="flex flex-wrap gap-1 border-b border-border">
-          {tabs.map((t) => (
-            <li key={t.key}>
-              <Link
-                to={`?tab=${t.key}`}
-                replace
-                aria-current={t.key === tab ? 'page' : undefined}
-                className={cx(
-                  '-mb-px block border-b-2 px-3 py-2 text-sm hover:bg-surface-2',
-                  t.key === tab ? 'border-accent font-medium text-accent' : 'border-transparent',
-                )}
-              >
-                {t.label}
-              </Link>
-            </li>
-          ))}
-        </ul>
-      </nav>
+      <Tabs label="Settings sections" tabs={tabs} current={tab} />
       {tab === 'general' && (
         <div className="space-y-10">
           <SettingsForm project={project.data} />

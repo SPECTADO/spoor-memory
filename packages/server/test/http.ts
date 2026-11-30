@@ -9,6 +9,7 @@ import type { Db } from '../src/lib/db.js'
 import type { BackupServiceOptions } from '../src/modules/backup/index.js'
 import type { DeviceServiceOptions } from '../src/modules/device/index.js'
 import type { LiveServiceOptions } from '../src/modules/live/index.js'
+import type { EmbeddingModuleOptions } from '../src/modules/search/index.js'
 import type { ExportTaskOptions } from '../src/modules/transfer/index.js'
 import type { UpdateServiceOptions } from '../src/modules/update/index.js'
 import type { Ports } from '../src/ports.js'
@@ -47,6 +48,8 @@ export interface TestAppOptions {
   live?: LiveServiceOptions
   /** One-click update overrides (this server's version, short polls and timeouts). */
   update?: UpdateServiceOptions
+  /** Embedding admin overrides (the secrets box, a fake fetch and lookup, a limiter, the Ollama manager). */
+  embedding?: EmbeddingModuleOptions
 }
 
 export function testApp(opts: TestAppOptions = {}) {
@@ -64,6 +67,7 @@ export function testApp(opts: TestAppOptions = {}) {
       exports: opts.exports,
       live: opts.live,
       update: opts.update,
+      embedding: opts.embedding,
     },
   )
   const app = createApp({ config, logger, state, ports, modules })

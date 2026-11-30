@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import {
   dedupeDefaults,
   dedupeOrderIssue,
+  defaultsKey,
+  type EmbeddingDefaultsRow,
   embeddingModelKey,
   mergeSettings,
   projectSettings,
@@ -201,5 +203,106 @@ describe('recallMinCos', () => {
     expect(recallMinCos('voyage:voyage-3/1024')).toBeNull()
     expect(recallMinCos(null)).toBeNull()
     expect(recallMinCos('nonsense')).toBeNull()
+  })
+})
+
+describe('settings.embedding.model (0.10.0, embedding-providers.md section 10.3)', () => {
+  const pinned = 'ollama:embeddinggemma/768'
+
+  it('is optional: 0.9.1 settings (provider only) still parse and resolve as before', () => {
+    expect(projectSettings.parse({ embedding: { provider: 'ollama' } }).embedding).toEqual({
+      provider: 'ollama',
+    })
+    expect(resolveProjectSettings({ embedding: { provider: 'ollama' } }).embedding).toEqual({
+      provider: 'ollama',
+    })
+  })
+
+  it('takes a model tag, and refuses anything that is not one', () => {
+    expect(projectSettings.parse({ embedding: { provider: 'ollama', model: pinned } }).embedding.model).toBe(
+      pinned,
+    )
+    for (const bad of ["x'; DROP", 'a b', '', 'x'.repeat(201), 42])
+      expect(projectSettingsPatch.safeParse({ embedding: { model: bad } }).success, String(bad)).toBe(false)
+    expect(projectSettingsPatch.parse({ embedding: { model: pinned } })).toEqual({
+      embedding: { model: pinned },
+    })
+    expect(projectSettings.safeParse({ embedding: { model: null } }).success).toBe(false) // never stored as null
+  })
+
+  it('a patch pins with a tag and unpins with null (the key is removed, not stored as null)', () => {
+    expect(mergeSettings({ embedding: { provider: 'ollama' } }, { embedding: { model: pinned } })).toEqual({
+      embedding: { provider: 'ollama', model: pinned },
+    })
+    const unpinned = mergeSettings(
+      { embedding: { provider: 'ollama', model: pinned } },
+      { embedding: { model: null } },
+    )
+    expect(unpinned).toEqual({ embedding: { provider: 'ollama' } })
+    expect(projectSettings.safeParse(unpinned).success).toBe(true)
+    expect(mergeSettings({ embedding: { model: pinned } }, { embedding: { model: null } })).toEqual({})
+    expect(mergeSettings({}, { embedding: { model: null } })).toEqual({})
+    expect(settingsPatchPaths({ embedding: { model: null } })).toEqual(['embedding.model'])
+  })
+})
+
+describe('defaultsKey (ADR-0072)', () => {
+  const gemmaRow: EmbeddingDefaultsRow = {
+    kind: 'ollama',
+    family: 'embeddinggemma',
+    dims: 768,
+    query_prefix: 'task: search result | query: ',
+    passage_prefix: 'title: none | text: ',
+  }
+  const e5 = { threshold: 0.87, related_min_cos: 0.7, refuse_threshold: null }
+  const gemma = { threshold: 0.75, related_min_cos: 0.5, refuse_threshold: 0.9 }
+
+  it('with a row: measured values only for the measured kind, family, width and prompts', () => {
+    expect(defaultsKey('ollama:embeddinggemma/768', gemmaRow)).toBe('ollama:embeddinggemma@768')
+    // the provider id does not matter, the kind does: a second Ollama provider gets the values
+    expect(defaultsKey('ollama-gpu:embeddinggemma/768', gemmaRow)).toBe('ollama:embeddinggemma@768')
+    expect(dedupeDefaults('ollama-gpu:embeddinggemma/768', gemmaRow)).toEqual(gemma)
+    expect(recallMinCos('ollama-gpu:embeddinggemma/768', gemmaRow)).toBe(0.45)
+    // another width (Matryoshka 512)
+    expect(defaultsKey('ollama:embeddinggemma/512', { ...gemmaRow, dims: 512 })).toBeNull()
+    // the same family without prompts (an LM Studio server)
+    const lm = { ...gemmaRow, kind: 'openai_compatible', query_prefix: '', passage_prefix: '' }
+    expect(defaultsKey('lmstudio:embeddinggemma/768', lm)).toBeNull()
+    expect(dedupeDefaults('lmstudio:embeddinggemma/768', lm)).toEqual(e5)
+    // Ollama with other prompts (a variant)
+    expect(defaultsKey('ollama:embeddinggemma@v2/768', { ...gemmaRow, query_prefix: 'q: ' })).toBeNull()
+    // Cloudflare's embeddinggemma-2 is another family
+    expect(
+      defaultsKey('cf:@cf/google/embeddinggemma-2/768', {
+        ...gemmaRow,
+        kind: 'cloudflare',
+        family: 'embeddinggemma-2',
+      }),
+    ).toBeNull()
+    // a custom model without a family is never calibrated
+    expect(defaultsKey('lmstudio:x/768', { ...gemmaRow, family: null })).toBeNull()
+    expect(recallMinCos('lmstudio:x/768', { ...gemmaRow, family: null })).toBeNull()
+  })
+
+  it('the row wins over the name: a tag that looks like embeddinggemma but whose row says otherwise', () => {
+    expect(dedupeDefaults('ollama:embeddinggemma/768', { ...gemmaRow, passage_prefix: '' })).toEqual(e5)
+  })
+
+  it('without a row: the 0.9.1 name-based derivation, for the ollama and local providers only', () => {
+    expect(defaultsKey('ollama:embeddinggemma/768')).toBe('ollama:embeddinggemma@768')
+    expect(defaultsKey('ollama:hf.co/org/EmbeddingGemma:300m/768')).toBe('ollama:embeddinggemma@768')
+    expect(defaultsKey('local:Xenova/multilingual-e5-small@q8/384')).toBe('local:multilingual-e5-small@384')
+    expect(defaultsKey('openai:embeddinggemma/768')).toBeNull()
+    expect(defaultsKey('ollama-gpu:embeddinggemma/768')).toBeNull()
+    expect(defaultsKey('ollama:embeddinggemma/512')).toBe('ollama:embeddinggemma@768') // the name decides, as 0.9.1
+    expect(defaultsKey('ollama:nomic-embed-text/768')).toBeNull()
+    expect(defaultsKey('nonsense')).toBeNull()
+    expect(defaultsKey(null)).toBeNull()
+    expect(defaultsKey()).toBeNull()
+  })
+
+  it('resolveProjectSettings takes the row too', () => {
+    expect(resolveProjectSettings({}, 'ollama-gpu:embeddinggemma/768', gemmaRow).dedupe).toEqual(gemma)
+    expect(resolveProjectSettings({}, 'ollama-gpu:embeddinggemma/768').dedupe).toEqual(e5)
   })
 })

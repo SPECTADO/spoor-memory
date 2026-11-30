@@ -14,7 +14,9 @@ import {
   itemSlug,
   parseHandle,
   projectSettingsPatch,
+  providerOfTag,
   refHandle,
+  SETTINGS_DEFAULTS,
   spaces,
   uniqueSlug,
 } from '@spoor/shared'
@@ -24,10 +26,11 @@ import { webActor, writeAudit } from '../../lib/audit.js'
 import { isUniqueViolation, pgError, type Tx, withTx } from '../../lib/db.js'
 import type { ServerDeps } from '../../lib/deps.js'
 import { ApiError } from '../../lib/errors.js'
-import type { Space } from '../../ports.js'
+import type { EmbeddingProvider, Space } from '../../ports.js'
 import type { UserContext } from '../auth/index.js'
 import { canonicalFrontmatter, itemHandle } from '../items/index.js'
 import { type ProjectRow, resolveSettings } from '../projects/index.js'
+import { embeddingSettingsFor, lockAssignable, resolveModelFresh } from '../search/assignable.js'
 import {
   cleanClient,
   type FileItem,
@@ -65,6 +68,13 @@ export interface ImportOptions {
    * ordinary project instead of being refused.
    */
   sharedAsProject?: boolean
+  /**
+   * When the archive's embedding model is not assignable here (target `new`; embedding-providers.md sections
+   * 10.3 and 13): `provider_default` (a transfer import) falls back to the provider's default model, else to the
+   * instance default; `same_remote` (a project restore) to an assignable model with the archive's `remote` value,
+   * else `local`, never silently to a remote model. Each fallback is an import note.
+   */
+  embeddingFallback?: 'provider_default' | 'same_remote'
 }
 
 /** What the chunk step at the end of the import transaction needs for one item. */
@@ -163,6 +173,73 @@ export async function importArchive(deps: ServerDeps, o: ImportOptions): Promise
 
 // ---- project resolution (shared by both kinds) ------------------------------------------------------------
 
+/**
+ * The embedding model a new project from an archive gets (embedding-providers.md sections 10.3 and 13): the
+ * archive's `settings.embedding` when it is assignable here, else the fallback of `mode`, with a note. An archive
+ * without `settings.embedding` (a Markdown folder, an archive without the key) follows the instance default.
+ * Every candidate is checked with `FOR SHARE` on its model row (`lockAssignable`).
+ */
+async function archiveEmbedding(
+  tx: Tx,
+  deps: ServerDeps,
+  stored: Record<string, unknown>,
+  mode: 'provider_default' | 'same_remote',
+): Promise<{
+  model: EmbeddingProvider
+  embedding: { provider: string; model?: string } | null
+  notes: string[]
+}> {
+  const registry = deps.ports.embeddings
+  const instanceDefault = registry.defaultProvider
+  const named = (stored.embedding ?? null) as { provider?: unknown; model?: unknown } | null
+  const usable = async (m: EmbeddingProvider | undefined): Promise<boolean> =>
+    m !== undefined && (await lockAssignable(tx, registry, m.tag))
+  if (!named) {
+    // stored only when it differs from what the missing key means (`provider: 'local'`), so a lossless round
+    // trip keeps the settings as they were
+    const embedding = embeddingSettingsFor(registry, instanceDefault)
+    const implied =
+      embedding.provider === SETTINGS_DEFAULTS.embedding.provider && embedding.model === undefined
+    return { model: instanceDefault, embedding: implied ? null : embedding, notes: [] }
+  }
+  const archived = resolveSettings(stored).embedding
+  const exact = await resolveModelFresh(registry, stored)
+  if (await usable(exact)) {
+    const m = exact as EmbeddingProvider
+    return { model: m, embedding: { ...archived }, notes: [] }
+  }
+  const what =
+    archived.model !== undefined
+      ? `The embedding model "${archived.model}"`
+      : `The embedding provider "${archived.provider}"`
+  const chose = (m: EmbeddingProvider, how: string) => ({
+    model: m,
+    embedding: embeddingSettingsFor(registry, m),
+    notes: [`${what} is not enabled here; the project uses ${how} (${m.tag}).`],
+  })
+  if (mode === 'provider_default') {
+    const providerDefault = archived.model !== undefined ? registry.byName(archived.provider) : undefined
+    if (await usable(providerDefault))
+      return chose(providerDefault as EmbeddingProvider, `the default model of "${archived.provider}"`)
+    return chose(instanceDefault, 'the default model')
+  }
+  // same_remote: a model that is remote exactly when the archive's was (only `local` is not remote)
+  const archivedProvider =
+    (archived.model !== undefined ? providerOfTag(archived.model) : null) ?? archived.provider
+  const remote = archivedProvider !== 'local'
+  const candidates = [
+    registry.byName(archived.provider),
+    instanceDefault,
+    ...registry.list().sort((a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0)),
+  ]
+  for (const c of candidates) {
+    if (c && c.remote === remote && (await usable(c)))
+      return chose(c, remote ? 'a remote model' : 'the built-in model')
+  }
+  const local = registry.byName('local') ?? instanceDefault
+  return chose(local, 'the built-in model')
+}
+
 async function resolveTarget(
   tx: Tx,
   deps: ServerDeps,
@@ -185,7 +262,6 @@ async function resolveTarget(
     if (taken.length > 0)
       throw new ApiError('slug_taken', { message: `The project slug "${o.target.slug}" is taken.` })
     let settings: Record<string, unknown> = {}
-    let provider = deps.ports.embeddings.defaultProvider
     if (p.manifest) {
       const parsed = projectSettingsPatch.safeParse(p.manifest.project.settings)
       if (!parsed.success) {
@@ -194,20 +270,12 @@ async function resolveTarget(
         ])
       }
       settings = { ...p.manifest.project.settings }
-      const named = parsed.data.embedding?.provider
-      if (named !== undefined) {
-        const found = deps.ports.embeddings.byName(named)
-        if (found) provider = found
-        else {
-          delete settings.embedding
-          notes.push(
-            `The embedding provider "${named}" is not enabled here; the project uses the default provider.`,
-          )
-        }
-      }
-    } else {
-      settings = { embedding: { provider: provider.name } }
     }
+    const chosen = await archiveEmbedding(tx, deps, settings, o.embeddingFallback ?? 'provider_default')
+    if (chosen.embedding) settings = { ...settings, embedding: chosen.embedding }
+    else if (!p.manifest) settings = { embedding: { provider: chosen.model.name } }
+    notes.push(...chosen.notes)
+    const provider = chosen.model
     const [row] = await tx
       .insert(projects)
       .values({

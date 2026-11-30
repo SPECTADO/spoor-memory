@@ -4,6 +4,7 @@
  * overrode it. Unknown keys are rejected on write.
  */
 import { z } from 'zod'
+import { dimsOfEmbeddingTag, embeddingTagSchema, providerOfTag } from './embedding-catalog.js'
 import { skillNameSchema } from './frontmatter.js'
 
 /** At most this many optional shared skills switched on per project. */
@@ -32,8 +33,13 @@ const fields = {
     refuse_threshold: z.number().min(0.8).max(1).nullable(),
   },
   embedding: {
-    /** A provider name enabled by env (`local` always); the server checks it against its registry. */
+    /** A configured provider id (`local` always); the server checks it against its registry. */
     provider: z.string().min(1).max(32),
+    /**
+     * A pinned model tag of `provider` (docs/design/embedding-providers.md section 10.3). Absent: the project
+     * follows the provider's default model. Stored only when someone chose a model; `null` in a patch unpins.
+     */
+    model: embeddingTagSchema,
   },
   memory: {
     /** Spoor is the agents' only memory (ADR-0015): MCP instructions, the AGENTS.md block, auto-memory off. */
@@ -75,21 +81,79 @@ type DedupeDefaults = {
 }
 
 /**
- * Dedupe defaults of models whose cosines sit on another scale than e5-small's, keyed by
- * `<provider>:<model family>` (ADR-0028). embeddinggemma scores a reworded duplicate 0.65 to 0.94 (median
- * 0.85) and a different fact on the same topic at most 0.65 once the values guard has run, where e5-small
- * puts both near 0.9; unrelated items sit below 0.53. Every other model takes `SETTINGS_DEFAULTS.dedupe`.
- * The near-copy refusal (`refuse_threshold`) is on at 0.90 only for embeddinggemma: on e5-small different
- * facts score as high as reworded duplicates (up to 0.957), so no value is safe there.
+ * The configurations whose cosine scale was measured, keyed `<kind>:<family>@<dims>` (ADR-0072, refines ADR-0028
+ * and ADR-0037). Their values apply only to a model with that kind, family and width that also uses the prompts
+ * they were measured with; every other model takes the general defaults (`SETTINGS_DEFAULTS.dedupe`, no recall
+ * floor) and is "uncalibrated".
+ *
+ * - dedupe (ADR-0028): embeddinggemma scores a reworded duplicate 0.65 to 0.94 (median 0.85) and a different fact
+ *   on the same topic at most 0.65 once the values guard has run, where e5-small puts both near 0.9; unrelated
+ *   items sit below 0.53. The near-copy refusal (`refuse_threshold`) is on at 0.90 only for embeddinggemma: on
+ *   e5-small different facts score as high as reworded duplicates (up to 0.957), so no value is safe there.
+ * - recall (ADR-0037): measured 2026-11-16 on the spoor-bench corpus (256 items, 110 queries) with 25 prompts
+ *   that have nothing to do with it: their best item scored at most 0.849 on e5-small and 0.42 on embeddinggemma,
+ *   so these floors showed nothing for any of them and still kept the item for 59 and 62 of the 110 queries.
  */
-const DEDUPE_DEFAULTS_BY_MODEL: Readonly<Record<string, DedupeDefaults>> = {
-  'ollama:embeddinggemma': { threshold: 0.75, related_min_cos: 0.5, refuse_threshold: 0.9 },
+interface MeasuredModel {
+  readonly query_prefix: string
+  readonly passage_prefix: string
+  readonly dedupe?: DedupeDefaults
+  readonly recall_min_cos?: number
+}
+
+const MEASURED_MODELS: Readonly<Record<string, MeasuredModel>> = {
+  'local:multilingual-e5-small@384': {
+    query_prefix: 'query: ',
+    passage_prefix: 'passage: ',
+    recall_min_cos: 0.86,
+  },
+  'ollama:embeddinggemma@768': {
+    query_prefix: 'task: search result | query: ',
+    passage_prefix: 'title: none | text: ',
+    dedupe: { threshold: 0.75, related_min_cos: 0.5, refuse_threshold: 0.9 },
+    recall_min_cos: 0.45,
+  },
+}
+
+/** The fields of an `embedding_models` row that decide which measured defaults apply (section 6.2). */
+export interface EmbeddingDefaultsRow {
+  kind: string
+  /** NULL for a custom model of a kind other than `ollama` and `local`: never calibrated. */
+  family: string | null
+  dims: number
+  query_prefix: string
+  passage_prefix: string
+}
+
+/**
+ * The key of the measured dedupe and recall defaults of a model, or `null` when none apply (the general defaults,
+ * "uncalibrated"). With a model row: `<kind>:<family>@<dims>` when that configuration was measured and the row's
+ * prompts are the measured ones. Without a row (a tag left over in data, a restored project): 0.9.1's name-based
+ * derivation, for the `ollama` and `local` providers only and whatever the width, so
+ * `ollama:hf.co/org/EmbeddingGemma:300m/768` still gets embeddinggemma's values.
+ */
+export function defaultsKey(tag?: string | null, row?: EmbeddingDefaultsRow | null): string | null {
+  if (row) {
+    if (!row.family) return null
+    const key = `${row.kind}:${row.family}@${row.dims}`
+    const m = MEASURED_MODELS[key]
+    return m && m.query_prefix === row.query_prefix && m.passage_prefix === row.passage_prefix ? key : null
+  }
+  if (!tag) return null
+  const provider = providerOfTag(tag)
+  if (provider !== 'ollama' && provider !== 'local') return null
+  const legacy = embeddingModelKey(tag)
+  if (legacy === null || dimsOfEmbeddingTag(tag) === null) return null
+  // as 0.9.1: the name decides, whatever the width (0.9.1 had no Matryoshka widths on these providers)
+  return Object.keys(MEASURED_MODELS).find((k) => k.slice(0, k.lastIndexOf('@')) === legacy) ?? null
 }
 
 /**
  * `<provider>:<model family>` of a model tag: `ollama:hf.co/org/EmbeddingGemma:300m/768` gives
  * `ollama:embeddinggemma`, `local:Xenova/multilingual-e5-small@q8/384` gives `local:multilingual-e5-small`.
  * `null` for a string that is not a model tag.
+ *
+ * @deprecated since 0.10.0: use `defaultsKey`, which also checks kind, width and prompts. Kept for one release.
  */
 export function embeddingModelKey(tag: string): string | null {
   const m = /^([^:/]+):(.+)\/\d+$/.exec(tag)
@@ -100,26 +164,18 @@ export function embeddingModelKey(tag: string): string | null {
 }
 
 /**
- * Prompt recall (ADR-0037): the lowest query-to-item cosine at which an item is shown for a user's prompt, per
- * `<provider>:<model family>`. Measured 2026-11-16 on the spoor-bench corpus (256 items, 110 queries) with 25 prompts
- * that have nothing to do with it: their best item scored at most 0.849 on e5-small and 0.42 on embeddinggemma, so
- * these floors showed nothing for any of them and still kept the item for 59 and 62 of the 110 queries.
+ * Prompt recall (ADR-0037): the lowest query-to-item cosine at which an item is shown for a user's prompt, or
+ * `null` for a model nobody measured (recall then shows nothing by default). Pass the model row when there is one.
  */
-const RECALL_MIN_COS_BY_MODEL: Readonly<Record<string, number>> = {
-  'local:multilingual-e5-small': 0.86,
-  'ollama:embeddinggemma': 0.45,
+export function recallMinCos(modelTag?: string | null, row?: EmbeddingDefaultsRow | null): number | null {
+  const key = defaultsKey(modelTag, row)
+  return (key !== null ? MEASURED_MODELS[key]?.recall_min_cos : undefined) ?? null
 }
 
-/** The recall floor for a model tag, or `null` for a model nobody measured (recall then shows nothing by default). */
-export function recallMinCos(modelTag?: string | null): number | null {
-  const key = modelTag ? embeddingModelKey(modelTag) : null
-  return (key !== null ? RECALL_MIN_COS_BY_MODEL[key] : undefined) ?? null
-}
-
-/** The dedupe defaults for a project whose active embedding model has this tag. */
-export function dedupeDefaults(modelTag?: string | null): DedupeDefaults {
-  const key = modelTag ? embeddingModelKey(modelTag) : null
-  return (key !== null ? DEDUPE_DEFAULTS_BY_MODEL[key] : undefined) ?? d.dedupe
+/** The dedupe defaults for a project whose active embedding model has this tag (and this row, when there is one). */
+export function dedupeDefaults(modelTag?: string | null, row?: EmbeddingDefaultsRow | null): DedupeDefaults {
+  const key = defaultsKey(modelTag, row)
+  return (key !== null ? MEASURED_MODELS[key]?.dedupe : undefined) ?? d.dedupe
 }
 
 /** The resolved settings: missing keys take defaults, unknown keys are rejected. */
@@ -144,7 +200,12 @@ export const projectSettings = z.strictObject({
       refuse_threshold: f.dedupe.refuse_threshold.default(d.dedupe.refuse_threshold),
     })
     .prefault({}),
-  embedding: z.strictObject({ provider: f.embedding.provider.default(d.embedding.provider) }).prefault({}),
+  embedding: z
+    .strictObject({
+      provider: f.embedding.provider.default(d.embedding.provider),
+      model: f.embedding.model.optional(),
+    })
+    .prefault({}),
   memory: z.strictObject({ exclusive: f.memory.exclusive.default(d.memory.exclusive) }).prefault({}),
   skills: z.strictObject({ optional: f.skills.optional.default([...d.skills.optional]) }).prefault({}),
   live: z.strictObject({ enabled: f.live.enabled.default(d.live.enabled) }).prefault({}),
@@ -156,8 +217,12 @@ export type ProjectSettings = z.infer<typeof projectSettings>
  * admin never set takes that model's default, every other missing key the schema default. A stored value the
  * schema no longer accepts falls back to the defaults as a whole.
  */
-export function resolveProjectSettings(stored: unknown, modelTag?: string | null): ProjectSettings {
-  const model = dedupeDefaults(modelTag)
+export function resolveProjectSettings(
+  stored: unknown,
+  modelTag?: string | null,
+  modelRow?: EmbeddingDefaultsRow | null,
+): ProjectSettings {
+  const model = dedupeDefaults(modelTag, modelRow)
   const withModel = (s: Record<string, unknown>) => ({
     ...s,
     dedupe: isRecord(s.dedupe) ? { ...model, ...s.dedupe } : (s.dedupe ?? { ...model }),
@@ -188,7 +253,13 @@ export const projectSettingsPatch = z.strictObject({
       refuse_threshold: f.dedupe.refuse_threshold.optional(),
     })
     .optional(),
-  embedding: z.strictObject({ provider: f.embedding.provider.optional() }).optional(),
+  /** `model: null` unpins (the key is removed); `provider` alone keeps a pinned model only if the server allows it. */
+  embedding: z
+    .strictObject({
+      provider: f.embedding.provider.optional(),
+      model: f.embedding.model.nullable().optional(),
+    })
+    .optional(),
   memory: z.strictObject({ exclusive: f.memory.exclusive.optional() }).optional(),
   /** The whole list is replaced; the server stores it sorted and without repeats. */
   skills: z.strictObject({ optional: f.skills.optional.optional() }).optional(),
@@ -232,9 +303,13 @@ function isRecord(x: unknown): x is Record<string, unknown> {
   return typeof x === 'object' && x !== null && !Array.isArray(x)
 }
 
+/** Keys whose `null` in a patch removes the stored key instead of storing null (a pinned model is unpinned). */
+const CLEARED_BY_NULL: ReadonlySet<string> = new Set(['embedding.model'])
+
 /**
  * Deep-merge a patch into the stored (explicit-keys-only) settings. Returns what to store; validate the
- * result with `projectSettings` before writing. `undefined` values in the patch are skipped.
+ * result with `projectSettings` before writing. `undefined` values in the patch are skipped; `null` is stored,
+ * except for the keys of `CLEARED_BY_NULL`, which it removes.
  */
 export function mergeSettings(stored: unknown, patch: ProjectSettingsPatch): StoredSettings {
   const out: StoredSettings = {}
@@ -244,8 +319,13 @@ export function mergeSettings(stored: unknown, patch: ProjectSettingsPatch): Sto
   for (const [section, values] of Object.entries(patch)) {
     if (!isRecord(values)) continue
     const target = out[section] ?? {}
-    for (const [k, v] of Object.entries(values)) if (v !== undefined) target[k] = v
+    for (const [k, v] of Object.entries(values)) {
+      if (v === undefined) continue
+      if (v === null && CLEARED_BY_NULL.has(`${section}.${k}`)) delete target[k]
+      else target[k] = v
+    }
     if (Object.keys(target).length > 0) out[section] = target
+    else delete out[section]
   }
   return out
 }

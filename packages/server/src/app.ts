@@ -28,7 +28,13 @@ import { createMcpModule } from './modules/mcp/index.js'
 import { createMirrorModule } from './modules/mirror/index.js'
 import { createProjectsModule } from './modules/projects/index.js'
 import { createRequestsModule } from './modules/requests/index.js'
-import { createSearchModule, type SearchModule } from './modules/search/index.js'
+import {
+  createEmbeddingModule,
+  createSearchModule,
+  type EmbeddingModuleOptions,
+  publicProviders,
+  type SearchModule,
+} from './modules/search/index.js'
 import { createStatusModule } from './modules/status/index.js'
 import { createTokensModule } from './modules/tokens/index.js'
 import { createTransferModule, type ExportTaskOptions } from './modules/transfer/index.js'
@@ -96,6 +102,8 @@ export function createAppModules(
     live?: LiveServiceOptions
     /** One-click update overrides (tests: this server's version, short polls and timeouts). */
     update?: UpdateServiceOptions
+    /** Embedding admin overrides (tests: the secrets box, a fake fetch and lookup, a limiter, the Ollama manager). */
+    embedding?: EmbeddingModuleOptions
   } = {},
 ) {
   const items = createItemsModule(deps)
@@ -112,6 +120,12 @@ export function createAppModules(
     search: search.search,
     context: search.context,
     requests: requests.log,
+  })
+  // the embedding admin API (embedding-providers.md section 10): the config service over the database registry
+  const embedding = createEmbeddingModule(deps, {
+    ...shared.embedding,
+    health: search.search.health,
+    jobsEnabled: () => jobs.scheduler.enabled,
   })
   const transfer = createTransferModule(deps, { exports: shared.exports })
   // the backup module reads per-project archives through the transfer module (api.md section 13.3)
@@ -173,6 +187,7 @@ export function createAppModules(
     audit: createAuditModule(deps),
     items,
     search,
+    embedding,
     requests,
     live,
     jobs,
@@ -309,14 +324,17 @@ export function createApp({ config, logger, state, ports, pingDb, modules: m }: 
     c.json({
       version: VERSION,
       public_url: config.publicOrigin,
-      // the providers this instance enables (the registry is built from env, search-and-digest.md section 2)
-      providers: ports.embeddings.list().map((p) => ({
+      // public and unauthenticated: only the built-in and env-configured providers, one entry per provider
+      // default model, in the 0.9.1 shape; admin-chosen ids, labels and models are never shown here
+      // (embedding-providers.md section 10.2). The web's picker uses GET /embedding/models/enabled.
+      providers: publicProviders(ports.embeddings).map((p) => ({
         name: p.name,
         tag: p.tag,
         dims: p.dims,
         remote: p.name !== 'local',
       })),
-      default_provider: config.SPOOR_EMBEDDING_DEFAULT,
+      // the instance default's provider (SPOOR_EMBEDDING_DEFAULT, else the admin's choice, else local)
+      default_provider: ports.embeddings.defaultProvider.name,
     }),
   )
 
@@ -330,6 +348,7 @@ export function createApp({ config, logger, state, ports, pingDb, modules: m }: 
   api.route('/', m.requests.routes)
   api.route('/', m.items.routes)
   api.route('/', m.search.routes)
+  api.route('/', m.embedding.routes)
   api.route('/', m.jobs.routes)
   api.route('/', m.live.routes)
   api.route('/', m.transfer.routes)

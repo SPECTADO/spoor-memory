@@ -13,7 +13,8 @@
  * - One inference at a time (SerialQueue), passages in batches of 8 grouped by length (a batch is padded to
  *   its longest text), `intra_op_num_threads` from SPOOR_EMBED_THREADS.
  */
-import type { EmbeddingProvider } from '../../../ports.js'
+import type { EmbeddingProvider, EmbedOptions } from '../../../ports.js'
+import { classifyNetwork, ProviderError } from './errors.js'
 import { InferenceWorker } from './inference-worker.js'
 import { batchesByLength, l2normalize, providerTag, SerialQueue } from './util.js'
 
@@ -92,15 +93,28 @@ async function load(modelDir: string, threads: number): Promise<Loaded> {
 
 export class LocalE5Provider implements EmbeddingProvider {
   readonly name = 'local' as const
+  readonly kind = 'local' as const
+  readonly remote = false
+  readonly hostClass = 'builtin' as const
   readonly model = LOCAL_MODEL
   readonly variant = LOCAL_DTYPE
   readonly dims = LOCAL_DIMS
   readonly tag = LOCAL_TAG
   readonly maxInputTokens = 512
+  /** The job's batch; inference itself runs in sub-batches of 8 grouped by length. */
+  readonly batch = { initial: 16, max: 16 }
+  /** ONNX load on the first call. */
+  readonly coldTimeoutMs = 60_000
+  readonly testTimeoutMs = 60_000
   readonly #queue = new SerialQueue()
   #loaded: Loaded | undefined
 
   constructor(private readonly opts: { modelDir: string; threads: number }) {}
+
+  /** 20 s whatever the size: the local queue is serial (ADR-0029). */
+  timeoutMs(_inputs: number): number {
+    return 20_000
+  }
 
   /** Whether the model is loaded (countTokens works only then). */
   get loaded(): boolean {
@@ -123,12 +137,32 @@ export class LocalE5Provider implements EmbeddingProvider {
     return this.#require().tokenizer.encode(`passage: ${text}`).length
   }
 
-  async #embed(texts: string[]): Promise<Float32Array[]> {
-    await this.ready()
+  /**
+   * Errors are `ProviderError`s with fixed texts: the model not loading is `unreachable` (the provider), an
+   * inference failure `server` (bisected by the job). The signal is checked between sub-batches; a sub-batch in
+   * the worker runs to its end.
+   */
+  async #embed(texts: string[], signal: AbortSignal | undefined): Promise<Float32Array[]> {
+    try {
+      await this.ready()
+    } catch {
+      throw new ProviderError('unreachable', 'the local model could not be loaded')
+    }
+    try {
+      return await this.#run(texts, signal)
+    } catch (err) {
+      if (err instanceof ProviderError) throw err
+      if (signal?.aborted) throw classifyNetwork(signal.reason)
+      throw new ProviderError('server', 'local inference failed')
+    }
+  }
+
+  async #run(texts: string[], signal: AbortSignal | undefined): Promise<Float32Array[]> {
     const { tokenizer, worker } = this.#require()
     const out = new Array<Float32Array>(texts.length)
     // similar lengths share a batch (less padding to compute); vectors go back in the order of `texts`
     for (const batch of batchesByLength(texts, BATCH, (t) => tokenizer.encode(t).length)) {
+      signal?.throwIfAborted()
       // tokenize exactly as transformers.js's feature-extraction pipeline does; the worker does the rest
       const encoded = tokenizer(
         batch.map((e) => e.text),
@@ -148,12 +182,15 @@ export class LocalE5Provider implements EmbeddingProvider {
     return out
   }
 
-  async embedQuery(text: string): Promise<Float32Array> {
-    const [v] = await this.#embed([`query: ${text}`])
+  async embedQuery(text: string, opts: EmbedOptions = {}): Promise<Float32Array> {
+    const [v] = await this.#embed([`query: ${text}`], opts.signal)
     return v as Float32Array
   }
 
-  embedPassages(texts: string[]): Promise<Float32Array[]> {
-    return this.#embed(texts.map((t) => `passage: ${t}`))
+  embedPassages(texts: string[], opts: EmbedOptions = {}): Promise<Float32Array[]> {
+    return this.#embed(
+      texts.map((t) => `passage: ${t}`),
+      opts.signal,
+    )
   }
 }

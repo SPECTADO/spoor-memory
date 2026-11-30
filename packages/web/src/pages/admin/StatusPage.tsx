@@ -1,7 +1,8 @@
 /**
- * `/admin/status` (instance admin): what this deployment runs and holds — version, embedding providers,
- * record counts, database size, runtime stats (api.md §10.4). Refreshes every 15 s. Usage over time is on
- * `/admin/usage` (UsagePage).
+ * `/admin/status` (instance admin): what this deployment runs and holds — version, embedding models with their
+ * health, one card per Ollama server, record counts, database size, runtime stats (api.md §10.4,
+ * embedding-providers.md section 11.2). Refreshes every 15 s; only the Ollama pull bars poll faster (2 s, while
+ * a pull is open). Usage over time is on `/admin/usage` (UsagePage).
  *
  * The page is read-only except for the one-click update (0.9): when the `updater` service is set up and a
  * newer release exists, the notice at the top starts it (UpdateDialog.tsx), or says why it cannot run. A run
@@ -13,10 +14,26 @@ import { useQueryClient } from '@tanstack/react-query'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router'
 import { isApiError } from '../../api/client'
-import { useBackups, useInstanceStatus, useOpenUpdateRun, useUpdateStatus } from '../../api/hooks'
+import {
+  useBackups,
+  useInstanceStatus,
+  useOpenPulls,
+  useOpenUpdateRun,
+  useProbeEmbeddingProvider,
+  useUpdateStatus,
+} from '../../api/hooks'
 import { qk } from '../../api/keys'
-import type { InstanceStatusJson, UpdateRunJson, UpdateStatusJson } from '../../api/types'
-import { bytes, dateTime, duration } from '../../lib/format'
+import type {
+  InstanceStatusJson,
+  ModelState,
+  PullJson,
+  StatusEmbeddingModelJson,
+  StatusOllamaJson,
+  UpdateRunJson,
+  UpdateStatusJson,
+} from '../../api/types'
+import { providerText } from '../../components/EmbeddingBadge'
+import { bytes, dateTime, duration, plural } from '../../lib/format'
 import { ALL_SPACES } from '../../lib/spaces'
 import { versionUrl } from '../../lib/version'
 import {
@@ -278,6 +295,8 @@ function StatusView({ s, lastRun }: { s: InstanceStatusJson; lastRun: UpdateRunJ
   const { instance: i, embedding: e, records: r, database: d, runtime: rt } = s
   const pending = r.chunks_pending
   const reembedding = e.projects_by_model.reduce((a, m) => a + m.reembedding, 0)
+  // only the pull bars poll, every 2 s while a pull is open; the page itself stays at 15 s
+  const openPulls = useOpenPulls(e.pull_active === true).data?.items
   return (
     <div className="space-y-6">
       {!i.jobs_enabled && (
@@ -327,39 +346,10 @@ function StatusView({ s, lastRun }: { s: InstanceStatusJson; lastRun: UpdateRunJ
             <Fact label="Jobs">{i.jobs_enabled ? 'on' : 'off'}</Fact>
           </Facts>
         </Card>
-        <Card title="Embedding">
-          <Facts>
-            <Fact label="Default provider">{e.default.name}</Fact>
-            <Fact label="Model" mono>
-              {e.default.model}
-            </Fact>
-            <Fact label="Variant">{e.default.variant || '—'}</Fact>
-            <Fact label="Dimensions">{e.default.dims}</Fact>
-            <Fact label="Max input tokens">{e.default.max_input_tokens}</Fact>
-            <Fact label="Tag" mono>
-              <span className="break-all">{e.default.tag}</span>
-            </Fact>
-            {e.default.name === 'local' && <Fact label="Worker threads">{e.local_threads}</Fact>}
-            <Fact label="Enabled providers">
-              <span className="flex flex-wrap gap-1">
-                {e.providers.map((p) => (
-                  <Badge key={p.tag} tone={p.tag === e.default.tag ? 'accent' : 'neutral'}>
-                    {p.name}
-                    {p.remote ? ' (remote)' : ''}
-                  </Badge>
-                ))}
-              </span>
-            </Fact>
-            <Fact label="Pending">
-              {pending > 0 ? <Badge tone="warning">{num(pending)} chunks</Badge> : 'none'}
-            </Fact>
-            {reembedding > 0 && (
-              <Fact label="Re-embedding">
-                {reembedding} project{reembedding === 1 ? '' : 's'}
-              </Fact>
-            )}
-          </Facts>
-        </Card>
+        <EmbeddingCard e={e} pending={pending} reembedding={reembedding} />
+        {(e.ollama ?? []).map((o) => (
+          <OllamaCard key={o.provider} o={o} openPulls={openPulls} />
+        ))}
         <Card title="Records">
           <Facts>
             <Fact label="Projects">{num(r.projects)}</Fact>
@@ -419,13 +409,14 @@ function StatusView({ s, lastRun }: { s: InstanceStatusJson; lastRun: UpdateRunJ
             <Th className="text-right">Dims</Th>
             <Th className="text-right">Chunks</Th>
             <Th className="text-right">Pending</Th>
+            <Th className="text-right">Parked</Th>
             <Th className="text-right">Projects</Th>
           </tr>
         </THead>
         <TBody>
           {e.chunks.length === 0 ? (
             <Tr>
-              <Td colSpan={5} className="text-muted">
+              <Td colSpan={6} className="text-muted">
                 No chunks yet.
               </Td>
             </Tr>
@@ -436,6 +427,7 @@ function StatusView({ s, lastRun }: { s: InstanceStatusJson; lastRun: UpdateRunJ
                 <Td className="text-right tabular-nums">{c.dims}</Td>
                 <Td className="text-right tabular-nums">{num(c.chunks)}</Td>
                 <Td className="text-right tabular-nums">{num(c.pending)}</Td>
+                <Td className="text-right tabular-nums">{num(c.parked)}</Td>
                 <Td className="text-right tabular-nums">
                   {num(e.projects_by_model.find((m) => m.model === c.model)?.projects ?? 0)}
                 </Td>
@@ -464,5 +456,285 @@ function StatusView({ s, lastRun }: { s: InstanceStatusJson; lastRun: UpdateRunJ
         </TBody>
       </Table>
     </div>
+  )
+}
+
+type EmbeddingBlock = InstanceStatusJson['embedding']
+
+const DOT: Record<'ok' | 'warn' | 'bad', string> = {
+  ok: 'bg-success',
+  warn: 'bg-warning',
+  bad: 'bg-danger',
+}
+
+/**
+ * A coloured dot with its meaning as text, so colour is never the only signal. `spoken: false` when a badge
+ * next to it already says the same.
+ */
+function StateDot({
+  tone,
+  label,
+  spoken = true,
+}: {
+  tone: keyof typeof DOT
+  label: string
+  spoken?: boolean
+}) {
+  return (
+    <span className="inline-flex items-center" title={label}>
+      <span className={cx('inline-block size-2 rounded-full', DOT[tone])} aria-hidden="true" />
+      {spoken && <span className="sr-only">{label}</span>}
+    </span>
+  )
+}
+
+const inBackoff = (m: StatusEmbeddingModelJson, now = Date.now()) =>
+  m.health?.backoff_until != null && new Date(m.health.backoff_until).getTime() > now
+
+function modelTone(m: StatusEmbeddingModelJson): keyof typeof DOT {
+  if (m.state === 'ok') return (m.health?.consecutive_failures ?? 0) > 0 || inBackoff(m) ? 'warn' : 'ok'
+  return m.state === 'pulling' ? 'warn' : 'bad'
+}
+
+const STATE_LABEL: Record<ModelState, string> = {
+  ok: 'ok',
+  pulling: 'pulling',
+  secret_unavailable: 'key unavailable',
+  provider_disabled: 'provider disabled',
+  model_changed: 'model changed',
+  error: 'error',
+}
+
+/** The warning lines of section 11.2; none when all is well. */
+export function embeddingWarnings(e: EmbeddingBlock): string[] {
+  const out: string[] = []
+  const models = e.models ?? []
+  if (e.default_unusable) out.push('The instance default model cannot embed right now.')
+  const stray = e.projects_on_disabled_model ?? []
+  if (stray.length > 0) {
+    out.push(
+      `${plural(stray.length, 'project')} name${stray.length === 1 ? 's' : ''} a model this instance does not enable: ${stray
+        .slice(0, 5)
+        .map((p) => p.name)
+        .join(', ')}${stray.length > 5 ? ', …' : ''}.`,
+    )
+  }
+  const backoff = models.filter((m) => inBackoff(m))
+  if (backoff.length > 0) out.push(`In backoff: ${backoff.map((m) => m.label).join(', ')}.`)
+  const changed = models.filter((m) => m.state === 'model_changed')
+  if (changed.length > 0) {
+    out.push(`Changed on the Ollama server, embedding stopped: ${changed.map((m) => m.label).join(', ')}.`)
+  }
+  const conflict = e.providers.filter((p) => p.state === 'env_conflict')
+  if (conflict.length > 0) {
+    out.push(`Env settings conflict with a stored provider: ${conflict.map((p) => p.id).join(', ')}.`)
+  }
+  return out
+}
+
+function EmbeddingCard({
+  e,
+  pending,
+  reembedding,
+}: {
+  e: EmbeddingBlock
+  pending: number
+  reembedding: number
+}) {
+  const models = e.models
+  const def = models?.find((m) => m.tag === e.default.tag)
+  const warnings = embeddingWarnings(e)
+  return (
+    <Card title="Embedding">
+      <Facts>
+        <Fact label="Default model">
+          {def ? `${def.label} (${def.provider})` : e.default.name}
+          {e.default_unusable && (
+            <Badge tone="danger" className="ml-1.5">
+              cannot embed
+            </Badge>
+          )}
+        </Fact>
+        <Fact label="Model" mono>
+          {e.default.model}
+        </Fact>
+        <Fact label="Variant">{e.default.variant || '—'}</Fact>
+        <Fact label="Dimensions">{e.default.dims}</Fact>
+        <Fact label="Max input tokens">{e.default.max_input_tokens}</Fact>
+        <Fact label="Tag" mono>
+          <span className="break-all">{e.default.tag}</span>
+        </Fact>
+        {e.default.name === 'local' && <Fact label="Worker threads">{e.local_threads}</Fact>}
+        {!models && (
+          <Fact label="Enabled providers">
+            <span className="flex flex-wrap gap-1">
+              {e.providers
+                .filter((p) => p.enabled)
+                .map((p) => (
+                  <Badge key={p.id} tone={p.id === e.default.name ? 'accent' : 'neutral'}>
+                    {p.id}
+                  </Badge>
+                ))}
+            </span>
+          </Fact>
+        )}
+        <Fact label="Pending">
+          {pending > 0 ? <Badge tone="warning">{num(pending)} chunks</Badge> : 'none'}
+        </Fact>
+        {reembedding > 0 && (
+          <Fact label="Re-embedding">
+            {reembedding} project{reembedding === 1 ? '' : 's'}
+          </Fact>
+        )}
+      </Facts>
+      {warnings.length > 0 && (
+        <Alert tone="warning" className="mt-3">
+          <ul className="space-y-0.5">
+            {warnings.map((w) => (
+              <li key={w}>{w}</li>
+            ))}
+          </ul>
+        </Alert>
+      )}
+      {models && models.length > 0 && (
+        <ul className="mt-3 divide-y divide-border text-sm" aria-label="Enabled models">
+          {models.map((m) => (
+            <ModelRow key={m.tag} m={m} />
+          ))}
+        </ul>
+      )}
+      {models && (
+        <p className="mt-3 text-sm">
+          <Link className="text-accent underline" to="/admin/embedding">
+            Manage embedding providers and models
+          </Link>
+        </p>
+      )}
+    </Card>
+  )
+}
+
+/** One enabled model: state, label, pending / due / parked, the last error kind (message on hover), backoff. */
+function ModelRow({ m }: { m: StatusEmbeddingModelJson }) {
+  const h = m.health
+  const tone = modelTone(m)
+  const failing = h !== null && h.consecutive_failures > 0 && h.last_error_kind
+  return (
+    <li className="flex flex-wrap items-center gap-x-2 gap-y-0.5 py-1.5">
+      <StateDot tone={tone} label={STATE_LABEL[m.state]} spoken={m.state === 'ok'} />
+      <span className="font-medium" title={m.tag}>
+        {m.label}
+      </span>
+      <span className="text-xs text-muted">{m.provider}</span>
+      {m.state !== 'ok' && <Badge tone={tone === 'bad' ? 'danger' : 'warning'}>{STATE_LABEL[m.state]}</Badge>}
+      <span className="ml-auto text-xs text-muted tabular-nums">
+        {h ? `${num(h.pending)} pending · ${num(h.due)} due · ${num(h.parked)} parked` : 'no activity yet'}
+      </span>
+      {failing && (
+        <span className="w-full text-xs text-danger" title={providerText(h.last_error)}>
+          {h.last_error_kind}
+          {h.last_error_at && ` at ${dateTime(h.last_error_at)}`}
+          {inBackoff(m) && h.backoff_until && `, backing off until ${dateTime(h.backoff_until)}`}
+        </span>
+      )}
+    </li>
+  )
+}
+
+/** The newest progress of a pull: the 2 s poll's row when it has one, else the status answer's. */
+function freshPull(p: PullJson, open: readonly PullJson[] | undefined): PullJson {
+  return open?.find((x) => x.id === p.id) ?? p
+}
+
+function PullBar({ p }: { p: PullJson }) {
+  const total = p.total ?? 0
+  const done = Math.min(p.completed ?? 0, total)
+  return (
+    <div>
+      <p className="flex flex-wrap justify-between gap-x-2 text-xs">
+        <span className="font-mono">{providerText(p.model, 120)}</span>
+        <span className="text-muted">
+          {p.status === 'queued' ? 'queued' : providerText(p.status_text, 120) || p.status}
+          {total > 0 && ` · ${bytes(done)} of ${bytes(total)}`}
+        </span>
+      </p>
+      <progress
+        className="mt-0.5 h-1.5 w-full accent-[var(--c-accent)]"
+        max={total > 0 ? total : 1}
+        value={total > 0 ? done : 0}
+        aria-label={`Pulling ${providerText(p.model, 120)}`}
+      />
+    </div>
+  )
+}
+
+/** One Ollama server (section 11.2): reachable, version, last check, models, loaded models and pulls. */
+function OllamaCard({ o, openPulls }: { o: StatusOllamaJson; openPulls: readonly PullJson[] | undefined }) {
+  const probe = useProbeEmbeddingProvider()
+  const enabled = o.models.filter((m) => m.enabled)
+  const extra = o.models.filter((m) => !m.enabled)
+  const pulls = o.pulls.map((p) => freshPull(p, openPulls))
+  return (
+    <Card title={`Ollama: ${o.provider}`}>
+      <Facts>
+        <Fact label="Reachable">
+          {o.reachable === null ? (
+            'not checked yet'
+          ) : o.reachable ? (
+            <Badge tone="success">yes</Badge>
+          ) : (
+            <>
+              <Badge tone="danger">no</Badge>
+              {o.error && <span className="ml-1.5 text-danger">{providerText(o.error)}</span>}
+            </>
+          )}
+        </Fact>
+        <Fact label="Version" mono>
+          {o.version ? providerText(o.version, 40) : '—'}
+        </Fact>
+        <Fact label="Checked at">{o.checked_at ? dateTime(o.checked_at) : '—'}</Fact>
+        <Fact label="Models">
+          {o.models.length === 0 ? (
+            '—'
+          ) : (
+            <span className="flex flex-wrap gap-1">
+              {enabled.map((m) => (
+                <Badge key={m.name} tone={m.present ? 'success' : 'warning'}>
+                  {providerText(m.name, 120)} {m.present ? 'present' : 'missing'}
+                </Badge>
+              ))}
+              {extra.map((m) => (
+                <span key={m.name} className="text-xs text-muted">
+                  {providerText(m.name, 120)}
+                </span>
+              ))}
+            </span>
+          )}
+        </Fact>
+        <Fact label="Loaded">
+          {o.loaded.length === 0
+            ? 'none'
+            : o.loaded.map((l) => (
+                <span key={l.name} className="block">
+                  <span className="font-mono">{providerText(l.name, 120)}</span>, {bytes(l.size_vram)} VRAM
+                  {l.expires_at && `, unloads ${dateTime(l.expires_at)}`}
+                </span>
+              ))}
+        </Fact>
+      </Facts>
+      {pulls.length > 0 && (
+        <div className="mt-3 space-y-2">
+          {pulls.map((p) => (
+            <PullBar key={p.id} p={p} />
+          ))}
+        </div>
+      )}
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <Button size="sm" onClick={() => probe.mutate(o.provider)} loading={probe.isPending}>
+          Check now
+        </Button>
+        {probe.error && <span className="text-sm text-danger">{probe.error.message}</span>}
+      </div>
+    </Card>
   )
 }

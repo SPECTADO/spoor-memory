@@ -9,6 +9,7 @@ import {
   Briefcase,
   ChartColumn,
   ClipboardCheck,
+  Cpu,
   DatabaseBackup,
   FileText,
   Gauge,
@@ -117,6 +118,7 @@ export function AdminNav() {
       title="Instance"
       entries={[
         { to: '/admin/status', label: 'Status', icon: Gauge },
+        { to: '/admin/embedding', label: 'Embedding', icon: Cpu },
         { to: '/admin/usage', label: 'Usage', icon: ChartColumn },
         { to: '/admin/projects', label: 'Projects', icon: Briefcase },
         { to: '/admin/users', label: 'Users', icon: Users },

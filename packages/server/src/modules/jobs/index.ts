@@ -34,10 +34,12 @@ export { type Clock, FakeClock, systemClock, systemTimers, type Timers } from '.
 export { DASHBOARD_RECENT, DashboardService } from './dashboard.js'
 export {
   backupJob,
+  embeddingProbeJob,
   exportsJob,
   JOB_SCHEDULE,
   jobDefinitions,
   noopJobHandler,
+  ollamaPullJob,
   resourceSampleJob,
 } from './definitions.js'
 export * as lifecycle from './lifecycle.js'

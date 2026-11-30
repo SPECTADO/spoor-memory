@@ -11,6 +11,7 @@ import {
   type ProjectSettings,
   type ProjectSettingsPatch,
   projectSettings,
+  providerOfTag,
   resolveProjectSettings,
   SHARED_PROJECT_SLUG,
   settingsPatchPaths,
@@ -31,16 +32,31 @@ import { allowPurge, type DbOrTx, isUniqueViolation, withTx } from '../../lib/db
 import type { ServerDeps } from '../../lib/deps.js'
 import { ApiError, zodIssues } from '../../lib/errors.js'
 import { notInHumanOnlySpace } from '../../lib/spaces.js'
-import type { EmbeddingProvider } from '../../ports.js'
+import type { EmbeddingProvider, EmbeddingRegistry } from '../../ports.js'
 import { assertCan, type UserContext, webPrincipal } from '../auth/index.js'
+import {
+  embeddingIssuePath,
+  embeddingSettingsFor,
+  lockAssignable,
+  modelByTagFresh,
+  resolveModelFresh,
+} from '../search/assignable.js'
+import { ensureHnswIndex } from '../search/hnsw.js'
+import { reembedProgress } from '../search/progress.js'
 import { accessFor, type ProjectAccess, type ProjectRow, projectNotFound } from './access.js'
 
 /**
  * Stored settings with defaults filled in; a stored value the schema no longer accepts falls back to defaults.
- * Pass the project's active model tag wherever `dedupe` is read or shown: its defaults are per model (ADR-0028).
+ * Pass the project's active model tag wherever `dedupe` is read or shown: its defaults are per model (ADR-0028),
+ * and the registry too, so the model's row (kind, family, width, prompts: ADR-0072) decides them; without a row
+ * the tag alone does, as in 0.9.1.
  */
-export function resolveSettings(stored: unknown, modelTag?: string | null): ProjectSettings {
-  return resolveProjectSettings(stored, modelTag)
+export function resolveSettings(
+  stored: unknown,
+  modelTag?: string | null,
+  registry?: Pick<EmbeddingRegistry, 'modelRow'>,
+): ProjectSettings {
+  return resolveProjectSettings(stored, modelTag, modelTag ? registry?.modelRow?.(modelTag) : null)
 }
 
 /** Validate a merged settings object, reporting issues under `settings.` (400 `invalid_input`). */
@@ -148,14 +164,18 @@ async function listStats(db: DbOrTx, ids: string[]) {
 
 /**
  * Create the `_shared` project row if it is missing (startup step 5, deployment.md section 4). Idempotent.
- * Like `ProjectService.create`, the row names the instance's default provider in `settings.embedding.provider`
- * AND stores its tag as the active model: without the setting the project would resolve to the built-in
- * default (`local`) and startup's embedding-target sync would re-embed it away from the default provider.
+ * Like `ProjectService.create`, the row names the instance default model's provider in
+ * `settings.embedding.provider` (and pins the model when it is not that provider's default, so it resolves to the
+ * instance default; pass `registry` for that) AND stores its tag as the active model: without the setting the
+ * project would resolve to the built-in default (`local`) and startup's embedding-target sync would re-embed it
+ * away from the default.
  */
 export async function ensureSharedProject(
   db: DbOrTx,
   provider: Pick<EmbeddingProvider, 'name' | 'tag'>,
+  registry?: Pick<EmbeddingRegistry, 'byName'>,
 ): Promise<{ created: boolean }> {
+  const embedding = registry ? embeddingSettingsFor(registry, provider) : { provider: provider.name }
   const rows = await db
     .insert(projects)
     .values({
@@ -163,7 +183,7 @@ export async function ensureSharedProject(
       slug: SHARED_PROJECT_SLUG,
       name: 'Shared',
       description: 'Org-wide knowledge, readable from every project.',
-      settings: mergeSettings({}, { embedding: { provider: provider.name } }),
+      settings: mergeSettings({}, { embedding }),
       embeddingModel: provider.tag,
     })
     .onConflictDoNothing()
@@ -171,19 +191,64 @@ export async function ensureSharedProject(
   return { created: rows.length > 0 }
 }
 
+/** 400 `invalid_input` at the settings path that names a model this instance cannot assign. */
+function notAssignable(stored: unknown): ApiError {
+  const path = embeddingIssuePath(stored)
+  const { provider, model } = resolveSettings(stored).embedding
+  return new ApiError('invalid_input', {
+    message:
+      model !== undefined
+        ? `Embedding model "${model}" is not enabled on provider "${provider}".`
+        : `Embedding provider "${provider}" is not enabled on this instance.`,
+    details: {
+      issues: [{ path, message: model !== undefined ? 'model not enabled' : 'provider not enabled' }],
+    },
+  })
+}
+
 export class ProjectService {
   constructor(private readonly deps: ServerDeps) {}
 
-  /** The embedding provider named by a setting, or 400 `invalid_input` when this instance has none of that name. */
-  #provider(name: string): EmbeddingProvider {
-    const p = this.deps.ports.embeddings.byName(name)
-    if (!p) {
-      throw new ApiError('invalid_input', {
-        message: `Embedding provider "${name}" is not enabled on this instance.`,
-        details: { issues: [{ path: 'settings.embedding.provider', message: 'provider not enabled' }] },
-      })
-    }
+  /**
+   * The model stored settings resolve to (section 10.3: the pinned model, else the provider's default), after a
+   * synchronous reload when the snapshot does not know it; 400 `invalid_input` when it is not assignable.
+   */
+  async #model(stored: Record<string, unknown>): Promise<EmbeddingProvider> {
+    const p = await resolveModelFresh(this.deps.ports.embeddings, stored)
+    if (!p) throw notAssignable(stored)
     return p
+  }
+
+  /**
+   * A patch's `embedding` made explicit (section 10.3): `model` alone fills `provider` from the model (400 when
+   * both are sent with different providers), and choosing another provider without a model unpins.
+   */
+  async #embeddingPatch(
+    patch: ProjectSettingsPatch,
+    current: { provider: string; model?: string } | null,
+  ): Promise<ProjectSettingsPatch> {
+    const e = patch.embedding
+    if (!e) return patch
+    if (typeof e.model === 'string') {
+      const owner =
+        (await modelByTagFresh(this.deps.ports.embeddings, e.model))?.name ?? providerOfTag(e.model)
+      if (e.provider !== undefined && owner !== null && e.provider !== owner) {
+        throw new ApiError('invalid_input', {
+          message: `Embedding model "${e.model}" is not a model of provider "${e.provider}".`,
+          details: { issues: [{ path: 'settings.embedding.model', message: 'not a model of the provider' }] },
+        })
+      }
+      return { ...patch, embedding: { ...e, provider: e.provider ?? owner ?? undefined } }
+    }
+    if (e.provider !== undefined && e.model === undefined && current?.model !== undefined) {
+      if (e.provider !== current.provider) return { ...patch, embedding: { ...e, model: null } }
+    }
+    return patch
+  }
+
+  /** 400 unless the model row is still assignable; holds `FOR SHARE` on it until the transaction ends. */
+  async #assertAssignable(tx: Parameters<typeof lockAssignable>[0], stored: unknown, tag: string) {
+    if (!(await lockAssignable(tx, this.deps.ports.embeddings, tag))) throw notAssignable(stored)
   }
 
   /** Projects the user is a member of (an instance admin: all), without `_shared`. Not paginated. */
@@ -219,52 +284,52 @@ export class ProjectService {
     }
   }
 
-  /** `GET /projects/:slug`; `remaining` counts items without target-model chunks while a re-embed runs. */
+  /**
+   * `GET /projects/:slug`. While a re-embed runs, `remaining` counts items without target-model chunks and
+   * `target_pending` of `target_total` the target chunks still without a vector (not parked).
+   */
   async get(access: ProjectAccess): Promise<ProjectJson> {
     const p = access.project
-    let remaining = 0
-    if (p.embeddingTarget !== null) {
-      const [row] = await this.deps.db
-        .select({ n: sql<number>`count(*)::int` })
-        .from(items)
-        .where(
-          and(
-            eq(items.projectId, p.id),
-            sql`NOT EXISTS (SELECT 1 FROM chunks c WHERE c.item_id = ${items.id}
-                  AND c.model = ${p.embeddingTarget} AND c.item_revision = ${items.revision})`,
-          ),
-        )
-      remaining = row?.n ?? 0
-    }
+    const progress = await reembedProgress(this.deps.db, p.id, p.embeddingTarget)
     return {
       id: p.id,
       slug: p.slug,
       name: p.name,
       description: p.description,
       kind: p.kind,
-      settings: resolveSettings(p.settings, p.embeddingModel),
+      settings: resolveSettings(p.settings, p.embeddingModel, this.deps.ports.embeddings),
       role: access.role,
       can_edit_library: access.can('library.write'),
-      embedding: { model: p.embeddingModel, target: p.embeddingTarget, remaining },
+      embedding: { model: p.embeddingModel, target: p.embeddingTarget, ...progress },
       created_at: p.createdAt.toISOString(),
       restored_from: p.restoredFrom ?? null,
     }
   }
 
-  /** Instance admins only. 409 `slug_taken`. Settings default to the instance's default embedding provider. */
+  /**
+   * Instance admins only. 409 `slug_taken`. Without `settings.embedding` the project follows the instance default
+   * model's provider (unpinned; pinned only when the instance default is not that provider's default). A request
+   * that names a model pins it (`provider` filled from the model). The model must be assignable (section 6.3).
+   */
   async create(
     ctx: UserContext,
     input: { slug: string; name: string; description: string; settings?: ProjectSettingsPatch },
   ): Promise<ProjectJson> {
     assertCan(webPrincipal(ctx.user, null), 'project.create')
-    const patch: ProjectSettingsPatch = { ...(input.settings ?? {}) }
-    if (patch.embedding?.provider === undefined) {
-      patch.embedding = { ...patch.embedding, provider: this.deps.ports.embeddings.defaultProvider.name }
+    const registry = this.deps.ports.embeddings
+    let patch: ProjectSettingsPatch = { ...(input.settings ?? {}) }
+    if (patch.embedding?.provider === undefined && typeof patch.embedding?.model !== 'string') {
+      // the instance default: its provider only (unpinned) unless it is not that provider's default model
+      const embedding = embeddingSettingsFor(registry, registry.defaultProvider)
+      patch.embedding = { ...patch.embedding, ...embedding }
+    } else {
+      patch = await this.#embeddingPatch(patch, null)
     }
     const stored = mergeSettings({}, patch)
-    const settings = validateSettings(stored)
-    const provider = this.#provider(settings.embedding.provider)
+    validateSettings(stored)
+    const provider = await this.#model(stored)
     const row = await withTx(this.deps.db, async (tx) => {
+      await this.#assertAssignable(tx, stored, provider.tag)
       let created: ProjectRow | undefined
       try {
         ;[created] = await tx
@@ -296,13 +361,23 @@ export class ProjectService {
       })
       return p
     })
+    // a project created on a model no other project uses gets its vector index now, not at its first re-embed
+    try {
+      await ensureHnswIndex(this.deps, provider.tag, provider.dims)
+    } catch (err) {
+      this.deps.logger.warn(
+        { project: row.id, tag: provider.tag, err: (err as Error).message },
+        'could not create the HNSW index of the project model',
+      )
+    }
     return this.get(accessFor(ctx, row, null))
   }
 
   /**
    * PA / IA (`_shared`: IA). `settings` is a partial object deep-merged over the stored one and validated.
-   * Choosing another embedding provider sets `embedding_target` (the re-embed job takes over); choosing the
-   * active one again clears it. `skills.optional` (the optional `_shared` skills this project switched on,
+   * Choosing another embedding provider or model (`settings.embedding.model`: pin, `null`: unpin; section 10.3)
+   * sets `embedding_target` to the model the settings now resolve to (the re-embed job takes over); resolving to
+   * the active model again clears it. The model must be assignable, checked with `FOR SHARE` on its row. `skills.optional` (the optional `_shared` skills this project switched on,
    * ADR-0044) is replaced as a whole and stored sorted without repeats; `_shared` itself has none.
    */
   async update(
@@ -335,11 +410,15 @@ export class ProjectService {
             details: { issues: [{ path: 'settings.skills.optional', message: 'projects only' }] },
           })
         }
+        const settingsPatch = await this.#embeddingPatch(
+          patch.settings,
+          resolveSettings(cur.settings).embedding,
+        )
         const stored = mergeSettings(
           cur.settings,
           optional === undefined
-            ? patch.settings
-            : { ...patch.settings, skills: { optional: [...new Set(optional)].sort() } },
+            ? settingsPatch
+            : { ...settingsPatch, skills: { optional: [...new Set(optional)].sort() } },
         )
         const next = validateSettings(stored)
         set.settings = stored
@@ -347,9 +426,14 @@ export class ProjectService {
         if (patch.settings.live?.enabled === false && !next.live.enabled) {
           await tx.delete(liveSessions).where(eq(liveSessions.projectId, cur.id))
         }
-        const wanted = patch.settings.embedding?.provider
-        if (wanted !== undefined && wanted !== resolveSettings(cur.settings).embedding.provider) {
-          const tag = this.#provider(next.embedding.provider).tag
+        // the provider or the pinned model changed: the resolved model becomes the target (or clears it)
+        const before = resolveSettings(cur.settings).embedding
+        if (
+          patch.settings.embedding !== undefined &&
+          (next.embedding.provider !== before.provider || next.embedding.model !== before.model)
+        ) {
+          const tag = (await this.#model(stored)).tag
+          await this.#assertAssignable(tx, stored, tag)
           const target = tag === cur.embeddingModel ? null : tag
           if (target !== cur.embeddingTarget) {
             set.embeddingTarget = target

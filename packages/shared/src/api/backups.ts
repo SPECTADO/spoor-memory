@@ -198,6 +198,15 @@ export const backupManifestSchema = z.object({
   pinned: z.boolean(),
   /** Last successful verify (sha256 + pg_restore list); set by the backup run itself and by `POST …/verify`. */
   verified_at: z.iso.datetime().nullable(),
+  /**
+   * 0.10: the key id of `SPOOR_SECRETS_KEY` when the backup was made (not secret), null without a key; absent
+   * in older bundles. Restore prepare compares it with the live key ids (`secrets_key` warning).
+   */
+  secrets_key_id: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{11}$/)
+    .nullable()
+    .optional(),
 })
 export type BackupManifest = z.output<typeof backupManifestSchema>
 
@@ -330,6 +339,11 @@ export const RESTORE_WARNING_CODES = [
   'tokens',
   /** Credentials are not rewound: disabled users, newer passwords, used or revoked invites stay as they are now. */
   'security',
+  /**
+   * 0.10: the backup's provider keys were sealed under another secrets key than the live one (the previous key:
+   * re-encrypt after the restore; an unknown key: enter the keys again or set `SPOOR_SECRETS_KEY_PREVIOUS`).
+   */
+  'secrets_key',
 ] as const
 export type RestoreWarningCode = (typeof RESTORE_WARNING_CODES)[number]
 

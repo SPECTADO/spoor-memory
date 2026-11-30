@@ -7,6 +7,7 @@ import { projectSettingsPatch } from '../settings.js'
 import { isValidProjectSlug } from '../slug.js'
 import { emailSchema, nameSchema, PROJECT_ROLES, type ProjectRole } from './auth.js'
 import type { RestoredFromJson } from './backups.js'
+import type { ModelState } from './embedding.js'
 import type { ItemSummary } from './items.js'
 import type { LastRequestJson, RequestKind, RequestSurface } from './requests.js'
 import type { ReviewSection } from './review.js'
@@ -53,6 +54,42 @@ export interface ProjectListItem {
   counts: { memories: number; decisions: number; docs: number; library: number; skills: number }
   /** Sum of the review-queue sections (cleanup-and-jobs.md section 6). */
   review_total: number
+  /** The project's embedding state (0.10, embedding-providers.md section 10.2); absent from older servers. */
+  embedding?: ProjectListEmbeddingJson
+}
+
+/**
+ * One project's embedding line on the project list (0.10). `pending` counts the chunks of the active and target
+ * models still without a vector that are not parked (due and backing off), `parked` the parked ones; `error` is
+ * true when the active or target model failed last (`consecutive_failures > 0`) or cannot embed right now.
+ * `remaining` (items) is null here: the list counts chunks only.
+ */
+export interface ProjectListEmbeddingJson {
+  model: string
+  /** The model's label, else its tag. */
+  label: string
+  /** The provider's label, else its id. */
+  provider_label: string
+  target: string | null
+  target_label: string | null
+  remaining: number | null
+  target_pending: number
+  target_total: number
+  pending: number
+  parked: number
+  error: boolean
+  /** The settings name a model (`settings.embedding.model`); absent from servers before 0.10.0's S8. */
+  pinned?: boolean
+}
+
+/**
+ * The last embedding error of a project's active or target model (section 3.6). Instance admins get the
+ * sanitised `message`; everyone else gets the kind only (the web shows a fixed text per kind).
+ */
+export interface ProjectEmbeddingLastErrorJson {
+  kind: string
+  message?: string
+  at: string
 }
 
 export interface ProjectJson {
@@ -66,7 +103,8 @@ export interface ProjectJson {
     cleanup: { stale_days: number; archive_days: number; observation_days: number }
     digest: { default_budget: number; decision_window_days: number }
     dedupe: { threshold: number; related_min_cos: number; refuse_threshold: number | null }
-    embedding: { provider: string }
+    /** `model`: the pinned model tag (0.10); absent = the project follows the provider's default model. */
+    embedding: { provider: string; model?: string }
     memory: { exclusive: boolean }
     skills: { optional: string[] }
     /** Live agent sessions (0.9). Optional: a server before 0.9 leaves it out; read a missing one as on. */
@@ -83,7 +121,30 @@ export interface ProjectJson {
    * role.
    */
   can_edit_library: boolean
-  embedding: { model: string; target: string | null; remaining: number }
+  /**
+   * The active model and a re-embed in progress. `remaining`: items without a target chunk (drops to 0 within a
+   * run or two of the re-embed job). 0.10: progress in chunks, `target_pending` (target chunks without a vector
+   * that are not parked) of `target_total`; both 0 without a target, absent from servers before 0.10.
+   */
+  embedding: {
+    model: string
+    target: string | null
+    remaining: number
+    target_pending?: number
+    target_total?: number
+    /** 0.10 (section 10.2); absent from older servers. The active model's label, else its tag. */
+    label?: string
+    /** The settings name a model (`settings.embedding.model`) rather than following the provider default. */
+    pinned?: boolean
+    /** Chunks of the active and target models without a vector that are not parked. */
+    pending?: number
+    /** Chunks parked after repeated failures (Admin, Embedding, Failures). */
+    parked?: number
+    /** The active model's state (`ok` when it can embed). */
+    provider_state?: ModelState
+    /** The newest error of the active or target model; null when both last succeeded. */
+    last_error?: ProjectEmbeddingLastErrorJson | null
+  }
   created_at: string
   /** Set on a copy restored from a backup (0.8, ADR-0038); always sent by 0.8 servers. */
   restored_from?: RestoredFromJson | null

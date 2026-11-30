@@ -1,4 +1,8 @@
 /** Small helpers shared by the embedding providers. */
+import { classifyHttp, classifyNetwork, ProviderError, type SanitizeContext } from './errors.js'
+import { ERROR_BODY_CAP, readCapped, readCappedJson } from './http.js'
+
+export type FetchFn = (input: string, init: RequestInit) => Promise<Response>
 
 /** L2-normalise in place (a zero vector stays zero). */
 export function l2normalize(v: Float32Array): Float32Array {
@@ -99,7 +103,112 @@ export function fallbackCount(text: string): number {
   return n
 }
 
-/** A message safe for logs and `job_runs`: the status and type, never a key or a response body. */
-export function remoteError(provider: string, status: number): Error {
-  return new Error(`${provider} embeddings request failed with HTTP ${status}`)
+// ---- requests (docs/design/embedding-providers.md sections 3.3, 3.6 and 4.3) ---------------------------
+
+/**
+ * Settle with `p`, or reject with the signal's reason as soon as it aborts: a provider that ignores the signal
+ * (or keeps computing after it) no longer holds its caller. The work itself is not cancelled.
+ */
+export function raceSignal<T>(p: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return p
+  if (signal.aborted) {
+    p.catch(() => {})
+    return Promise.reject(signal.reason)
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+    p.then(
+      (v) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(v)
+      },
+      (e: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(e)
+      },
+    )
+  })
+}
+
+export interface JsonRequest {
+  url: string
+  headers: Record<string, string>
+  body: unknown
+  /** The caller's signal (the job's signal joined with the per-request timeout). */
+  signal: AbortSignal
+  /** The success body's cap (`embeddingResponseCap`). */
+  cap: number
+  /** What the error text is cleaned of (section 3.6). */
+  sanitize: SanitizeContext
+}
+
+/**
+ * `POST` JSON and parse the JSON answer. Every failure is a `ProviderError`: a thrown `fetch` error by its
+ * `err.code` only, a non-2xx answer by its status and a short field of its JSON body (read with a 64 KiB cap), a
+ * body over `cap` or not JSON as `bad_response`. Redirects are refused.
+ */
+export async function postJson(fetchFn: FetchFn, req: JsonRequest): Promise<unknown> {
+  let res: Response
+  try {
+    res = await fetchFn(req.url, {
+      method: 'POST',
+      headers: req.headers,
+      body: JSON.stringify(req.body),
+      signal: req.signal,
+      redirect: 'error',
+    })
+  } catch (err) {
+    throw classifyNetwork(err)
+  }
+  try {
+    if (!res.ok) throw await httpError(res, req.sanitize)
+    return await readCappedJson(res, req.cap)
+  } catch (err) {
+    throw classifyNetwork(err)
+  }
+}
+
+/** A non-2xx answer as a `ProviderError`; the body is used only as JSON, read with the 64 KiB cap. */
+export async function httpError(res: Response, sanitize: SanitizeContext): Promise<ProviderError> {
+  let body: unknown
+  try {
+    const text = await readCapped(res, ERROR_BODY_CAP)
+    body = JSON.parse(text) as unknown
+  } catch {
+    body = undefined // not JSON, too large or cut off: the status line speaks instead
+  }
+  return classifyHttp(
+    { status: res.status, statusText: res.statusText, body, retryAfter: res.headers.get('retry-after') },
+    sanitize,
+  )
+}
+
+/**
+ * Check a provider's vectors (count and width) and L2-normalise them. Every vector of the same wrong width is
+ * `dims_mismatch` (a model setting, section 3.3); anything else that is not `n` vectors of `dims` numbers is
+ * `bad_response`.
+ */
+export function checkVectors(rows: unknown, n: number, dims: number): Float32Array[] {
+  if (!Array.isArray(rows)) {
+    throw new ProviderError('bad_response', `the response has no vectors for ${n} input${n === 1 ? '' : 's'}`)
+  }
+  if (rows.length !== n) {
+    throw new ProviderError('bad_response', `the response has ${rows.length} vectors for ${n} inputs`)
+  }
+  const widths = new Set(rows.map((v) => (Array.isArray(v) ? v.length : -1)))
+  if (widths.has(-1))
+    throw new ProviderError('bad_response', 'the response has an entry that is not a vector')
+  const [only] = [...widths]
+  if (widths.size === 1 && only !== undefined && only !== dims && n > 0) {
+    throw new ProviderError('dims_mismatch', `the model returned width ${only}, the model is set to ${dims}`)
+  }
+  if (widths.size > 1) throw new ProviderError('bad_response', 'the response has vectors of different widths')
+  return rows.map((v) => {
+    const out = Float32Array.from(v as number[])
+    if (out.some((x) => !Number.isFinite(x))) {
+      throw new ProviderError('bad_response', 'the response has a vector with a value that is not a number')
+    }
+    return l2normalize(out)
+  })
 }

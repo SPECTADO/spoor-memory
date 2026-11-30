@@ -3,6 +3,7 @@ import { createApp, createAppModules } from './app.js'
 import { ConfigError, loadConfig } from './config.js'
 import { createDb } from './db/client.js'
 import { runMigrations, SchemaNewerError, StartupError } from './db/migrate.js'
+import { createSecrets } from './lib/secrets.js'
 import { createLogger } from './logger.js'
 import { createRuntime, shutdown, startup } from './runtime.js'
 import { newReadyState } from './types.js'
@@ -16,11 +17,24 @@ try {
 }
 
 const logger = createLogger(config.LOG_LEVEL)
+// one line, never the key (embedding-providers.md section 9.1)
+logger.info(
+  createSecrets({
+    current: config.SPOOR_SECRETS_KEY,
+    previous: config.SPOOR_SECRETS_KEY_PREVIOUS,
+  }).describe(),
+  'secrets key',
+)
 const state = newReadyState()
 const { pool, db } = createDb(config.DATABASE_URL, config.SPOOR_DB_POOL_MAX)
 // real ports: embedding providers, SearchService, scheduler (src/runtime.ts)
 const rt = createRuntime({ config, logger, db })
-const modules = createAppModules(rt.deps, { scheduler: rt.scheduler, search: rt.search })
+// the embedding admin routes get the runtime's Ollama manager (probe, pulls, accept-digest; 501 without one)
+const modules = createAppModules(rt.deps, {
+  scheduler: rt.scheduler,
+  search: rt.search,
+  embedding: { secrets: rt.secrets, ollama: rt.ollama },
+})
 
 const app = createApp({
   config,

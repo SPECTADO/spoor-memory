@@ -11,6 +11,10 @@ export const ERROR_STATUS = {
   unsupported_grant_type: 400,
   revision_required: 400,
   wrong_space: 400,
+  /** An embedding provider URL to a link-local or metadata address (0.10, auth-and-security.md). */
+  blocked_destination: 400,
+  /** A provider key over plain http to a public host without `allow_plain_http` (0.10). */
+  plain_http_secret: 400,
   // 401
   unauthenticated: 401,
   invalid_credentials: 401,
@@ -57,6 +61,22 @@ export const ERROR_STATUS = {
   update_running: 409,
   /** One-click update: the updater's own checks refused it; `details.reason` says why (0.9). */
   updater_refused: 409,
+  /** Embedding config (0.10, embedding-providers.md section 10.2): a field an env variable sets and locks. */
+  env_locked: 409,
+  /** An embedding model a project, a target or a pin uses; `details.projects` lists them. */
+  model_in_use: 409,
+  /** The provider's or the instance's default embedding model: choose another default first. */
+  default_model: 409,
+  /** A built-in provider id (`openai`, `voyage`, `ollama`) for another kind. */
+  reserved_id: 409,
+  /** Storing a provider key needs `SPOOR_SECRETS_KEY`. */
+  secrets_key_missing: 409,
+  /** A provider URL or account change needs the key again (or `secret: null`). */
+  secret_rebind_required: 409,
+  /** An embedding model tag that still has chunks: pick another variant. */
+  tag_has_data: 409,
+  /** The built-in `local` provider and model cannot be deleted or disabled. */
+  builtin: 409,
   // 413
   payload_too_large: 413,
   zip_limits: 413,
@@ -64,9 +84,17 @@ export const ERROR_STATUS = {
   too_large: 413,
   // 422
   invalid_archive: 422,
+  /** The test embed of a new embedding model failed; `details: {kind, message, dims?}` (0.10). */
+  test_failed: 422,
   // 429
   /** Too many live events from one token within a minute (0.9). */
   rate_limited: 429,
+  // 501
+  /**
+   * A route this server has, but not with this configuration: the embedding admin routes without the database
+   * registry, the Ollama pull, probe and accept-digest routes without the Ollama manager (0.10).
+   */
+  not_implemented: 501,
   // 502
   /** One-click update: the updater service did not answer (0.9). */
   updater_unreachable: 502,

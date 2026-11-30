@@ -1,6 +1,14 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it } from 'vitest'
+import {
+  GEMMA_TAG,
+  healthFixture,
+  LOCAL_TAG,
+  ollamaProviderFixture,
+  pullFixture,
+  statusEmbeddingFixture,
+} from '../../test/embeddingFixtures'
 import { apiError, meFixture, mockApi, type Reply, renderApp } from '../../test/utils'
 import { bytes } from './StatusPage'
 
@@ -24,15 +32,7 @@ const status = {
       tag: 'local:Xenova/multilingual-e5-small@q8/384',
       max_input_tokens: 512,
     },
-    providers: [
-      {
-        name: 'local',
-        model: 'Xenova/multilingual-e5-small',
-        dims: 384,
-        tag: 'local:Xenova/multilingual-e5-small@q8/384',
-        remote: false,
-      },
-    ],
+    providers: [{ id: 'local', kind: 'local', enabled: true, state: 'ok', status: null }],
     local_threads: 2,
     chunks: [{ model: 'local:Xenova/multilingual-e5-small@q8/384', dims: 384, chunks: 1234, pending: 3 }],
     projects_by_model: [{ model: 'local:Xenova/multilingual-e5-small@q8/384', projects: 4, reembedding: 0 }],
@@ -437,5 +437,164 @@ describe('AdminStatusPage: one-click update', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
     await waitFor(() => expect(api.find('GET', '/api/v1/status/update').length).toBeGreaterThan(asked))
     expect(button()).toBeInTheDocument()
+  })
+})
+
+describe('AdminStatusPage embedding and Ollama cards (embedding-providers.md section 11.2)', () => {
+  const block = (over: Parameters<typeof statusEmbeddingFixture>[0] = {}) => ({
+    ...status,
+    embedding: {
+      ...status.embedding,
+      ...statusEmbeddingFixture(over),
+      chunks: [{ model: LOCAL_TAG, dims: 384, chunks: 1234, pending: 3, parked: 2 }],
+    },
+  })
+  const routes = (s: unknown, extra: Record<string, Reply | Reply[]> = {}) => ({
+    'GET /api/v1/me': [200, meFixture({ is_admin: true })] as Reply,
+    'GET /api/v1/status': [200, s] as Reply,
+    ...extra,
+  })
+
+  it('lists each enabled model with its state and queue, and links to the Embedding page', async () => {
+    mockApi(routes(block()))
+    renderApp('/admin/status')
+    const card = await screen.findByRole('region', { name: 'Embedding' })
+    expect(within(card).getByText('multilingual-e5-small (local)')).toBeInTheDocument()
+    const models = within(card).getByRole('list', { name: 'Enabled models' })
+    const rows = within(models).getAllByRole('listitem')
+    expect(rows).toHaveLength(2)
+    expect(rows[1]).toHaveTextContent('EmbeddingGemma')
+    expect(rows[1]).toHaveTextContent('4 pending · 4 due · 0 parked')
+    expect(within(card).getByRole('link', { name: /Manage embedding/ })).toHaveAttribute(
+      'href',
+      '/admin/embedding',
+    )
+    expect(within(card).queryByRole('status')).not.toBeInTheDocument() // no warning line
+    const chunks = screen.getByRole('table', { name: 'Chunks per embedding model' })
+    expect(within(chunks).getByRole('columnheader', { name: 'Parked' })).toBeInTheDocument()
+    expect(within(chunks).getAllByRole('row')[1]).toHaveTextContent('2')
+  })
+
+  it('shows the last error kind (message on hover) and backoff, and warns', async () => {
+    const until = new Date(Date.now() + 60_000).toISOString()
+    const failing = healthFixture({
+      consecutive_failures: 3,
+      last_error_at: '2026-11-30T10:00:00Z',
+      last_error_kind: 'unreachable',
+      last_error: 'unreachable: connect ECONNREFUSED',
+      backoff_until: until,
+    })
+    mockApi(
+      routes(
+        block({
+          models: [
+            {
+              tag: GEMMA_TAG,
+              label: 'EmbeddingGemma',
+              provider: 'ollama',
+              kind: 'ollama',
+              state: 'model_changed',
+              health: failing,
+            },
+          ],
+          default_unusable: true,
+          projects_on_disabled_model: [{ slug: 'acme', name: 'Acme', model: 'voyage:voyage-3.5/1024' }],
+          providers: [{ id: 'ollama', kind: 'ollama', enabled: true, state: 'env_conflict' }],
+        }),
+      ),
+    )
+    renderApp('/admin/status')
+    const card = await screen.findByRole('region', { name: 'Embedding' })
+    const row = within(within(card).getByRole('list', { name: 'Enabled models' })).getByRole('listitem')
+    expect(within(row).getByText('model changed')).toBeInTheDocument()
+    const err = within(row).getByText(/^unreachable/)
+    expect(err).toHaveAttribute('title', 'unreachable: connect ECONNREFUSED')
+    expect(err).toHaveTextContent('backing off until')
+    const warning = within(card).getByRole('status')
+    expect(warning).toHaveTextContent('The instance default model cannot embed right now.')
+    expect(warning).toHaveTextContent('1 project names a model this instance does not enable: Acme.')
+    expect(warning).toHaveTextContent('In backoff: EmbeddingGemma.')
+    expect(warning).toHaveTextContent('Changed on the Ollama server, embedding stopped: EmbeddingGemma.')
+    expect(warning).toHaveTextContent('Env settings conflict with a stored provider: ollama.')
+  })
+
+  it('shows an Ollama card with models, loaded models and "Check now"', async () => {
+    const m = mockApi(
+      routes(
+        block({
+          ollama: [
+            {
+              provider: 'ollama',
+              reachable: true,
+              version: '0.13.0',
+              checked_at: '2026-11-30T09:58:00Z',
+              error: null,
+              models: [
+                { name: 'embeddinggemma', enabled: true, present: true },
+                { name: 'nomic-embed-text', enabled: true, present: false },
+                { name: 'llama3', enabled: false, present: true },
+              ],
+              loaded: [{ name: 'embeddinggemma', size_vram: 600 * 1024 * 1024, expires_at: null }],
+              pulls: [],
+            },
+          ],
+        }),
+        { 'POST /api/v1/embedding/providers/ollama/probe': [200, ollamaProviderFixture()] },
+      ),
+    )
+    renderApp('/admin/status')
+    const card = await screen.findByRole('region', { name: 'Ollama: ollama' })
+    expect(within(card).getByText('yes')).toBeInTheDocument()
+    expect(within(card).getByText('0.13.0')).toBeInTheDocument()
+    expect(within(card).getByText('embeddinggemma present')).toBeInTheDocument()
+    expect(within(card).getByText('nomic-embed-text missing')).toBeInTheDocument()
+    expect(within(card).getByText('llama3')).toBeInTheDocument()
+    expect(within(card).getByText(/600 MB VRAM/)).toBeInTheDocument()
+    await userEvent.click(within(card).getByRole('button', { name: 'Check now' }))
+    await waitFor(() => expect(m.find('POST', '/api/v1/embedding/providers/ollama/probe')).toHaveLength(1))
+  })
+
+  it('an unreachable server shows its error; open pulls get progress bars from the 2 s poll', async () => {
+    const running = pullFixture({ id: 'p1', completed: 150_000_000, total: 600_000_000 })
+    const m = mockApi(
+      routes(
+        block({
+          ollama: [
+            {
+              provider: 'ollama',
+              reachable: false,
+              version: null,
+              checked_at: '2026-11-30T09:58:00Z',
+              error: 'unreachable: connect ECONNREFUSED\u0007',
+              models: [],
+              loaded: [],
+              pulls: [running],
+            },
+          ],
+          pull_active: true,
+        }),
+        {
+          'GET /api/v1/embedding/pulls': [
+            200,
+            { items: [{ ...running, completed: 300_000_000, status_text: 'pulling layer' }] },
+          ],
+        },
+      ),
+    )
+    renderApp('/admin/status')
+    const card = await screen.findByRole('region', { name: 'Ollama: ollama' })
+    expect(within(card).getByText('no')).toBeInTheDocument()
+    expect(within(card).getByText('unreachable: connect ECONNREFUSED')).toBeInTheDocument()
+    const bar = await within(card).findByLabelText('Pulling embeddinggemma')
+    await waitFor(() => expect(bar).toHaveAttribute('value', '300000000'))
+    expect(within(card).getByText(/pulling layer/)).toBeInTheDocument()
+    expect(m.find('GET', '/api/v1/embedding/pulls')[0]?.url.searchParams.get('open')).toBe('true')
+  })
+
+  it('does not poll pulls when none is open', async () => {
+    const m = mockApi(routes(block()))
+    renderApp('/admin/status')
+    await screen.findByRole('region', { name: 'Ollama: ollama' })
+    expect(m.find('GET', '/api/v1/embedding/pulls')).toHaveLength(0)
   })
 })

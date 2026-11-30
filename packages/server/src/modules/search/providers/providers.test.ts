@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { ProviderError } from './errors.js'
 import { LOCAL_TAG, LocalE5Provider } from './local.js'
 import { OllamaProvider, ollamaModelFamily } from './ollama.js'
 import { createEmbeddingRegistry, providerForSettings } from './registry.js'
@@ -118,7 +119,7 @@ describe('OllamaProvider', () => {
     expect(f.calls.map((c) => c.body.input[0])).toEqual(['search_query: q', 'search_document: d'])
     expect(nomic.countTokens('abcdefg')).toBe(3) // chars / 3 with a 2048 window
 
-    const other = new OllamaProvider({ baseUrl: 'http://o', model: 'bge-m3', dims: 4, fetch: f.fn })
+    const other = new OllamaProvider({ baseUrl: 'http://o', model: 'all-minilm', dims: 4, fetch: f.fn })
     await other.embedPassages(['d'])
     expect(f.calls[2]?.body.input).toEqual(['d'])
     expect(other.maxInputTokens).toBe(512)
@@ -127,7 +128,7 @@ describe('OllamaProvider', () => {
     expect(moe.maxInputTokens).toBe(512)
   })
 
-  it('batches passages by 32, keeping order', async () => {
+  it('one request up to batch.max (32); more are split, keeping order', async () => {
     const f = fakeOllama(8)
     const p = new OllamaProvider({ baseUrl: 'http://o', model: 'embeddinggemma', dims: 8, fetch: f.fn })
     const vs = await p.embedPassages(Array.from({ length: 70 }, (_, i) => `t${i}`))
@@ -136,14 +137,16 @@ describe('OllamaProvider', () => {
     expect(f.calls[2]?.body.input[0]).toBe('title: none | text: t64')
   })
 
-  it('errors carry the status only; a wrong width or count is refused', async () => {
+  it("errors are ProviderErrors with Ollama's own text; a wrong width or count is refused", async () => {
     const missing = new OllamaProvider({
-      baseUrl: 'http://o',
+      baseUrl: 'http://ollama:11434',
       model: 'embeddinggemma',
       dims: 4,
       fetch: fakeOllama(4, 404).fn,
     })
-    await expect(missing.embedQuery('x')).rejects.toThrow('ollama embeddings request failed with HTTP 404')
+    const err = await missing.embedQuery('x').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(ProviderError)
+    expect(err).toMatchObject({ kind: 'not_found', status: 404, message: 'not_found: model "x" not found' })
 
     const wide = new OllamaProvider({
       baseUrl: 'http://o',
@@ -151,7 +154,10 @@ describe('OllamaProvider', () => {
       dims: 4,
       fetch: fakeOllama(5).fn,
     })
-    await expect(wide.embedQuery('x')).rejects.toThrow(/width 5, expected 4/)
+    await expect(wide.embedQuery('x')).rejects.toMatchObject({
+      kind: 'dims_mismatch',
+      message: 'dims_mismatch: the model returned width 5, the model is set to 4',
+    })
 
     const empty = new OllamaProvider({
       baseUrl: 'http://o',
@@ -159,7 +165,77 @@ describe('OllamaProvider', () => {
       dims: 4,
       fetch: async () => new Response('{}', { status: 200 }),
     })
-    await expect(empty.embedQuery('x')).rejects.toThrow(/no vectors, expected 1/)
+    await expect(empty.embedQuery('x')).rejects.toMatchObject({
+      kind: 'bad_response',
+      message: 'bad_response: the response has no vectors for 1 input',
+    })
+  })
+
+  it('classifies the failures the queue acts on', async () => {
+    const answer = (status: number, body: string) =>
+      new OllamaProvider({
+        baseUrl: 'http://ollama:11434',
+        model: 'embeddinggemma',
+        dims: 4,
+        fetch: async () => new Response(body, { status }),
+      })
+    await expect(
+      answer(400, '{"error":"the input length exceeds the context length"}').embedPassages(['x']),
+    ).rejects.toMatchObject({ kind: 'too_long' })
+    await expect(answer(500, '{"error":"boom"}').embedPassages(['x'])).rejects.toMatchObject({
+      kind: 'server',
+      message: 'server: boom',
+    })
+    await expect(answer(400, 'not json').embedPassages(['x'])).rejects.toMatchObject({
+      kind: 'bad_input',
+      message: 'bad_input: HTTP 400',
+    })
+    await expect(answer(200, 'not json').embedPassages(['x'])).rejects.toMatchObject({ kind: 'bad_response' })
+    const refused = new OllamaProvider({
+      baseUrl: 'http://ollama:11434',
+      model: 'embeddinggemma',
+      dims: 4,
+      fetch: async () => {
+        throw Object.assign(new TypeError('fetch failed'), {
+          cause: { code: 'ECONNREFUSED', message: 'connect ECONNREFUSED 10.1.2.3:11434' },
+        })
+      },
+    })
+    const err = (await refused.embedPassages(['x']).catch((e: unknown) => e)) as ProviderError
+    expect(err.message).toBe('unreachable: connection refused') // never the host or IP
+  })
+
+  it('passes the caller signal to fetch, and an abort is a timeout', async () => {
+    let seen: AbortSignal | undefined
+    const p = new OllamaProvider({
+      baseUrl: 'http://o',
+      model: 'embeddinggemma',
+      dims: 4,
+      fetch: (_url, init) => {
+        seen = init.signal ?? undefined
+        return new Promise((_, reject) => {
+          init.signal?.addEventListener('abort', () => reject(init.signal?.reason))
+        })
+      },
+    })
+    const ac = new AbortController()
+    const pending = p.embedPassages(['a'], { signal: ac.signal })
+    ac.abort(new DOMException('timed out', 'TimeoutError'))
+    await expect(pending).rejects.toMatchObject({ kind: 'timeout' })
+    expect(seen).toBe(ac.signal)
+  })
+
+  it('refuses an answer over its size cap', async () => {
+    const p = new OllamaProvider({
+      baseUrl: 'http://o',
+      model: 'embeddinggemma',
+      dims: 4,
+      fetch: async () =>
+        new Response(JSON.stringify({ embeddings: [[1, 2, 3, 4]], pad: 'x'.repeat(200_000) }), {
+          status: 200,
+        }),
+    })
+    await expect(p.embedPassages(['a'])).rejects.toMatchObject({ kind: 'bad_response' })
   })
 })
 
@@ -187,21 +263,34 @@ describe('OpenAIProvider', () => {
     expect(Array.from(vs[0] as Float32Array)).toEqual([1, 0, 0, 0])
     expect(Array.from(vs[2] as Float32Array)).toEqual([0, 0, 1, 0])
   })
-  it('batches passages by 64', async () => {
+  it('one request up to batch.max (128); more are split', async () => {
     const f = fakeFetch(2)
     const p = new OpenAIProvider({ apiKey: 'k', model: 'text-embedding-3-small', dims: 2, fetch: f.fn })
     const vs = await p.embedPassages(Array.from({ length: 130 }, (_, i) => `t${i}`))
     expect(vs).toHaveLength(130)
-    expect(f.calls.map((c) => (c.body.input as string[]).length)).toEqual([64, 64, 2])
+    expect(f.calls.map((c) => (c.body.input as string[]).length)).toEqual([128, 2])
   })
-  it('errors carry the status only, never the key or body', async () => {
+  it('errors carry a short JSON field with the key redacted, never the key', async () => {
     const p = new OpenAIProvider({
-      apiKey: 'sk-very-secret',
+      apiKey: 'sk-very-secret-key',
       model: 'text-embedding-3-small',
       dims: 2,
-      fetch: async () => new Response('{"error":"bad key sk-very-secret"}', { status: 401 }),
+      fetch: async () =>
+        new Response('{"error":{"message":"bad key sk-very-secret-key"}}', {
+          status: 401,
+        }),
     })
-    await expect(p.embedQuery('x')).rejects.toThrow(/^openai embeddings request failed with HTTP 401$/)
+    const err = (await p.embedQuery('x').catch((e: unknown) => e)) as ProviderError
+    expect(err).toBeInstanceOf(ProviderError)
+    expect(err.kind).toBe('auth')
+    expect(err.message).toBe('auth: bad key [redacted]')
+    const limited = new OpenAIProvider({
+      apiKey: 'k',
+      model: 'text-embedding-3-small',
+      dims: 2,
+      fetch: async () => new Response('{}', { status: 429, headers: { 'retry-after': '7' } }),
+    })
+    await expect(limited.embedQuery('x')).rejects.toMatchObject({ kind: 'rate_limited', retryAfterMs: 7000 })
   })
   it('rejects vectors of the wrong width', async () => {
     const p = new OpenAIProvider({
@@ -210,7 +299,7 @@ describe('OpenAIProvider', () => {
       dims: 8,
       fetch: fakeFetch(4).fn,
     })
-    await expect(p.embedQuery('x')).rejects.toThrow(/width 4, expected 8/)
+    await expect(p.embedQuery('x')).rejects.toMatchObject({ kind: 'dims_mismatch' })
   })
   it('counts tokens as chars / 3', () => {
     expect(new OpenAIProvider({ apiKey: 'k', model: 'm', dims: 2 }).countTokens('abcdefg')).toBe(3)

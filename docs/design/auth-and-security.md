@@ -244,6 +244,8 @@ LE member with the `library_editor` flag · U any logged-in user · ST service t
 | live agent sessions: report an event (`POST /p/:slug/api/live`; no matrix action) | — | any valid project token, read-only ones included | — |
 | backups: status, schedule, back up now, pin, verify, delete; full restore; projects from a backup (restore as copy or overwrite, Markdown zip) (`backups.manage`, 0.8, ADR-0038 to ADR-0041) | IA | — | — |
 | one-click update: see whether it is possible, start it, read the run (`/api/v1/status/update*`, 0.9, §15; no matrix action: the instance-admin guard of the status routes) | IA | — | — |
+| embedding providers and models: config, create, change, delete, test connection, probe, pulls, failures, retry, rekey, the provider and instance defaults (`embedding.manage`, 0.10, §17) | IA | — | — |
+| the list of enabled embedding models a project may pick (`GET /api/v1/embedding/models/enabled`; `embedding.models.read`, 0.10): labels, dims and host classes only | U | — | — |
 | Markdown zip export tasks of a live project: create, list (`project.transfer`, ADR-0041) | PA, IA (`_shared`: IA) | — | — |
 | one export task: read, cancel, download | the requester while they still have `project.transfer` (a backup source: IA only), IA (anyone else: 404; the runner re-checks the requester before it reads) | — | — |
 
@@ -275,6 +277,13 @@ Rules:
   instance-level rows (`project_id` NULL): `user.create` (invite accepted, or `bootstrap` with `via='system'`),
   `user.update` (`data.fields`), `user.delete`, `user.password_change`, `user.password_reset`, `invite.create`,
   `invite.revoke`. Logins and logouts are not audited.
+- Embedding configuration (0.10, §17) writes instance-level rows too: `embedding.provider.create`,
+  `embedding.provider.update` (`data.fields`, old and new host or account id, `data.secret: set|cleared|unchanged`),
+  `embedding.provider.delete`, `embedding.provider.test` (only when it used the stored key or an unsaved URL; host
+  only), `embedding.provider.default_model` and `embedding.default` (old and new tag), `embedding.model.create`,
+  `embedding.model.update`, `embedding.model.delete`, `embedding.model.accept_digest` (old and new digest),
+  `embedding.pull`, `embedding.retry` (the filter and the count) and `embedding.secrets_rekeyed` (`data.count`). Their
+  `data` holds only ids, tags, field names, hosts and counts: never a key, a provider's error text or item text.
 
 ## 8. Human-only spaces (shared, library and skills)
 
@@ -362,8 +371,16 @@ follow one rule, `humanOnlyZone(kind, space)` in `modules/items/writes.ts`, appl
 ## 10. Injection and rendering
 
 - All SQL is parameterised. The only inlined literals are the model tag and dims in the vector SQL.
-  Both come from server config and are validated against `^[A-Za-z0-9:/@._-]+$` and as integers
-  (search-and-digest.md §4).
+  Both are validated against `^[A-Za-z0-9:/@._-]+$` and as integers (search-and-digest.md §4). Since 0.10 the tag
+  is admin input (a model added under Admin, Embedding): the same pattern is a zod rule on every request, a CHECK on
+  `embedding_models.tag` (one `EMBEDDING_TAG_RE` exported from `@spoor/shared`, a test compares them), and the
+  registry skips a stored row whose tag does not match (`invalid_tag`). Model names are checked per kind before they
+  become URL path segments (`buildPath` refuses `..` and anything outside the kind's pattern).
+- Text that comes from an embedding provider (error messages, Ollama `status_text`, model names, `/api/show` fields)
+  is sanitised on the server (keys, Bearer values, opaque runs of 32+ characters, the base URL and host redacted;
+  control characters stripped; at most 300 characters) and rendered by the web as React text or a `title` only, never
+  as HTML or Markdown. The full text goes to instance admins only; a project member sees the error kind
+  (`{kind, at}`) and a fixed sentence for it.
 - FTS query sanitisation: the query is **unaccented first** (`SELECT spoor_unaccent($1)`), then tokens
   matching `[\p{L}\p{N}_]+` are extracted (at most 16 tokens of at most 64 characters), joined as
   `tok:* | tok` and passed to `to_tsquery('simple', $q)` with no further transformation. Unaccenting after
@@ -387,8 +404,11 @@ follow one rule, `humanOnlyZone(kind, space)` in `modules/items/writes.ts`, appl
 There is no request-rate limiting in the MVP, and that is deliberate; put a reverse proxy in front
 when exposing the instance to the internet. The one exception (0.9) is the event budget of the live-session
 endpoint, 600 events per minute and token, answered 429 `rate_limited` (§14): that endpoint is called on every tool
-call of every agent, so one runaway client must not be able to fill the table. The bounded resources below are not
-rate limits:
+call of every agent, so one runaway client must not be able to fill the table. The second exception (0.10) is the
+outbound-request limiter of the embedding admin routes (§17): "Test connection", the test embed of a new model,
+"Check now" and "Pull again" make the server call another host, so they share one limiter, one at a time and 10 a
+minute per admin and 30 a minute for the instance, answered 429 `rate_limited` with `Retry-After`. The bounded
+resources below are not rate limits:
 - concurrent password hashes (2);
 - device-code lookup misses per user;
 - live device codes instance-wide (10,000, oldest pending evicted first);
@@ -401,10 +421,13 @@ rate limits:
 | secret | where it lives | never |
 |---|---|---|
 | `DATABASE_URL`, `SPOOR_ADMIN_PASSWORD`, `SPOOR_OPENAI_API_KEY`, `SPOOR_VOYAGE_API_KEY`, `SPOOR_UPDATER_SECRET` (0.9, §15) | env or `<NAME>_FILE` (Docker secrets); `.env` is gitignored, `.env.example` holds placeholders | logged, returned by any API, written to the DB or to project settings |
+| `SPOOR_SECRETS_KEY`, `SPOOR_SECRETS_KEY_PREVIOUS` (0.10, §16) | env or `<NAME>_FILE`; at least 32 random bytes, checked at startup | logged (startup logs only its key id), returned by any API, written to the DB or to backups |
+| provider API keys stored by an instance admin (0.10, §16) | `embedding_providers.secret_enc`, **encrypted** with AES-256-GCM under `SPOOR_SECRETS_KEY` | stored in plain text, returned by any API (write-only fields), logged (pino `redact`: `*.secret`, `*.api_key`, `*.apiKey`, `*.secret_enc`, `*.config.secret`), or written to audit `data` |
 | user/service tokens, invite tokens, device codes, session ids | client side only; DB holds `sha256` | logged (pino `redact`: `req.headers.authorization`, `req.headers.cookie`, `*.password`, `*.token`, `*.access_token`, `*.device_code`) |
 | `SPOOR_TOKEN` on dev machines | `.claude/settings.local.json` `env`; `spoor login` appends the file to the repo `.gitignore` and refuses to write when the file is already tracked by git | in `.mcp.json`, hooks or install.md, which only reference `${SPOOR_TOKEN}`; the CLI never sends it to an origin other than the `SPOOR_URL` stored next to it. Claude Code sends it to whatever URL the committed `.mcp.json` names, so the committed `.mcp.json` and hook commands are trusted inputs (review them like code): `spoor status` and SessionStart warn when `mcpServers.spoor.url` is not `<SPOOR_URL>/p/<slug>/mcp`, and `spoor init` renders those blocks itself instead of copying them from the server (review-log-phase5 S4, S8) |
 
-- Project settings store only the provider name. Keys stay in env.
+- Keys are never written to the database **except encrypted** (§16, ADR-0067). Project settings store the
+  provider and, when an admin pins one, the model tag; never a key.
 - Selecting a remote embedding provider sends item text to that vendor. The UI says so when an admin
   picks one.
 - The request log contains method, path (with the slug), status, ms and request id. It never contains
@@ -527,7 +550,7 @@ about who holds it and how little they can be asked to do.
   hardening, restart policy `no`, no secret). A bug in that logic can be fixed by a release instead of staying in every
   installed updater. The worker is as trusted as the image, which is the image about to serve the instance anyway.
 - **The app's environment does not leak.** To recreate the container the worker reads its definition, including
-  `Config.Env` (database URL, bootstrap admin password, provider keys), and sends it back to the Engine in the create
+  `Config.Env` (database URL, bootstrap admin password, provider keys, `SPOOR_SECRETS_KEY` since 0.10), and sends it back to the Engine in the create
   request. It goes nowhere else: what is written to the state file is closed (fixed codes, our own messages, ids; of
   fields a newer version added, only short scalars are carried over), the Engine client discards error bodies, logs
   carry our own words (plus, after a rollback, the last 40 lines the failed container itself logged, the same lines
@@ -550,3 +573,71 @@ about who holds it and how little they can be asked to do.
   guards), the web app's static files, and `GET /api/v1/me` (session guard). Nothing else is served, and nothing that is
   served writes more than a session's last-seen time.
 - Podman and rootless Docker are not supported.
+
+## 16. Provider secrets at rest (0.10)
+
+Instance admins can store embedding-provider API keys in the database (embedding-providers.md §9, ADR-0067). The rules:
+
+- **Key.** `SPOOR_SECRETS_KEY` (or `_FILE`): a random key that decodes as base64, base64url or hex to at least 32 bytes
+  (`openssl rand -base64 32`). A passphrase or a shorter value stops startup: HKDF does not stretch passwords. The key is
+  never logged, returned, or written to the database or to backups. Startup logs one line: key set (yes or no), its key
+  id, previous key present (yes or no).
+- **Scheme** (`packages/server/src/lib/secrets.ts`, `node:crypto` only). The encryption key is
+  `HKDF-SHA256(key, salt "spoor-secrets", info "v1 aes-256-gcm", 32 bytes)`; the key id (kid) is the base64url of
+  `HKDF-SHA256(key, salt "spoor-secrets", info "v1 kid", 8 bytes)` and names the key without revealing it. AES-256-GCM
+  with a random 12-byte IV per encryption and a 16-byte tag. Stored as `v1.<kid>.<iv>.<ciphertext+tag>` (base64url).
+- **Bound to its destination.** The AAD is `v1.<kid>|spoor:embedding_providers:<provider id>:<kind>:<origin>:secret`,
+  where the origin is `scheme://host:port` of the provider's effective base URL (or the fixed API origin of a hosted
+  kind). A ciphertext copied to another provider row, or used after the URL moved to another host, does not decrypt;
+  the API asks for the key again on such a change (409 `secret_rebind_required`).
+- **Opening** checks the version and kid format before it decrypts, then uses the current key or, by kid, the
+  previous one. An unknown kid or a failed tag makes the provider `secret_unavailable`: its models are not called,
+  embeddings wait, the admin pages say "re-enter the key". The ciphertext is kept, so the right key heals it. Startup
+  never fails because of it.
+- **Without a key** nothing can be stored (409 `secrets_key_missing`); clearing a stored key still works, and keys from
+  env and providers without a key keep working.
+- **Rotation.** `SPOOR_SECRETS_KEY_PREVIOUS` (or `_FILE`) holds the old key; it must differ from the current one and
+  needs it. Re-encryption is an explicit, instance-admin step ("Re-encrypt", `POST /embedding/secrets/rekey`), never a
+  startup side effect, so replicas still on the old key keep working until all run the new one. It re-encrypts only
+  rows on the previous kid, with a compare-and-swap update, under an advisory lock, and is audited as
+  `embedding.secrets_rekeyed`. Only one previous key is read at a time.
+- **Backups** contain the ciphertexts but not the key: keep the key with the backups made under it
+  (operations.md, "Secrets key").
+
+## 17. Embedding providers: who configures them and what the server sends where (0.10)
+
+Instance admins configure embedding providers and models under Admin, Embedding (embedding-providers.md §9.5 and §10,
+ADR-0066 to ADR-0071; api.md §14). The rules:
+
+- **Who.** Every `/api/v1/embedding/*` route is `embedding.manage` (IA) except the picker's list
+  (`embedding.models.read`, any logged-in user, which returns labels, dims, host classes and states, never a URL,
+  config or health). The routes are cookie only (the `/api/v1` guards refuse an `Authorization` header and the
+  global origin check a cross-origin write), have no MCP tool and are not under `/p/:slug/api`. All writes are
+  POST, PATCH, PUT or DELETE with JSON bodies; no GET has a side effect, so status polling never probes or pulls.
+  Every response is `Cache-Control: no-store`.
+- **Only instance admins set provider URLs.** Requests use `redirect: 'error'`, `http:` or `https:` only, the
+  timeouts of embedding-providers.md §3.5 and full TLS verification, which is never turned off (internal CAs go in
+  `NODE_EXTRA_CA_CERTS`, deployment.md).
+- **Blocked destinations.** `assertOutboundUrl` refuses link-local and metadata addresses, both on the literal URL
+  when it is saved (400 `blocked_destination`) and on the `dns.lookup` result before each request: 169.254.0.0/16,
+  fe80::/10, `fd00:ec2::254`, 100.100.100.200, and the names `metadata.google.internal` and `metadata`. URLs with a
+  user name or password are refused. Private RFC 1918 ranges, loopback and single-label hosts stay allowed, because
+  Ollama and LM Studio usually run there. DNS rebinding between the check and the connection is a remaining risk,
+  limited to instance admins.
+- **Plain http with a key.** A key is never sent over `http:` to a host that is not loopback, RFC 1918 or
+  single-label unless the provider has `allow_plain_http: true` (400 `plain_http_secret`); the UI sets it only after
+  a confirm dialog.
+- **Keys are bound to where they are sent.** A change of a provider's URL origin or Cloudflare account under a
+  stored key needs the key again or `secret: null` (409 `secret_rebind_required`), and "Test connection" with an
+  unsaved URL never uses the stored key. The encryption binds the same (§16).
+- **Response caps.** Error and probe bodies 64 KiB; model lists 1 MiB and at most 500 ids; embedding responses
+  `inputs × dims × 24 B + 64 KiB`; pull progress lines 8 KiB each. A larger body is `bad_response`.
+- **What an instance admin can learn about internal hosts.** "Test connection" and the probe return only sanitised
+  fields: whether a host answers and how fast, up to 300 characters of an `error` or `message` field of any JSON
+  service, and the id list of a `/models` or `/api/tags` endpoint. That is accepted for instance admins, who already
+  control the server's configuration.
+- **Pulls** run only for models configured on an Ollama provider (400 otherwise).
+- **Limiter**: §11.
+- **Egress.** Choosing a remote model sends item text and search queries to that provider. The project settings name
+  the provider and its host class ("a vendor service", "a self-hosted server") before an admin saves, and every
+  enabled model can be picked by any project admin (owner decision, embedding-providers.md §20 Q4).

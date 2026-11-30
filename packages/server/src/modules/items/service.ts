@@ -252,7 +252,7 @@ export class ItemService {
       .select({ settings: projects.settings, model: projects.embeddingModel })
       .from(projects)
       .where(eq(projects.id, projectId))
-    return resolveSettings(p?.settings, p?.model)
+    return resolveSettings(p?.settings, p?.model, this.deps.ports.embeddings)
   }
 
   /**

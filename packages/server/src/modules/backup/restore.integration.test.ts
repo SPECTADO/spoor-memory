@@ -103,7 +103,7 @@ describe.skipIf(!pgt.available)('full restore on a scratch database', () => {
   const db = () => scratch.db
   const appTools = (name: string) => tools.withConnection(pgConnectionEnv(appUrl(name)))
 
-  function build() {
+  function build(secrets?: { keyId(): string | null; previousKeyId(): string | null }) {
     return testApp({
       env: {
         DATABASE_URL: appUrl(SCRATCH),
@@ -115,9 +115,14 @@ describe.skipIf(!pgt.available)('full restore on a scratch database', () => {
         tools: appTools(SCRATCH),
         busyDelayMs: 10,
         restore: { drainMs: 2000, onPhase: (p) => phaseHook?.(p) },
+        secrets,
       },
     })
   }
+  const keys = (current: string | null, previous: string | null = null) => ({
+    keyId: () => current,
+    previousKeyId: () => previous,
+  })
 
   beforeAll(async () => {
     const su = await asSuperuser(new URL(testDatabaseUrl()).pathname.slice(1), async (c) => {
@@ -359,6 +364,88 @@ describe.skipIf(!pgt.available)('full restore on a scratch database', () => {
       expect(await build().modules.backup.restore.status()).toMatchObject({ state: 'interrupted' })
       expect(await readStateFile(dir)).toMatchObject({ state: 'interrupted', committed: false })
       expect(nonce).toBeTruthy()
+    },
+    LONG,
+  )
+
+  it(
+    '0.10 embedding state: secrets_key_id and its warnings, ephemeral tables left out, chunk queue reset',
+    async () => {
+      if (!superuser) return
+      const KID = 'kidAAAAAAAA'
+      const app = build(keys(KID))
+      const admin = await createAdmin(db(), { email: 'embed-admin@restore.test' })
+      const project = await createProject(db(), { slug: 'embed-state' })
+      const item = await createItem(db(), { projectId: project.id, title: 'chunked', slug: 'chunked' })
+      const chunk = (ordinal: number, attempts: number, nextAt: string, error: string | null) =>
+        scratch.pool.query(
+          `INSERT INTO chunks (item_id, project_id, space, ordinal, item_revision, text, model, dims,
+             embed_attempts, embed_next_at, embed_error)
+           VALUES ($1, $2, 'memories', $3, 1, 'text', 'ollama:embeddinggemma/768', 768, $4, $5::timestamptz, $6)`,
+          [item.id, project.id, ordinal, attempts, nextAt, error],
+        )
+      await chunk(100, 2, 'infinity', 'bad_input: too long') // parked
+      await chunk(101, 1, '2999-01-01T00:00:00Z', 'timeout: 27 s') // backing off
+      await chunk(102, 0, '-infinity', null) // fresh
+      await scratch.pool.query(
+        `INSERT INTO embedding_model_health (tag, last_error_at, last_error_kind, consecutive_failures, backoff_until)
+         VALUES ('ollama:embeddinggemma/768', now(), 'timeout', 3, now() + interval '1 hour')
+         ON CONFLICT (tag) DO NOTHING`,
+      )
+      await scratch.pool.query(
+        `INSERT INTO embedding_provider_status (provider_id, checked_at, reachable, error)
+         VALUES ('local', now(), false, 'internal host 10.0.0.5') ON CONFLICT (provider_id) DO NOTHING`,
+      )
+      await scratch.pool.query(
+        `INSERT INTO ollama_pulls (provider_id, model, reason, status) VALUES ('local', 'embeddinggemma', 'manual', 'done')`,
+      )
+      const client = await loginAs(app.app, admin.email, DEFAULT_PASSWORD)
+      const id = await manualBackup(app, client)
+
+      // backup.json names the key id at backup time (never the key)
+      const manifest = JSON.parse(
+        await readFile(join(bundleDir(dir, id), 'backup.json'), 'utf8'),
+      ) as BackupManifest
+      expect(manifest.secrets_key_id).toBe(KID)
+
+      // prepare: same key = no warning; previous key = re-encrypt; another key = enter them again
+      const secretsWarning = async (live: ReturnType<typeof keys>) => {
+        const a = build(live)
+        const c = await loginAs(a.app, admin.email, DEFAULT_PASSWORD)
+        return (await prepare(c, id)).warnings.find((w) => w.code === 'secrets_key')?.message
+      }
+      expect(await secretsWarning(keys(KID))).toBeUndefined()
+      expect(await secretsWarning(keys('kidBBBBBBBB', KID))).toMatch(/previous secrets key; press Re-encrypt/)
+      expect(await secretsWarning(keys('kidCCCCCCCC'))).toMatch(/encrypted with another key/)
+      expect(await secretsWarning(keys(null))).toMatch(/set SPOOR_SECRETS_KEY to the key used at backup time/)
+
+      const fresh = await loginAs(app.app, admin.email, DEFAULT_PASSWORD)
+      const prep = await prepare(fresh, id)
+      const started = await fresh.post(`/api/v1/backups/${id}/restore`, {
+        token: prep.token,
+        password: DEFAULT_PASSWORD,
+        phrase: prep.phrase,
+      })
+      expect(started.status, await started.clone().text()).toBe(202)
+      await app.modules.backup.restore.idle()
+      expect(await app.modules.backup.restore.status()).toMatchObject({ state: 'done' })
+
+      // the ephemeral tables exist but their rows were not in the dump
+      for (const t of ['embedding_model_health', 'embedding_provider_status', 'ollama_pulls']) {
+        expect(await relExists(t)).toBe(true)
+        const n = await db().execute<{ n: number }>(sql.raw(`SELECT count(*)::int AS n FROM public.${t}`))
+        expect(Number(n.rows[0]?.n), t).toBe(0)
+      }
+      // every pending chunk starts over
+      const rows = await db().execute<{ ordinal: number; a: number; next: string; err: string | null }>(
+        sql`SELECT ordinal, embed_attempts AS a, embed_next_at::text AS next, embed_error AS err
+            FROM chunks WHERE item_id = ${item.id} ORDER BY ordinal`,
+      )
+      expect(rows.rows).toEqual([
+        { ordinal: 100, a: 0, next: '-infinity', err: null },
+        { ordinal: 101, a: 0, next: '-infinity', err: null },
+        { ordinal: 102, a: 0, next: '-infinity', err: null },
+      ])
     },
     LONG,
   )

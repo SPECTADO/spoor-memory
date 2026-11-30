@@ -54,13 +54,20 @@ import {
 import { databaseMigration } from './migrations.js'
 import { PgToolError, type PgTools } from './pgtools.js'
 
-/** Tables whose rows are never in a dump (secrets that end with a restore anyway, and bulky telemetry). */
+/**
+ * Tables whose rows are never in a dump: secrets that end with a restore anyway, bulky telemetry, and the
+ * ephemeral embedding state (health, probe results, pulls: internal error text and host data that describe the
+ * environment of the moment, not the backup's; embedding-providers.md section 13).
+ */
 export const DUMP_EXCLUDED_TABLE_DATA = [
   'sessions',
   'device_codes',
   'request_log',
   'resource_samples',
   'live_sessions',
+  'embedding_model_health',
+  'embedding_provider_status',
+  'ollama_pulls',
 ] as const
 
 export const DUMP_ARGS: readonly string[] = [
@@ -86,6 +93,8 @@ export interface BundleWriterDeps {
   /** `SPOOR_BACKUP_DIR`. */
   root: string
   version: string
+  /** Kid of `SPOOR_SECRETS_KEY` at backup time (backup.json `secrets_key_id`); null or absent = no key. */
+  secretsKeyId?: string | null
 }
 
 export interface WriteBundleOptions {
@@ -365,6 +374,7 @@ export async function writeBundle(deps: BundleWriterDeps, opts: WriteBundleOptio
       projects: projectEntries,
       pinned: false,
       verified_at: new Date().toISOString(),
+      secrets_key_id: deps.secretsKeyId ?? null,
     }
     for (const f of files) await fsyncPath(join(tmp, f.path))
     await fsyncPath(join(tmp, PROJECTS_DIR))

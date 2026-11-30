@@ -1,7 +1,8 @@
 /**
  * Live-session routes (api.md sections 4.1 and 7.4). Bearer surface (mounted at /p/:slug/api): `POST /live`,
  * one event of the CLI reporter, any role, answered 204. Cookie surface (mounted at /api/v1):
- * `GET /projects/:slug/live` for every member of the project.
+ * `GET /projects/:slug/live` for every member of the project, and `GET /live` (`?all=1`): the same for every project
+ * the caller may read live sessions in.
  */
 import { LIVE_BODY_MAX, liveEventSchema } from '@spoor/shared'
 import { Hono } from 'hono'
@@ -36,10 +37,16 @@ export function liveBearerRoutes(live: LiveService) {
 }
 
 export function liveRoutes(deps: ServerDeps, live: LiveService) {
-  return new Hono<AppEnv>().get('/projects/:slug/live', async (c) => {
-    const a = await loadProjectAccess(deps.db, requireUser(c), c.req.param('slug') ?? '')
-    a.assert('live.read')
-    c.header('Cache-Control', 'no-store')
-    return c.json(await live.read(a.project))
-  })
+  return new Hono<AppEnv>()
+    .get('/projects/:slug/live', async (c) => {
+      const a = await loadProjectAccess(deps.db, requireUser(c), c.req.param('slug') ?? '')
+      a.assert('live.read')
+      c.header('Cache-Control', 'no-store')
+      return c.json(await live.read(a.project))
+    })
+    .get('/live', async (c) => {
+      const ctx = requireUser(c)
+      c.header('Cache-Control', 'no-store')
+      return c.json(await live.readAll(ctx, c.req.query('all') === '1'))
+    })
 }

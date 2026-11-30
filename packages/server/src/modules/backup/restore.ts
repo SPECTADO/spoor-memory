@@ -15,8 +15,9 @@
  *                            requests in flight; the live credentials (tokens, users, invites) and the live
  *                            backup settings are captured (the settings into restore-state.json too)
  *     4. restoring           ONE transaction through psql, stdin = prelude + `pg_restore` script + epilogue
- *     5. startup             the startup steps again (migrations forward), the live backup settings written back
- *                            (a later start writes them back when this step did not finish)
+ *     5. startup             the startup steps again (migrations forward; the embedding config seeded, a fresh
+ *                            generation id, a reload), pending and parked chunks reset, the live backup settings
+ *                            written back (a later start writes them back when this step did not finish)
  *     6. done                the gate opens; everyone logs in again (sessions were truncated in the transaction)
  *
  * How the transaction is made safe for a non-superuser role (worked out against PostgreSQL 17):
@@ -451,6 +452,54 @@ export async function runRestoreTransaction(
 
 // ---- the service ----------------------------------------------------------------------------------------
 
+/**
+ * The restore-prepare warning about provider keys (embedding-providers.md section 13): the backup's
+ * `secrets_key_id` against the live key ids. Null when it matches the current key, or the backup names no key
+ * (no key at backup time, or a bundle older than 0.10).
+ */
+export function secretsKeyWarning(
+  backupKid: string | null,
+  live: { keyId(): string | null; previousKeyId(): string | null },
+): RestoreWarningJson | null {
+  if (backupKid === null || backupKid === live.keyId()) return null
+  if (backupKid === live.previousKeyId()) {
+    return {
+      code: 'secrets_key',
+      message:
+        'Provider keys in this backup use the previous secrets key; press Re-encrypt on the Embedding page ' +
+        'after the restore.',
+    }
+  }
+  if (live.keyId() === null) {
+    // SPOOR_SECRETS_KEY_PREVIOUS needs SPOOR_SECRETS_KEY (config.ts): advise the current key instead
+    return {
+      code: 'secrets_key',
+      message:
+        'Provider API keys in this backup were encrypted with a secrets key this instance does not have; set ' +
+        'SPOOR_SECRETS_KEY to the key used at backup time, or enter the keys again after the restore.',
+    }
+  }
+  return {
+    code: 'secrets_key',
+    message:
+      'Provider API keys in this backup were encrypted with another key; enter them again after the restore, ' +
+      'or set SPOOR_SECRETS_KEY_PREVIOUS to that key.',
+  }
+}
+
+/**
+ * After a restore (section 13): every pending and parked chunk starts over (`embed_attempts = 0`,
+ * `embed_next_at = '-infinity'`, no error), because the environment may differ from the backup's. Runs after
+ * the startup steps, so the 0014 columns exist even when the dump was older. Returns the rows reset.
+ */
+export async function resetChunkQueue(deps: Pick<ServerDeps, 'db'>): Promise<number> {
+  const res = await deps.db.execute(sql`
+    UPDATE chunks SET embed_attempts = 0, embed_next_at = '-infinity', embed_error = NULL
+    WHERE embedding IS NULL
+      AND (embed_attempts <> 0 OR embed_next_at <> '-infinity' OR embed_error IS NOT NULL)`)
+  return res.rowCount ?? 0
+}
+
 export class RestoreService {
   readonly gate = new MaintenanceGate()
   readonly #hasher = new PasswordHasher()
@@ -559,6 +608,8 @@ export class RestoreService {
         message: `${skipped} project(s) have no per-project archive; they are in the database dump all the same.`,
       })
     }
+    const secrets = secretsKeyWarning(m.secrets_key_id ?? null, this.backup.secrets)
+    if (secrets) w.push(secrets)
     return w
   }
 
@@ -854,6 +905,7 @@ export class RestoreService {
     await this.#setPhase(root, state, 'startup')
     try {
       await host.startupSteps()
+      await resetChunkQueue(this.deps)
       await writeBackSettings(this.deps, live.raw)
       state.settings_written_back = true
     } catch (err) {

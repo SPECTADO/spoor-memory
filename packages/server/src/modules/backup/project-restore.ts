@@ -5,7 +5,10 @@
  *
  * - `new`: a new project with new ids, slug and name from the request or the `restoredCopySlug` /
  *   `restoredCopyName` defaults, `projects.restored_from` set (the "Restored copy" banner) and the restoring
- *   admin its only member. A `_shared` archive becomes an ordinary project.
+ *   admin its only member. A `_shared` archive becomes an ordinary project. It keeps the archive's
+ *   `settings.embedding` when that model is assignable here, else it gets an assignable model with the archive's
+ *   `remote` value, else `local`, never silently a remote one; a note names the fallback
+ *   (embedding-providers.md section 13).
  * - `overwrite`: the admin's password and the typed live slug; the live project must exist with the same id and
  *   must not be `_shared`. A safety archive of the project as it is goes to `<exports dir>/safety-<slug>-<ts>.zip`
  *   (the `exports` job deletes it after 14 days), then ONE transaction takes the transfer lock, locks the project
@@ -283,6 +286,8 @@ export class ProjectRestoreService {
         importer: ctx,
         tx,
         sharedAsProject: true,
+        // a model that is not assignable here: one with the archive's `remote` value, else local (section 13)
+        embeddingFallback: 'same_remote',
       })
       const projectId = outcome.projectId
       await tx.update(projects).set({ restoredFrom }).where(eq(projects.id, projectId))

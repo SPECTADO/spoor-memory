@@ -1,6 +1,7 @@
 /**
  * The shell (web-ui.md §4 "shell"): top bar (menu toggle on phones, logo, project switcher, project search,
- * account menu), a sidebar with the project nav, for instance admins the admin nav, and the version footer.
+ * account menu), a sidebar with the project nav (outside a project: Projects and the all-projects Live sessions),
+ * for instance admins the admin nav, and the version footer.
  * Under the `md` breakpoint the sidebar becomes a toggled panel.
  */
 import { useIsFetching, useIsMutating } from '@tanstack/react-query'
@@ -67,10 +68,16 @@ export function AppShell() {
         >
           {slug && <ProjectNav slug={slug} />}
           {me.data?.user.is_admin && <AdminNav />}
-          {!slug && !me.data?.user.is_admin && (
-            <nav aria-label="Main">
-              <Link to="/projects" className="block rounded-md px-2 py-1.5 text-sm hover:bg-surface-2">
-                Projects
+          {!slug && (
+            <nav aria-label="Main" className="mb-6">
+              {/* instance admins have Projects in the admin nav */}
+              {!me.data?.user.is_admin && (
+                <Link to="/projects" className="block rounded-md px-2 py-1.5 text-sm hover:bg-surface-2">
+                  Projects
+                </Link>
+              )}
+              <Link to="/live" className="block rounded-md px-2 py-1.5 text-sm hover:bg-surface-2">
+                Live sessions
               </Link>
             </nav>
           )}

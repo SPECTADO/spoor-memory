@@ -1,9 +1,15 @@
-/** `/admin/projects` (instance admin): every project with its counts, and "New project". */
+/**
+ * `/admin/projects` (instance admin): every project with its counts, its embedding model and state
+ * (embedding-providers.md section 11.5), and "New project". `?model=<tag>` keeps the projects that use the
+ * model, as their active model or as a re-embed target; the models table of Admin, Embedding links here.
+ */
 import { descriptionSchema, nameSchema, projectSlugSchema } from '@spoor/shared'
 import { type FormEvent, useState } from 'react'
-import { Link, useNavigate } from 'react-router'
+import { Link, useNavigate, useSearchParams } from 'react-router'
 import { isApiError } from '../../api/client'
 import { useCreateProject, useProjects } from '../../api/hooks'
+import type { ProjectListItem } from '../../api/types'
+import { EmbeddingBadge } from '../../components/EmbeddingBadge'
 import { projectPath } from '../../lib/paths'
 import {
   Alert,
@@ -27,9 +33,16 @@ import {
 } from '../../ui'
 import { suggestProjectSlug } from '../ProjectsPage'
 
+/** The project uses `tag`: as its active model or as the target of a re-embed. */
+const usesModel = (p: ProjectListItem, tag: string) =>
+  p.embedding?.model === tag || p.embedding?.target === tag
+
 export function ProjectsAdminPage() {
   const projects = useProjects()
   const [creating, setCreating] = useState(false)
+  const [params, setParams] = useSearchParams()
+  const model = params.get('model')
+  const rows = projects.data?.items.filter((p) => model === null || usesModel(p, model)) ?? []
   return (
     <section>
       <PageHeader
@@ -48,48 +61,99 @@ export function ProjectsAdminPage() {
       ) : projects.data.items.length === 0 ? (
         <EmptyState title="No projects yet." />
       ) : (
-        <Table caption="Projects">
-          <THead>
-            <tr>
-              <Th>Project</Th>
-              <Th className="text-right">Memories</Th>
-              <Th className="text-right">Decisions</Th>
-              <Th className="text-right">Docs</Th>
-              <Th className="text-right">To review</Th>
-              <Th>
-                <span className="sr-only">Links</span>
-              </Th>
-            </tr>
-          </THead>
-          <TBody>
-            {projects.data.items.map((p) => (
-              <Tr key={p.slug}>
-                <Td className="min-w-48">
-                  <Link to={projectPath(p.slug)} className="font-medium text-accent underline">
-                    {p.name}
-                  </Link>
-                  <div className="font-mono text-xs text-muted">{p.slug}</div>
-                </Td>
-                <Td className="text-right tabular-nums">{p.counts.memories}</Td>
-                <Td className="text-right tabular-nums">{p.counts.decisions}</Td>
-                <Td className="text-right tabular-nums">{p.counts.docs}</Td>
-                <Td className="text-right tabular-nums">
-                  {p.review_total > 0 ? <Badge tone="warning">{p.review_total}</Badge> : 0}
-                </Td>
-                <Td>
-                  <Link to={projectPath(p.slug, 'settings')} className="text-accent underline">
-                    Settings
-                  </Link>
-                </Td>
-              </Tr>
-            ))}
-          </TBody>
-        </Table>
+        <>
+          {model !== null && (
+            <p className="mb-3 flex flex-wrap items-center gap-2 text-sm" role="status">
+              <span>
+                Projects using <code className="font-mono break-all">{model}</code>: {rows.length}
+              </span>
+              <Button
+                size="sm"
+                onClick={() =>
+                  setParams((p) => {
+                    p.delete('model')
+                    return p
+                  })
+                }
+              >
+                Show all
+              </Button>
+            </p>
+          )}
+          <ProjectsTable rows={rows} />
+        </>
       )}
       <Dialog open={creating} onClose={() => setCreating(false)} title="New project">
         <CreateForm onClose={() => setCreating(false)} />
       </Dialog>
     </section>
+  )
+}
+
+function ProjectsTable({ rows }: { rows: ProjectListItem[] }) {
+  return (
+    <Table caption="Projects">
+      <THead>
+        <tr>
+          <Th>Project</Th>
+          <Th className="text-right">Memories</Th>
+          <Th className="text-right">Decisions</Th>
+          <Th className="text-right">Docs</Th>
+          <Th className="text-right">To review</Th>
+          <Th>Model</Th>
+          <Th>Embeddings</Th>
+          <Th>
+            <span className="sr-only">Links</span>
+          </Th>
+        </tr>
+      </THead>
+      <TBody>
+        {rows.length === 0 && (
+          <Tr>
+            <Td colSpan={8} className="text-muted">
+              No project uses this model.
+            </Td>
+          </Tr>
+        )}
+        {rows.map((p) => (
+          <Tr key={p.slug}>
+            <Td className="min-w-48">
+              <Link to={projectPath(p.slug)} className="font-medium text-accent underline">
+                {p.name}
+              </Link>
+              <div className="font-mono text-xs text-muted">{p.slug}</div>
+            </Td>
+            <Td className="text-right tabular-nums">{p.counts.memories}</Td>
+            <Td className="text-right tabular-nums">{p.counts.decisions}</Td>
+            <Td className="text-right tabular-nums">{p.counts.docs}</Td>
+            <Td className="text-right tabular-nums">
+              {p.review_total > 0 ? <Badge tone="warning">{p.review_total}</Badge> : 0}
+            </Td>
+            <Td className="min-w-40">
+              {p.embedding ? (
+                <>
+                  <span title={p.embedding.model}>{p.embedding.label}</span>
+                  {p.embedding.pinned && (
+                    <Badge className="ml-1.5" tone="neutral">
+                      pinned
+                    </Badge>
+                  )}
+                  <div className="text-xs text-muted">{p.embedding.provider_label}</div>
+                </>
+              ) : (
+                '—'
+              )}
+            </Td>
+            <Td>{p.embedding ? <EmbeddingBadge embedding={p.embedding} ok /> : '—'}</Td>
+            <Td>
+              <Link to={projectPath(p.slug, 'settings')} className="text-accent underline">
+                Settings
+              </Link>
+            </Td>
+          </Tr>
+        ))}
+      </TBody>
+    </Table>
   )
 }
 

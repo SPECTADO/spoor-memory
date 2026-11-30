@@ -3,13 +3,14 @@
  * with re-embed progress (`GET /api/v1/projects/:slug/jobs`, PA / IA), and the admin "run now" trigger.
  */
 import { type AnyColumn, and, desc, eq, inArray, sql } from 'drizzle-orm'
-import { items, jobLocks, jobRuns } from '../../db/schema.js'
+import { jobLocks, jobRuns } from '../../db/schema.js'
 import { webActor, writeAudit } from '../../lib/audit.js'
 import type { ServerDeps } from '../../lib/deps.js'
 import { ApiError } from '../../lib/errors.js'
 import { JOB_NAMES, type JobName } from '../../ports.js'
 import type { UserContext } from '../auth/index.js'
 import type { ProjectAccess } from '../projects/index.js'
+import { projectParked, reembedProgress } from '../search/progress.js'
 import type { RunNowResult, Scheduler } from './scheduler.js'
 import type { JobDefinition } from './types.js'
 
@@ -124,24 +125,17 @@ export class JobStatusService {
     }
   }
 
-  /** `GET /api/v1/projects/:slug/jobs`: re-embed progress and the project's own runs. */
+  /**
+   * `GET /api/v1/projects/:slug/jobs`: re-embed progress (items, and chunks since 0.10), the parked chunks of the
+   * active and target models, the assignable model tags and the project's own runs.
+   */
   async project(access: ProjectAccess) {
     access.assert('jobs.read')
     const p = access.project
-    let remaining = 0
-    if (p.embeddingTarget !== null) {
-      const [row] = await this.deps.db
-        .select({ n: sql<number>`count(*)::int` })
-        .from(items)
-        .where(
-          and(
-            eq(items.projectId, p.id),
-            sql`NOT EXISTS (SELECT 1 FROM chunks c WHERE c.item_id = ${items.id}
-                  AND c.model = ${p.embeddingTarget} AND c.item_revision = ${items.revision})`,
-          ),
-        )
-      remaining = row?.n ?? 0
-    }
+    const [progress, parked] = await Promise.all([
+      reembedProgress(this.deps.db, p.id, p.embeddingTarget),
+      projectParked(this.deps.db, p.id),
+    ])
     const runs = await this.deps.db
       .select(runColumns)
       .from(jobRuns)
@@ -152,8 +146,10 @@ export class JobStatusService {
       embedding: {
         model: p.embeddingModel,
         target: p.embeddingTarget,
-        remaining,
-        providers_enabled: this.deps.ports.embeddings.list().map((e) => e.name),
+        ...progress,
+        parked,
+        // the assignable tags (an enabled model on an enabled provider), not the provider ids
+        providers_enabled: this.deps.ports.embeddings.list().map((e) => e.tag),
       },
       runs: runs.map(jobRunJson),
     }

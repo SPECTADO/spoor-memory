@@ -1111,7 +1111,7 @@ describe('jobs', () => {
 
   // test/setup.ts resets the HNSW indexes before each test (the re-embed tests create one per target tag)
   it('reembed: index for the target, chunks, cut-over, old chunks removed', async () => {
-    const { mod } = setup()
+    const { mod, deps } = setup()
     const p = await project()
     const a = await addItem(mod, { projectId: p.id, title: 'First fact for re-embedding' })
     const b = await addItem(mod, {
@@ -1121,8 +1121,16 @@ describe('jobs', () => {
       body: 'Some body text.',
     })
     await db().execute(sql`UPDATE projects SET embedding_target = ${other.tag} WHERE id = ${p.id}`)
+    // the re-embed job only re-chunks (pending target chunks, ADR-0065) and nudges embed-pending
+    const first = await mod.jobs.reembed()
+    expect(first).toMatchObject({ items: 2, cutovers: 0, remaining: 0, pending: 2, parked: 0 })
+    expect((deps.ports.jobs as MemoryJobsPort).enqueued).toContainEqual({
+      name: 'embed-pending',
+      projectId: p.id,
+    })
+    expect((await mod.jobs.embedPending()).embedded).toBe(2)
     const stats = await mod.jobs.reembed()
-    expect(stats).toMatchObject({ items: 2, cutovers: 1, remaining: 0 })
+    expect(stats).toMatchObject({ items: 0, cutovers: 1, remaining: 0, pending: 0 })
     const proj = await db().execute<{ embedding_model: string; embedding_target: string | null }>(
       sql`SELECT embedding_model, embedding_target FROM projects WHERE id = ${p.id}`,
     )
@@ -1155,11 +1163,63 @@ describe('jobs', () => {
     const p = await project()
     await addItem(mod, { projectId: p.id, title: 'Needs embedding' })
     await db().execute(sql`UPDATE projects SET embedding_target = ${target.tag} WHERE id = ${p.id}`)
-    target.failNext = true
     const first = await mod.jobs.reembed()
     expect(first).toMatchObject({ cutovers: 0, pending: 1 })
+    expect(target.calls).toEqual([]) // no provider call in the re-embed job
     await mod.jobs.embedPending()
     expect(await mod.jobs.reembed()).toMatchObject({ cutovers: 1 })
+  })
+
+  it('re-embed rows wait behind fresh writes of the same model (now() after -infinity)', async () => {
+    const target = new FakeEmbeddingProvider({ model: 'fake/order', dims: 4, batch: { initial: 1, max: 1 } })
+    const { mod } = setup([provider, target])
+    const p = await project()
+    await addItem(mod, { projectId: p.id, title: 'Old item' })
+    await db().execute(sql`UPDATE projects SET embedding_target = ${target.tag} WHERE id = ${p.id}`)
+    await mod.jobs.reembed() // the old item's target chunk, due at now()
+    target.failNext = true // the fresh write's inline embedding fails: a pending chunk due at -infinity
+    await addItem(mod, { projectId: p.id, title: 'Fresh write' })
+    const order = await db().execute<{ text: string }>(sql`
+      SELECT text FROM chunks WHERE model = ${target.tag} AND embedding IS NULL ORDER BY embed_next_at, id`)
+    expect(order.rows.map((r) => r.text)).toEqual(['Fresh write', 'Old item'])
+    await mod.jobs.embedPending({ deadline: Number.POSITIVE_INFINITY })
+    const passages = target.calls.filter((c) => c.kind === 'passages')
+    // the inline attempt (failed), then the job: the fresh write first
+    expect(passages.map((c) => c.count)).toEqual([1, 1, 1])
+  })
+
+  it('cut-over completes while some target chunks are parked, and reports them', async () => {
+    const target = new FakeEmbeddingProvider({ model: 'fake/parked', dims: 4 })
+    const { mod } = setup([provider, target])
+    const p = await project()
+    const a = await addItem(mod, { projectId: p.id, title: 'Embeds fine' })
+    const b = await addItem(mod, { projectId: p.id, title: 'Always fails' })
+    await db().execute(sql`UPDATE projects SET embedding_target = ${target.tag} WHERE id = ${p.id}`)
+    await mod.jobs.reembed()
+    await mod.jobs.embedPending()
+    // embed-pending parked b's chunk (time controlled by writing the column)
+    await db().execute(sql`UPDATE chunks SET embedding = NULL, embed_next_at = 'infinity', embed_attempts = 8
+      WHERE item_id = ${b.item.id} AND model = ${target.tag}`)
+    // while the target model backs off, the project keeps waiting
+    await db().execute(sql`UPDATE embedding_model_health SET backoff_until = now() + interval '5 minutes'
+      WHERE tag = ${target.tag}`)
+    expect(await mod.jobs.reembed()).toMatchObject({ cutovers: 0, parked: 1, backoff: 1 })
+    await db().execute(sql`UPDATE embedding_model_health SET backoff_until = now() - interval '1 second'`)
+    expect(await mod.jobs.reembed()).toMatchObject({ cutovers: 1, parked: 1, pending: 0 })
+    const proj = await db().execute<{ embedding_model: string }>(
+      sql`SELECT embedding_model FROM projects WHERE id = ${p.id}`,
+    )
+    expect(proj.rows[0]?.embedding_model).toBe(target.tag)
+    expect((await chunkRows(a.item.id))[0]?.has).toBe(true)
+    // full-text search still finds the item whose chunk is parked
+    const r = await mod.search.search({
+      projectId: p.id,
+      query: 'always fails',
+      limit: 5,
+      includeShared: false,
+      includeInactive: false,
+    })
+    expect(r.hits.map((h) => h.id)).toContain(b.item.id)
   })
 
   it('syncEmbeddingTargets sets a target when the configured provider tag differs', async () => {

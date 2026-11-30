@@ -1,21 +1,25 @@
 /**
  * `/projects`: the projects the user can see (all of them for an instance admin) with counts, review
- * badge and role, the "Shared knowledge" card, and "New project" for instance admins.
+ * badge, role and the embedding line (model, provider, dims and one state badge; embedding-providers.md
+ * section 11.4), the "Shared knowledge" card, "Live" (the all-projects live sessions with their count, section
+ * 21) and "New project" for instance admins.
  */
 
 import { descriptionSchema, nameSchema, projectSlugSchema, slugify } from '@spoor/shared'
-import { Globe, Plus } from 'lucide-react'
+import { Globe, Plus, Radio } from 'lucide-react'
 import { type FormEvent, useState } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { isApiError } from '../api/client'
-import { useCreateProject, useMe, useProjects } from '../api/hooks'
+import { useCreateProject, useLiveAll, useMe, useProjects } from '../api/hooks'
 import type { ProjectListItem } from '../api/types'
+import { EmbeddingLine } from '../components/EmbeddingBadge'
 import { projectPath, SHARED_SLUG } from '../lib/paths'
 import { ALL_SPACES } from '../lib/spaces'
 import {
   Alert,
   Badge,
   Button,
+  ButtonLink,
   Dialog,
   EmptyState,
   ErrorState,
@@ -38,15 +42,18 @@ export function ProjectsPage() {
       <PageHeader
         title="Projects"
         actions={
-          isAdmin && (
-            <Button
-              variant="primary"
-              icon={<Plus className="size-4" aria-hidden="true" />}
-              onClick={() => setCreating(true)}
-            >
-              New project
-            </Button>
-          )
+          <>
+            <LiveButton />
+            {isAdmin && (
+              <Button
+                variant="primary"
+                icon={<Plus className="size-4" aria-hidden="true" />}
+                onClick={() => setCreating(true)}
+              >
+                New project
+              </Button>
+            )}
+          </>
         }
       />
       {projects.isPending ? (
@@ -90,6 +97,26 @@ export function ProjectsPage() {
       )}
       <CreateProjectDialog open={creating} onClose={() => setCreating(false)} />
     </section>
+  )
+}
+
+/**
+ * "Live" with the number of agent sessions running in the user's projects (`GET /live` leaves out projects
+ * without one). The count is left out until the first answer, and when it fails.
+ */
+function LiveButton() {
+  const live = useLiveAll()
+  const count = live.data?.projects.reduce((n, p) => n + p.live.live_count, 0)
+  return (
+    <ButtonLink
+      to="/live"
+      aria-label={count === undefined ? 'Live sessions' : `Live sessions: ${count} active`}
+      title="Live sessions in all your projects"
+    >
+      <Radio className="size-4" aria-hidden="true" />
+      Live
+      {count !== undefined && <Badge tone={count > 0 ? 'accent' : 'neutral'}>{count}</Badge>}
+    </ButtonLink>
   )
 }
 
@@ -142,6 +169,7 @@ function ProjectCard({ project: p }: { project: ProjectListItem }) {
           <span className="text-xs text-muted">Nothing to review</span>
         )}
       </div>
+      {p.embedding && <EmbeddingLine embedding={p.embedding} />}
     </article>
   )
 }

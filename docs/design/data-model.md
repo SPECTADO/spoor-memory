@@ -210,9 +210,22 @@ CREATE INDEX device_codes_pending_idx ON device_codes (created_at) WHERE status 
 ```
 Ranges: `stale_days` 1–3650, `archive_days` 1–3650, `observation_days` 1–365,
 `default_budget` 200–8000, `decision_window_days` 1–365, `threshold` 0.60–0.99, `related_min_cos` 0.40–0.90, `refuse_threshold` 0.80–1.0 or `null` (the `dedupe` defaults shown are those of the built-in model; a key nobody stored takes the default of the project's active embedding model, 0.75, 0.50 and 0.90 for embeddinggemma, search-and-digest.md §5, ADR-0028),
-`embedding.provider` ∈ providers enabled by env (`local` always). `memory.exclusive` is a boolean, default true (ADR-0015): when on, the
-MCP instructions, the `AGENTS.md` block and the SessionStart hook tell agents to use no other memory store. Changing the provider sets
-`embedding_target` (see search-and-digest.md §3); choosing the active model's provider again clears it.
+`embedding.provider` ∈ the configured providers (§4 `embedding_providers`; `local` always). `embedding.model` (0.10.0,
+optional) is a pinned model tag of that provider (`EMBEDDING_TAG_RE`, at most 200): absent, the project follows the
+provider's default model, as every 0.9.1 project does; it is stored only when someone chose a model, and `model: null`
+in a patch removes it (unpins). The server resolves both with `registry.forSettings` (embedding-providers.md §10.3,
+ADR-0068). A patch with `model` alone fills `provider` from the model (both with different providers is 400); a patch
+that names another provider without a model unpins. The model must be assignable (an enabled model on an enabled
+provider): a project write takes `FOR SHARE` on the model row and its provider row in its own transaction, and a
+model the registry snapshot does not know is looked up again after a synchronous reload before the write answers 400
+`invalid_input` at `settings.embedding.model` (or `.provider`).
+Measured `dedupe` and recall defaults apply only to the configuration they were measured on, keyed
+`<kind>:<family>@<dims>` with the measured prompts (`defaultsKey`, ADR-0072); a tag with no model row falls back to
+0.9.1's name-based key for the `ollama` and `local` providers (by name, whatever the width). `memory.exclusive` is a boolean, default true (ADR-0015): when on, the
+MCP instructions, the `AGENTS.md` block and the SessionStart hook tell agents to use no other memory store. Changing the provider or
+the pinned model sets `embedding_target` to the model the settings now resolve to (see search-and-digest.md §3); resolving to the
+active model again clears it. A changed provider default re-targets the projects that follow it (`syncEmbeddingTargets`), never the
+pinned ones.
 `live.enabled` is a boolean, default true (0.9): agent sessions report what they do right now (§4 `live_sessions`,
 api.md §7.4). Switching it off deletes the project's stored sessions in the same transaction, makes the live endpoint answer
 403 `live_disabled`, and tells the CLI's reporter to pause through the `Spoor-Live` header of the digest.
@@ -233,8 +246,15 @@ model's default cut-off raises it. A stored `null` is kept (it turns a model def
 (`dedupeOrderIssue`, issue path `settings.dedupe.refuse_threshold`).
 Unknown keys are rejected on write. The column stores only the keys an admin set (a write deep-merges the
 patch and validates the result), so a changed default reaches every project that never overrode it. A new
-project stores `embedding.provider` = the instance's default provider (`SPOOR_EMBEDDING_DEFAULT`) and takes
-that provider's tag as `embedding_model`; `_shared` is created at startup with `{}` and the default tag.
+project without `settings.embedding` stores `embedding.provider` = the provider of the instance default model
+(embedding-providers.md §6.5: `SPOOR_EMBEDDING_DEFAULT`, else `instance_settings.embedding.default_model`, else
+`local`), unpinned, and takes the instance default's tag as `embedding_model`; only when the instance default is not its
+provider's default model is it stored pinned (`{provider, model}`), so the settings resolve to the same tag. `_shared` is
+created at startup the same way (`ensureSharedProject`). A project from an archive (transfer import, project restore)
+keeps the archive's `settings.embedding` when that model is assignable here; otherwise an import falls back to the
+provider's default model, else the instance default, and a project restore to an assignable model with the archive's
+`remote` value, else `local`; each fallback is an import note (embedding-providers.md §10.3, §13). Export writes the
+stored settings, so `embedding.model` only for a pinned project; a 0.9.1 importer refuses such an archive.
 
 ## 3. Content
 
@@ -387,12 +407,17 @@ CREATE TABLE chunks (
   dims          smallint NOT NULL CHECK (dims BETWEEN 1 AND 2000),
   embedding     vector,                        -- untyped; NULL = pending embedding
   tsv           tsvector GENERATED ALWAYS AS (to_tsvector('simple', spoor_unaccent(text))) STORED,
+  -- embedding queue state (ADR-0075, migration 0014); meaningful only while embedding IS NULL
+  embed_attempts smallint NOT NULL DEFAULT 0,               -- blamed input-level failures so far
+  embed_next_at  timestamptz NOT NULL DEFAULT '-infinity',  -- not tried before; 'infinity' = parked
+  embed_error    text,                                      -- sanitised last error, <= 300 chars (capped in code)
   UNIQUE (item_id, model, ordinal),
   CHECK (embedding IS NULL OR vector_dims(embedding) = dims)
 );
 CREATE INDEX chunks_tsv_gin ON chunks USING gin (tsv);
 CREATE INDEX chunks_scope_idx ON chunks (project_id, model, space);
-CREATE INDEX chunks_pending_idx ON chunks (model) WHERE embedding IS NULL;
+CREATE INDEX chunks_pending_idx ON chunks (model, embed_next_at, id) WHERE embedding IS NULL;  -- embed-pending's read order
+CREATE INDEX chunks_pending_project_idx ON chunks (project_id, model) WHERE embedding IS NULL; -- per-project pending counts
 -- one partial expression HNSW index per model tag (custom migration for the default model,
 -- created by the re-embed job for others); name = 'chunks_hnsw_' || left(md5(tag), 12):
 CREATE INDEX chunks_hnsw_<md5> ON chunks
@@ -401,6 +426,14 @@ CREATE INDEX chunks_hnsw_<md5> ON chunks
 ```
 `vector(384)` is the default model's width, not a column type: the column is untyped so a project can
 re-embed to a model with a different dimension (deviation D1).
+
+A pending chunk is **due** when `embedding IS NULL AND embed_next_at <= now()`, and **parked** when `embed_next_at =
+'infinity'` (8 blamed failures, or at once for an input over the model's window). Fresh writes and imports are due at
+`-infinity`; rows written by the re-embed job get `now()`, so they queue behind fresh writes. A blamed failure sets
+`embed_next_at = now() + min(2^attempts minutes, 6 h)`; "Retry" resets all three columns. The item write path deletes
+and inserts an item's chunks, so new text starts clean. Migration 0014 adds the columns with constant defaults and no
+CHECK (no table rewrite or scan) and repairs pending rows stored with the old `dims = 1` fallback from the tag's
+`/<dims>` suffix. Details: embedding-providers.md §3.
 
 ```sql
 CREATE TABLE edges (
@@ -697,8 +730,132 @@ any row of a project that has the setting off. The table's data is left out of b
 never part of a project export; a full restore therefore starts with no live sessions. Sessions of MCP clients without
 hooks are not stored here: their cards are derived from `request_log` at read time.
 ```sql
+CREATE TABLE embedding_model_health (   -- health per model tag (ADR-0075, migration 0014); ephemeral, not append-only
+  tag                  text PRIMARY KEY,
+  last_ok_at           timestamptz,
+  last_error_at        timestamptz,
+  last_error_kind      text,             -- ProviderError kind: 'unreachable', 'not_found', 'timeout', ...
+  last_error_level     text CHECK (last_error_level IS NULL OR last_error_level IN ('provider','model','systemic','chunk')),
+  last_error           text CHECK (last_error IS NULL OR length(last_error) <= 300),  -- sanitised; instance admins only
+  consecutive_failures integer NOT NULL DEFAULT 0,
+  backoff_until        timestamptz,      -- the model is skipped by embed-pending and the inline write path until then
+  batch_size           smallint,         -- the tuner's current size, for display
+  last_latency_ms      integer,
+  updated_at           timestamptz NOT NULL DEFAULT now()
+);
+```
+Written by `embed-pending` and by inline embedding calls; shared by every project on the tag, so its error text is
+shown to instance admins only (ADR-0073). No foreign key: a tag is not a row. Its data is left out of backups and is
+rebuilt by the next requests (embedding-providers.md §3.3, §13).
+
+Embedding providers and models (0.10.0, migration 0015, ADR-0066 and ADR-0068; embedding-providers.md §5 to §8):
+```sql
+CREATE TABLE embedding_providers (      -- configured providers; env values are an in-memory overlay, never written here
+  id                text PRIMARY KEY CHECK (id ~ '^[a-z][a-z0-9-]{0,31}$'),  -- tag prefix, settings.embedding.provider
+  kind              text NOT NULL CHECK (kind IN ('local','openai','voyage','ollama','cloudflare','gemini','openai_compatible')),
+  label             text NOT NULL DEFAULT '' CHECK (length(label) <= 80),
+  enabled           boolean NOT NULL DEFAULT true,
+  config            jsonb NOT NULL DEFAULT '{}',   -- non-secret fields only: base_url, keep_alive, auto_pull, account_id, ...
+  secret_enc        text CHECK (secret_enc IS NULL OR secret_enc ~ '^v1\.[A-Za-z0-9_-]{11}\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$'),
+  secret_updated_at timestamptz,                   -- secret_enc: AES-256-GCM under SPOOR_SECRETS_KEY (ADR-0067)
+  default_model_id  uuid,                          -- FK below (deferrable: the two tables reference each other)
+  created_at        timestamptz NOT NULL DEFAULT now(),
+  updated_at        timestamptz NOT NULL DEFAULT now(),
+  config_changed_at timestamptz NOT NULL DEFAULT now(), -- the last request-relevant change; auto-pull's 3-failure stop counts from it
+  updated_by        uuid REFERENCES users(id) ON DELETE SET NULL,
+  CONSTRAINT embedding_providers_reserved_ids CHECK (id NOT IN ('local','openai','voyage','ollama') OR kind = id),
+  CONSTRAINT embedding_providers_id_kind_uq UNIQUE (id, kind)
+);
+CREATE TABLE embedding_models (         -- models enabled on a provider; the identity never changes (ADR-0068)
+  id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  provider_id      text NOT NULL,
+  kind             text NOT NULL,                  -- the provider's kind, denormalised for the per-kind CHECKs
+  tag              text NOT NULL UNIQUE CHECK (tag ~ '^[A-Za-z0-9:/@._-]+$' AND length(tag) <= 200),
+  model            text NOT NULL CHECK (length(model) BETWEEN 1 AND 160 AND (position('@' IN model) = 0 OR kind = 'cloudflare')),
+  variant          text NOT NULL DEFAULT '' CHECK (variant ~ '^([a-z0-9._-]{1,32})?$'),
+  dims             smallint NOT NULL CHECK (dims BETWEEN 1 AND 2000),
+  family           text,                           -- dedupe and recall defaults (ADR-0072); NULL = uncalibrated
+  catalog_key      text,                           -- NULL = custom model
+  label            text NOT NULL DEFAULT '' CHECK (length(label) <= 80),
+  max_input_tokens integer NOT NULL CHECK (max_input_tokens BETWEEN 64 AND 131072),
+  query_prefix     text NOT NULL DEFAULT '' CHECK (length(query_prefix) <= 200),
+  passage_prefix   text NOT NULL DEFAULT '' CHECK (length(passage_prefix) <= 200),
+  options          jsonb NOT NULL DEFAULT '{}',    -- send_dimensions, pooling, request_format, task types
+  ollama_digest    text CHECK (ollama_digest IS NULL OR ollama_digest ~ '^(sha256:)?[0-9a-f]{12,64}$'),
+  origin           text NOT NULL DEFAULT 'admin' CHECK (origin IN ('builtin','env','admin')),
+  enabled          boolean NOT NULL DEFAULT true,
+  created_at       timestamptz NOT NULL DEFAULT now(),
+  updated_at       timestamptz NOT NULL DEFAULT now(),
+  updated_by       uuid REFERENCES users(id) ON DELETE SET NULL,
+  CONSTRAINT embedding_models_provider_fk FOREIGN KEY (provider_id, kind)
+    REFERENCES embedding_providers (id, kind) ON DELETE RESTRICT,
+  CONSTRAINT embedding_models_cloudflare_model
+    CHECK (kind <> 'cloudflare' OR (model ~ '^@cf/[a-z0-9-]+/[A-Za-z0-9._-]+$' AND model !~ '(^|/)\.\.(/|$)')),
+  CONSTRAINT embedding_models_gemini_model CHECK (kind <> 'gemini' OR model ~ '^[a-z0-9][a-z0-9.-]{0,79}$')
+);
+CREATE INDEX embedding_models_provider_idx ON embedding_models (provider_id);
+ALTER TABLE embedding_providers ADD CONSTRAINT embedding_providers_default_model_fk FOREIGN KEY (default_model_id)
+  REFERENCES embedding_models (id) ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED;
+
+CREATE TABLE embedding_provider_status (  -- the last probe or test of a provider; ephemeral, not in backups
+  provider_id text PRIMARY KEY REFERENCES embedding_providers(id) ON DELETE CASCADE,
+  checked_at  timestamptz NOT NULL,
+  reachable   boolean NOT NULL,
+  version     text CHECK (version IS NULL OR length(version) <= 40),
+  models      jsonb NOT NULL DEFAULT '[]',  -- Ollama /api/tags: [{name, size, digest, family, quantization}], at most 500
+  loaded      jsonb NOT NULL DEFAULT '[]',  -- Ollama /api/ps: [{name, size_vram, expires_at, context_length}]
+  error       text CHECK (error IS NULL OR length(error) <= 300)
+);
+CREATE TABLE ollama_pulls (             -- model pulls (ADR-0070); ephemeral, not in backups
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  provider_id  text NOT NULL REFERENCES embedding_providers(id) ON DELETE CASCADE,
+  model        text NOT NULL,
+  reason       text NOT NULL CHECK (reason IN ('startup','probe','enable','manual','not_found')),
+  status       text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','done','failed')),
+  status_text  text CHECK (status_text IS NULL OR length(status_text) <= 120),
+  total        bigint,                    -- bytes, summed over layers
+  completed    bigint,
+  error        text CHECK (error IS NULL OR length(error) <= 300),
+  holder       text,                      -- the runner's process id; with progress_at the heartbeat (stale after 2 min)
+  progress_at  timestamptz,
+  requested_by uuid REFERENCES users(id) ON DELETE SET NULL,
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  started_at   timestamptz,
+  finished_at  timestamptz
+);
+CREATE UNIQUE INDEX ollama_pulls_open_idx ON ollama_pulls (provider_id, model) WHERE status IN ('queued','running');
+CREATE INDEX ollama_pulls_created_idx ON ollama_pulls (created_at DESC);
+```
+Migration 0015 seeds the built-in provider `local` (label `Built-in`) and its model
+`local:Xenova/multilingual-e5-small@q8/384` (`origin = 'builtin'`, prompts `query: ` / `passage: `, 512 tokens) and
+makes it the provider's default; the tag equals the server's `LOCAL_TAG` (a migration test pins it). Env providers and
+models are inserted at startup by `seedEmbeddingConfig`, never by SQL. The tag CHECK is the text of
+`EMBEDDING_TAG_RE` of `@spoor/shared`, the pattern `assertSafeTag` and zod use too (a test compares them); the model and
+variant are read from the row, never parsed from the tag. The only `@` a model name may hold is Cloudflare's leading
+`@cf/` (its own CHECK allows no other), so the tag's `@variant` stays the last `@`. There is no foreign key from
+`projects.embedding_model`, `projects.embedding_target` or `chunks.model` to `embedding_models.tag`: a tag may exist in
+data without a configured model (an old model after a cut-over, a restore), and that project stays FTS-only. A provider
+that still has models cannot be deleted (`RESTRICT`); deleting a provider's default model clears `default_model_id`.
+Every write goes through the embedding config service (`modules/search/config-service.ts`, ADR-0068): one transaction
+under the `spoor-embedding-config` advisory lock with a fresh `embedding_generation` id. A model's identity (`tag`,
+`model`, `variant`, `dims`, `family`, prefixes, `options`) never changes; only `label` and `enabled` do. A tag that a
+row already has is 409 `already_exists`, and one that still has rows in `chunks` is 409 `tag_has_data` (the admin
+picks another variant). Disabling or deleting a model, and disabling or deleting a provider, takes `FOR UPDATE` on the
+rows and checks the references in the same transaction: a project's `embedding_model`, `embedding_target` or pinned
+`settings.embedding.model` (409 `model_in_use`), a provider's default model or the instance default (409
+`default_model`), a model or provider env names (409 `env_locked`), the built-in `local` rows (409 `builtin`). A
+change to `base_url`, `account_id`, `keep_alive`, `send_encoding_format`, `allow_plain_http` or the secret resets the
+parked and backing-off chunks of the provider's models (`embed_attempts = 0, embed_next_at = '-infinity'`) and clears
+their `backoff_until`. `secret_enc` is written only with `SPOOR_SECRETS_KEY` (409 `secrets_key_missing`), and a change
+of the URL origin or the Cloudflare `account_id` of a provider with a stored secret needs the secret again (409
+`secret_rebind_required`).
+Two `instance_settings` keys belong to it (no schema change): `embedding` = `{default_model: tag | null}`, the instance
+default, and `embedding_generation` = `{id: uuid}`, replaced with a fresh random id by one `UPDATE` in the same
+transaction as any change to these tables or to `embedding` (ADR-0069).
+```sql
 CREATE TABLE instance_settings (        -- instance-wide settings edited in the web UI (ADR-0040, migration 0010)
-  key        text PRIMARY KEY,          -- 'backup': BackupSettings of packages/shared/src/api/backups.ts
+  key        text PRIMARY KEY,          -- 'backup': BackupSettings of packages/shared/src/api/backups.ts;
+                                        -- 'embedding', 'embedding_generation' (0.10.0, see above)
   value      jsonb NOT NULL,
   updated_at timestamptz NOT NULL DEFAULT now(),
   updated_by uuid REFERENCES users(id) ON DELETE SET NULL

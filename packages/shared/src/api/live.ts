@@ -90,3 +90,18 @@ export interface LiveResponse {
    */
   sessions: LiveSessionJson[]
 }
+
+/** One project of `GET /api/v1/live`: its slug and name, and its sessions as `GET /projects/:slug/live` shows them. */
+export interface LiveAllProject {
+  slug: string
+  name: string
+  live: LiveResponse
+}
+
+/**
+ * `GET /api/v1/live`: the live sessions of every project the caller may read them in (`live.read`), by slug.
+ * Projects without a live session are left out unless `?all=1`.
+ */
+export interface LiveAllResponse {
+  projects: LiveAllProject[]
+}

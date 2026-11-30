@@ -22,6 +22,13 @@ import type {
   DuplicateDismissResult,
   EdgeJson,
   EdgesResponse,
+  EmbeddingConfigResponse,
+  EmbeddingFailureFilters,
+  EmbeddingFailuresResponse,
+  EmbeddingPullFilters,
+  EmbeddingRetryBody,
+  EmbeddingRetryResponse,
+  EnabledModelsResponse,
   ExportTaskListResponse,
   ExportTaskResponse,
   GraphParams,
@@ -45,10 +52,14 @@ import type {
   ItemSummary,
   ItemsOf,
   ItemWriteResponse,
+  LiveAllResponse,
   LiveResponse,
   LoginBody,
   MemberJson,
   MeResponse,
+  ModelCreateRequest,
+  ModelJson,
+  ModelPatchBody,
   Page,
   PageParams,
   PasswordChangeBody,
@@ -60,6 +71,15 @@ import type {
   ProjectRestoreRequest,
   ProjectRestoreResponse,
   ProjectRole,
+  ProviderCreateRequest,
+  ProviderDefaultModelBody,
+  ProviderDefaultModelResponse,
+  ProviderJson,
+  ProviderPatchRequest,
+  ProviderTestRequest,
+  ProviderTestResponse,
+  PullJson,
+  PullsResponse,
   RelatedResponse,
   RelationKind,
   RequestFilters,
@@ -78,6 +98,7 @@ import type {
   RunJobResult,
   SearchParams,
   SearchResponse,
+  SecretsRekeyResponse,
   SkillsResponse,
   Space,
   SupersedeBody,
@@ -150,6 +171,8 @@ export const deleteProject = (slug: string) =>
 export const getDashboard = (slug: string, o: Sig = {}) => api<DashboardJson>(`${P(slug)}/dashboard`, o)
 /** The live agent sessions of a project (api.md §7.4); never on `_shared`. */
 export const getLive = (slug: string, o: Sig = {}) => api<LiveResponse>(`${P(slug)}/live`, o)
+/** The live agent sessions of every project the user may read them in, by slug; only projects with one. */
+export const getLiveAll = (o: Sig = {}) => api<LiveAllResponse>('/live', o)
 /** The skills a project sees: its own and the shared ones, with what makes each active there (ADR-0044). */
 export const getSkills = (slug: string, o: Sig = {}) => api<SkillsResponse>(`${P(slug)}/skills`, o)
 /** Digest preview (cookie twin of the hook endpoint), always as JSON. */
@@ -360,3 +383,69 @@ export const deleteExportTask = (id: string) => api<void>(`/exports/${seg(id)}`,
 /** Public install doc of a project (served by the server, not under /api). */
 export const installDocUrl = (slug: string) => `/p/${seg(slug)}/install.md`
 export { API_PREFIX }
+
+// ---- 14. embedding providers and models (IA, cookie only; embedding-providers.md section 10.2) -------------
+
+const EP = (id: string) => `/embedding/providers/${seg(id)}`
+const EM = (id: string) => `/embedding/models/${seg(id)}`
+/** Providers, models, the instance default, secrets state and the catalog. Never polled. */
+export const getEmbeddingConfig = (o: Sig = {}) => api<EmbeddingConfigResponse>('/embedding/config', o)
+export const createEmbeddingProvider = (body: ProviderCreateRequest) =>
+  api<ProviderJson>('/embedding/providers', { body })
+/** `secret: null` clears the stored secret, a string replaces it, absent keeps it. */
+export const patchEmbeddingProvider = (id: string, body: ProviderPatchRequest) =>
+  api<ProviderJson>(EP(id), { method: 'PATCH', body })
+export const deleteEmbeddingProvider = (id: string) => api<void>(EP(id), { method: 'DELETE' })
+/** "Test connection", with unsaved values allowed (section 9.4); a failed test is `ok: false`, not an error. */
+export const testEmbeddingProvider = (id: string, body: ProviderTestRequest = {}) =>
+  api<ProviderTestResponse>(`${EP(id)}/test`, { body })
+/** Ollama: probe now; the answer carries fresh `status` and `ollama`. */
+export const probeEmbeddingProvider = (id: string) => api<ProviderJson>(`${EP(id)}/probe`, { method: 'POST' })
+/** Ollama: pull a configured model; 202 with the open pull (an existing one when it already runs). */
+export const startEmbeddingPull = (id: string, model: string) =>
+  api<PullJson>(`${EP(id)}/pulls`, { body: { model } })
+export const listEmbeddingPulls = (f: EmbeddingPullFilters = {}, o: Sig = {}) =>
+  api<PullsResponse>('/embedding/pulls', {
+    query: {
+      provider: f.provider,
+      status: f.status,
+      open: f.open === undefined ? undefined : String(f.open),
+    },
+    ...o,
+  })
+/** Adds a model after a test embed (422 `test_failed` with `details.kind`); Ollama may answer `state: 'pulling'`. */
+export const createEmbeddingModel = (body: ModelCreateRequest) =>
+  api<ModelJson>('/embedding/models', { body })
+export const patchEmbeddingModel = (id: string, body: ModelPatchBody) =>
+  api<ModelJson>(EM(id), { method: 'PATCH', body })
+/** Ollama: accept a changed model digest (`model_changed`, section 8.3). */
+export const acceptEmbeddingModelDigest = (id: string) =>
+  api<ModelJson>(`${EM(id)}/accept-digest`, { method: 'POST' })
+export const deleteEmbeddingModel = (id: string) => api<void>(EM(id), { method: 'DELETE' })
+/** A provider's default model; with `dry_run` nothing is written and `retargeted` lists who would re-embed. */
+export const putProviderDefaultModel = (id: string, body: ProviderDefaultModelBody) =>
+  api<ProviderDefaultModelResponse>(`${EP(id)}/default-model`, { method: 'PUT', body })
+/** The instance default model (new projects and `_shared`). */
+export const putEmbeddingDefault = (model: string) =>
+  api<{ model: string }>('/embedding/default', { method: 'PUT', body: { model } })
+/** Chunks that fail to embed, most attempts first. */
+export const listEmbeddingFailures = (f: EmbeddingFailureFilters = {}, o: Sig = {}) =>
+  api<EmbeddingFailuresResponse>('/embedding/failures', {
+    query: {
+      model: f.model,
+      project: f.project,
+      parked: f.parked === undefined ? undefined : String(f.parked),
+      cursor: f.cursor,
+      limit: f.limit,
+    },
+    ...o,
+  })
+/** Resets attempts and backoff of the matching chunks and nudges `embed-pending`. */
+export const retryEmbedding = (body: EmbeddingRetryBody) =>
+  api<EmbeddingRetryResponse>('/embedding/retry', { body })
+/** Re-encrypts every stored secret with the current `SPOOR_SECRETS_KEY`. */
+export const rekeyEmbeddingSecrets = () =>
+  api<SecretsRekeyResponse>('/embedding/secrets/rekey', { method: 'POST' })
+/** The models a project admin may choose (`embedding.models.read`, any signed-in user); no URLs or health. */
+export const listEnabledEmbeddingModels = (o: Sig = {}) =>
+  api<EnabledModelsResponse>('/embedding/models/enabled', o)

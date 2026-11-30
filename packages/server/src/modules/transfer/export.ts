@@ -281,6 +281,8 @@ export async function buildExport(
       slug: project.slug,
       name: project.name,
       description: project.description,
+      // as stored: `embedding.model` is there only when the project pinned a model (embedding-providers.md
+      // section 10.3); a 0.9.1 importer refuses such an archive
       settings: project.settings,
       next_item_number: project.nextItemNumber,
       next_adr_number: project.nextAdrNumber,

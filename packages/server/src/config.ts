@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
 import { parseTrustProxy, type TrustedProxies } from './lib/client-ip.js'
+import { decodeSecretsKey } from './lib/secrets.js'
 
 /**
  * Typed environment loading (docs/design/deployment.md section 5, .env.example).
@@ -16,6 +17,8 @@ export const SECRET_VARS = [
   'SPOOR_OPENAI_API_KEY',
   'SPOOR_VOYAGE_API_KEY',
   'SPOOR_UPDATER_SECRET',
+  'SPOOR_SECRETS_KEY',
+  'SPOOR_SECRETS_KEY_PREVIOUS',
 ] as const
 
 type Env = Record<string, string | undefined>
@@ -58,6 +61,14 @@ export const DEFAULT_UPDATE_URL =
 
 /** Where the optional `updater` compose service listens, on the internal `updater` network. */
 export const DEFAULT_UPDATER_URL = 'http://updater:8765'
+
+/** A secrets key (embedding-providers.md section 9.1): random bytes, never a passphrase. The value is not echoed. */
+const secretsKey = z
+  .string()
+  .refine(
+    (k) => decodeSecretsKey(k) !== null,
+    'must be base64, base64url or hex of at least 32 random bytes (openssl rand -base64 32)',
+  )
 
 const int = (min: number, max: number) => z.coerce.number().int().min(min).max(max)
 const pgUrl = z.string().regex(/^postgres(ql)?:\/\//, 'must be a postgres:// URL')
@@ -115,11 +126,24 @@ const schema = z
         .refine((u) => /^https?:$/.test(new URL(u).protocol), 'must be http or https'),
       DEFAULT_UPDATER_URL,
     ),
+    /** Encrypts provider API keys stored in the database (ADR-0067). Unset = keys come from env only. */
+    SPOOR_SECRETS_KEY: optional(secretsKey),
+    /** The key before the last rotation: still read, re-encrypted by an explicit step (section 9.3). */
+    SPOOR_SECRETS_KEY_PREVIOUS: optional(secretsKey),
     SPOOR_TRUST_PROXY: optional(z.string().max(4000)),
     SPOOR_WEB_DIR: optional(z.string().min(1)),
     SPOOR_MIGRATIONS_DIR: optional(z.string().min(1)),
     SPOOR_MODEL_DIR: withDefault(z.string().min(1), '/opt/spoor/models'),
-    SPOOR_EMBEDDING_DEFAULT: withDefault(z.enum(['local', 'openai', 'voyage', 'ollama']), 'local'),
+    /**
+     * The instance default: the named provider's default model (embedding-providers.md section 7.2). No default
+     * value: unset or empty means the admin UI decides, else `local`. Any provider id; an id that is configured
+     * neither by env nor in the database stops startup (runtime.ts).
+     */
+    SPOOR_EMBEDDING_DEFAULT: optional(
+      z
+        .string()
+        .regex(/^[a-z][a-z0-9-]{0,31}$/, 'a provider id: a lower-case letter, then letters, digits or -'),
+    ),
     SPOOR_EMBED_THREADS: withDefault(int(1, 64), 2),
     SPOOR_OPENAI_API_KEY: optional(z.string().min(1)),
     SPOOR_OPENAI_EMBED_MODEL: withDefault(z.string().min(1), 'text-embedding-3-small'),
@@ -143,6 +167,8 @@ const schema = z
       'embeddinggemma',
     ),
     SPOOR_OLLAMA_EMBED_DIMS: withDefault(int(1, 2000), 768),
+    /** Ollama auto-pull (ADR-0070): `true` or `false` locks the provider's `auto_pull`; unset = the database decides. */
+    SPOOR_OLLAMA_AUTO_PULL: optional(z.enum(['true', 'false']).transform((v) => v === 'true')),
     /**
      * Backups (ADR-0038): the directory that holds `backups/`, `exports/` and `.tmp/`. Unset = backups are
      * unavailable (the app still runs). Absolute path; the image uses /var/lib/spoor/backups.
@@ -154,6 +180,20 @@ const schema = z
   .superRefine((c, ctx) => {
     const need = (ok: boolean, path: string, message: string) => {
       if (!ok) ctx.addIssue({ code: 'custom', path: [path], message })
+    }
+    if (c.SPOOR_SECRETS_KEY_PREVIOUS) {
+      need(
+        !!c.SPOOR_SECRETS_KEY,
+        'SPOOR_SECRETS_KEY_PREVIOUS',
+        'set without SPOOR_SECRETS_KEY; set the new key as SPOOR_SECRETS_KEY',
+      )
+      const cur = c.SPOOR_SECRETS_KEY ? decodeSecretsKey(c.SPOOR_SECRETS_KEY) : null
+      const prev = decodeSecretsKey(c.SPOOR_SECRETS_KEY_PREVIOUS)
+      need(
+        !cur || !prev || !cur.equals(prev),
+        'SPOOR_SECRETS_KEY_PREVIOUS',
+        'is the same key as SPOOR_SECRETS_KEY',
+      )
     }
     if (c.SPOOR_VOYAGE_API_KEY) {
       need(
