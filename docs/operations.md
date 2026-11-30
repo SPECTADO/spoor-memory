@@ -258,7 +258,9 @@ image started on a database that a newer version migrated refuses to work instea
 than this server", below). CLI users install the version
 that matches the server (`npm i -g spoor-memory@<server version>`, as install.md says); the pinned `npx` fallback in the hooks follows
 the server after `spoor init` is rerun and the changed `.claude/settings.json` is committed. Users do not have to watch for
-releases: after the upgrade, every session start whose CLI differs from the server says so in the digest and names both commands.
+releases: after the upgrade, every session start whose CLI differs from the server says so in the digest and names both commands,
+and once the CLI matches, every session start in a repo whose committed `.claude/settings.json` or `.mcp.json` is from an older
+`spoor init` asks for `spoor init` again.
 
 **Upgrading to 0.9 (MCP SDK 2.x, skills, one-click update).** Back up first, as always; the migrations run at startup.
 Nothing new is required: the only new environment variables, service and volume belong to one-click update, which is

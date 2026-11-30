@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:f
 import { join } from 'node:path'
 import {
   agentsMdBlock,
+  checkInstallBlockValues,
   claudeMdImportsAgents,
   currentAgentsBlock,
   isReleaseVersion,
@@ -14,8 +15,11 @@ import {
   LIVE_HEADER,
   MEMORY_MODE_HEADER,
   MEMORY_RULE,
+  mcpJsonBlock,
   SERVER_VERSION_HEADER,
+  settingsJsonBlock,
 } from '@spoor/shared'
+import { normalizeServer } from '../config.js'
 import {
   api,
   authProblem,
@@ -52,6 +56,7 @@ import {
   sweepMirror,
 } from '../mirror.js'
 import type { Deadline } from '../runtime.js'
+import { mergeMcpJson, mergeSettingsJson } from '../settings-files.js'
 import { addPending, type Drafted, readState, type State, updateState } from '../state.js'
 import { padAdr } from '../writeback.js'
 import { contextQuery, latestLines } from './info.js'
@@ -244,6 +249,61 @@ export function versionLines(cli: string, server: string | null | undefined): st
   ]
 }
 
+/** JSON text with object keys sorted, so two objects compare equal whatever order their keys were written in. */
+function canonical(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`
+  if (v && typeof v === 'object')
+    return `{${Object.keys(v)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`)
+      .join(',')}}`
+  return JSON.stringify(v)
+}
+
+/**
+ * Section 5.1 step 9b: the committed files `spoor init` writes are from an older init. The hook renders the same
+ * blocks init would, from SPOOR_URL, the project and the server's version, and merges them into `.claude/settings.json`
+ * and `.mcp.json` in memory; when the result differs from the file, init would change it (new hooks, a new pinned
+ * version), so the agent is told to ask for `spoor init`. Read-only: a hook never edits committed files. Only when the
+ * CLI and the server run the same release (otherwise the version line already asks for init), and silent for a file
+ * that is missing or not valid JSON.
+ */
+export function initLines(ctx: Ctx, cli: string, server: string | null | undefined): string[] {
+  if (!server || server !== cli || !isReleaseVersion(server) || !ctx.server || !ctx.project) return []
+  let values: ReturnType<typeof checkInstallBlockValues>
+  try {
+    values = checkInstallBlockValues({
+      server: normalizeServer(ctx.server),
+      slug: ctx.project,
+      version: server,
+    })
+  } catch {
+    return []
+  }
+  const files: [string, (cur: Record<string, unknown>) => Record<string, unknown>][] = [
+    [
+      '.claude/settings.json',
+      (cur) => mergeSettingsJson(cur, settingsJsonBlock(values, { recall: ctx.repo.recall.enabled })),
+    ],
+    ['.mcp.json', (cur) => mergeMcpJson(cur, mcpJsonBlock(values))],
+  ]
+  const stale: string[] = []
+  for (const [rel, merge] of files) {
+    const path = join(ctx.root, rel)
+    if (!existsSync(path)) continue
+    try {
+      const cur = readJsonObject(path)
+      if (canonical(merge(cur)) !== canonical(cur)) stale.push(rel)
+    } catch {
+      // invalid JSON: spoor init would refuse it too; nothing useful to say here
+    }
+  }
+  if (stale.length === 0) return []
+  return [
+    `Spoor: ${stale.join(' and ')} ${stale.length === 1 ? 'is' : 'are'} from an older spoor init (hooks or settings of ${server} are missing); ask the user to run spoor init to update ${stale.length === 1 ? 'it' : 'them'} (it takes effect in the next session).`,
+  ]
+}
+
 function sessionNotice(
   ctx: Ctx,
   kind: 'unreachable' | 'rejected' | 'not_configured' | 'error',
@@ -320,6 +380,7 @@ export async function sessionStart(ctx: Ctx, input: HookInput, deadline: Deadlin
       // an older server sends no header: its projects are exclusive by default
       agents = agentsLines(ctx, r.headers?.get(MEMORY_MODE_HEADER) !== 'shared')
       version = versionLines(VERSION, r.headers?.get(SERVER_VERSION_HEADER))
+      version.push(...initLines(ctx, VERSION, r.headers?.get(SERVER_VERSION_HEADER)))
       update = latestLines(r.headers?.get(SERVER_VERSION_HEADER), r.headers?.get(LATEST_VERSION_HEADER))
       // `live.enabled` of the project: off pauses the reporter for an hour, on ends a pause (older servers: no header)
       // (a pause that held this session's start back is over: send it now)

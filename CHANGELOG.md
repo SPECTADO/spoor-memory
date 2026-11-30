@@ -2,6 +2,16 @@
 
 All notable changes. Format after Keep a Changelog; versions follow semver.
 
+## [Unreleased]
+
+### Added
+
+- **Older-init notice** (cli-and-hooks.md §5.1 step 9). When the CLI and the server run the same release but the
+  committed `.claude/settings.json` or `.mcp.json` is from an older `spoor init` (hooks added in a later release are
+  missing, or the `npx` fallback pins an older version), the SessionStart digest asks the agent to have the user run
+  `spoor init`. Before this, a repo set up with an older CLI never learned of new hooks such as the 0.9 live-session
+  reporter. The hook only reads the files; it never runs `init` itself.
+
 ## [0.9.0] - 2026-11-29
 
 Upgrade notes: operations.md §7, "Upgrading to 0.9".
