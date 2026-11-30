@@ -1,4 +1,4 @@
-import { screen, within } from '@testing-library/react'
+import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it } from 'vitest'
 import type { ProjectListEmbeddingJson } from '../../api/types'
@@ -69,7 +69,13 @@ describe('ProjectsAdminPage model columns (embedding-providers.md section 11.5)'
     expect(screen.getByText(/Projects using/)).toHaveTextContent(`Projects using ${GEMMA_TAG}: 2`)
     await userEvent.click(screen.getByRole('button', { name: 'Show all' }))
     expect(router.state.location.search).toBe('')
-    expect(within(table).getAllByRole('link', { name: /^(Alpha|Beta|Gamma|Old)$/ })).toHaveLength(4)
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole('table', { name: 'Projects' })).getAllByRole('link', {
+          name: /^(Alpha|Beta|Gamma|Old)$/,
+        }),
+      ).toHaveLength(4),
+    )
   })
 
   it('says so when no project uses the model', async () => {
