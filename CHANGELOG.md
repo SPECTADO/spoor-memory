@@ -2,7 +2,10 @@
 
 All notable changes. Format after Keep a Changelog; versions follow semver.
 
-## [Unreleased]
+## [0.9.1] - 2026-11-30
+
+Upgrade notes: install the matching CLI (`npm i -g spoor-memory@0.9.1`) and the next session start in a repo set up
+with an older `spoor init` will ask for `spoor init` again; commit the updated `.claude/settings.json`.
 
 ### Added
 
