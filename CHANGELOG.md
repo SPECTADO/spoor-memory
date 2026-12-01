@@ -2,6 +2,17 @@
 
 All notable changes. Format after Keep a Changelog; versions follow semver.
 
+## [0.10.1] - 2026-12-01
+
+No upgrade steps: a web UI change only.
+
+### Added
+
+- **Live now on the project list** (web-ui.md §8). `/projects` shows the running agent sessions of all your projects
+  above the project cards, grouped by project with the same cards as `/live`; each project name leads to its own
+  Live page, and "Open live view" to `/live`. The section appears only while a session runs, refreshes every five
+  seconds with the Live button's count, and makes no extra request.
+
 ## [0.10.0] - 2026-11-30
 
 One feature release (ADR-0074): embedding providers configured by instance admins in the database, the fix for

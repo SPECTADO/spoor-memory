@@ -6,13 +6,9 @@
  *
  * Only the summary line is a live region: its text changes when the counts change, not on every refetch.
  */
-import { isLiveStatus } from '@spoor/shared'
-import { Link } from 'react-router'
 import { LIVE_REFRESH_MS, useLiveAll } from '../api/hooks'
-import type { LiveAllProject, LiveAllResponse } from '../api/types'
-import { SessionCard, useServerNow } from '../components/live/SessionCard'
-import { plural } from '../lib/format'
-import { projectPath } from '../lib/paths'
+import type { LiveAllResponse } from '../api/types'
+import { LiveGroups, liveAllSummary, runningProjects } from '../components/live/LiveGroups'
 import { Button, EmptyState, ErrorState, PageHeader, Skeleton } from '../ui'
 
 export function LiveAllPage() {
@@ -49,17 +45,8 @@ export function LiveAllPage() {
   )
 }
 
-/** "3 sessions in 2 projects · 1 working": the page's only announced text. */
-export function liveAllSummary(data: LiveAllResponse): string {
-  const shown = data.projects.filter((p) => p.live.live_count > 0)
-  const sessions = shown.reduce((n, p) => n + p.live.live_count, 0)
-  const working = shown.reduce((n, p) => n + p.live.working_count, 0)
-  return `${plural(sessions, 'session')} in ${plural(shown.length, 'project')} · ${working} working`
-}
-
 function Projects({ data, updatedAt }: { data: LiveAllResponse; updatedAt: number }) {
-  const now = useServerNow(data.projects[0]?.live.now ?? new Date(updatedAt).toISOString(), updatedAt)
-  const shown = data.projects.filter((p) => p.live.sessions.some((s) => isLiveStatus(s.status)))
+  const shown = runningProjects(data)
   return (
     <div className="space-y-8">
       <p role="status" className="text-sm text-muted tabular-nums">
@@ -70,32 +57,10 @@ function Projects({ data, updatedAt }: { data: LiveAllResponse; updatedAt: numbe
           <p>A session appears here when an agent starts working in a repository connected to one of them.</p>
         </EmptyState>
       ) : (
-        shown.map((p) => <ProjectGroup key={p.slug} p={p} now={now} />)
+        <LiveGroups data={data} updatedAt={updatedAt} level={2} />
       )}
     </div>
   )
 }
 
-function ProjectGroup({ p, now }: { p: LiveAllProject; now: number }) {
-  const running = p.live.sessions.filter((s) => isLiveStatus(s.status))
-  const headingId = `live-${p.slug}-h`
-  return (
-    <section aria-labelledby={headingId}>
-      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <h2 id={headingId} className="min-w-0 text-base font-semibold break-words">
-          <Link className="hover:underline" to={projectPath(p.slug, 'live')}>
-            {p.name}
-          </Link>
-        </h2>
-        <p className="text-sm text-muted tabular-nums">
-          {plural(p.live.live_count, 'session')} · {p.live.working_count} working
-        </p>
-      </div>
-      <ul aria-labelledby={headingId} className="space-y-3">
-        {running.map((s) => (
-          <SessionCard key={s.id} s={s} now={now} />
-        ))}
-      </ul>
-    </section>
-  )
-}
+export { liveAllSummary }

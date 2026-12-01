@@ -32,7 +32,9 @@ function who(s: LiveSessionJson): { name: string; via: string } {
   return { name, via }
 }
 
-export function SessionCard({ s, now }: { s: LiveSessionJson; now: number }) {
+/** `level` is the card heading's level: 3 under a page's h2, 4 under a group's h3 (the `/projects` live section). */
+export function SessionCard({ s, now, level = 3 }: { s: LiveSessionJson; now: number; level?: 3 | 4 }) {
+  const Heading = level === 4 ? 'h4' : 'h3'
   const st = STATUS[s.status]
   const finished = !isLiveStatus(s.status)
   const { name, via } = who(s)
@@ -47,9 +49,9 @@ export function SessionCard({ s, now }: { s: LiveSessionJson; now: number }) {
     >
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <Badge tone={st.tone}>{st.label}</Badge>
-        <h3 id={headingId} className={cx('min-w-0 font-medium break-words', !finished && 'text-fg')}>
+        <Heading id={headingId} className={cx('min-w-0 font-medium break-words', !finished && 'text-fg')}>
           {name}
-        </h3>
+        </Heading>
         {via && <span className="min-w-0 text-sm break-all text-muted">{via}</span>}
         <span className="ml-auto flex max-w-full min-w-0 flex-wrap gap-1">
           {s.kind === 'hooks' ? (
