@@ -2,7 +2,8 @@
  * `/projects`: the projects the user can see (all of them for an instance admin) with counts, review
  * badge, role and the embedding line (model, provider, dims and one state badge; embedding-providers.md
  * section 11.4), the "Shared knowledge" card, "Live" (the all-projects live sessions with their count, section
- * 21) and "New project" for instance admins.
+ * 21), "Live now" (the running sessions grouped by project, above the cards; 0.10.1) and "New project" for
+ * instance admins.
  */
 
 import { descriptionSchema, nameSchema, projectSlugSchema, slugify } from '@spoor/shared'
@@ -13,6 +14,7 @@ import { isApiError } from '../api/client'
 import { useCreateProject, useLiveAll, useMe, useProjects } from '../api/hooks'
 import type { ProjectListItem } from '../api/types'
 import { EmbeddingLine } from '../components/EmbeddingBadge'
+import { LiveGroups, liveAllSummary, runningProjects } from '../components/live/LiveGroups'
 import { projectPath, SHARED_SLUG } from '../lib/paths'
 import { ALL_SPACES } from '../lib/spaces'
 import {
@@ -56,6 +58,7 @@ export function ProjectsPage() {
           </>
         }
       />
+      <LiveNow />
       {projects.isPending ? (
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3" role="status">
           <span className="sr-only">Loading projects</span>
@@ -117,6 +120,33 @@ function LiveButton() {
       Live
       {count !== undefined && <Badge tone={count > 0 ? 'accent' : 'neutral'}>{count}</Badge>}
     </ButtonLink>
+  )
+}
+
+/**
+ * "Live now": the running agent sessions of all the user's projects, grouped by project, from the same polled
+ * `['live-all']` query as the Live button. Left out while nothing runs, before the first answer and when it fails
+ * (the button and `/live` say more); a failed refresh keeps the last answer. No live region here: `/live` has it.
+ */
+function LiveNow() {
+  const live = useLiveAll()
+  if (live.data === undefined || runningProjects(live.data).length === 0) return null
+  return (
+    <section aria-labelledby="live-now-h" className="mb-8">
+      <div className="mb-3 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <h2 id="live-now-h" className="flex items-center gap-2 text-lg font-semibold">
+          <Radio className="size-4 text-accent" aria-hidden="true" />
+          Live now
+        </h2>
+        <p className="text-sm text-muted tabular-nums">
+          {liveAllSummary(live.data)} ·{' '}
+          <Link to="/live" className="text-fg hover:underline">
+            Open live view
+          </Link>
+        </p>
+      </div>
+      <LiveGroups data={live.data} updatedAt={live.dataUpdatedAt} level={3} />
+    </section>
   )
 }
 

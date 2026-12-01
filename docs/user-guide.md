@@ -102,7 +102,8 @@ does, and three counters: turns, calls into Spoor memory, and skills used, split
   project list) shows the
   running sessions of every project you can see, grouped by project; the project name leads to that project's own
   Live page, which also shows the finished sessions. An instance admin sees every project. It refreshes every five
-  seconds too, and says "No live sessions in your projects." when no agent runs anywhere.
+  seconds too, and says "No live sessions in your projects." when no agent runs anywhere. While a session runs, the project list
+  also shows it above the project cards under **Live now** (0.10.1), grouped the same way.
 
 ## 4. Spaces and items
 

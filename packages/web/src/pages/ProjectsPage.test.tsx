@@ -180,3 +180,96 @@ describe('ProjectsPage Live button (embedding-providers.md section 21)', () => {
     expect(links.some((l) => l.textContent === 'Live')).toBe(true)
   })
 })
+
+describe('ProjectsPage "Live now" (web-ui.md section 8, 0.10.1)', () => {
+  const session = (id: string, name: string, status: 'working' | 'idle' | 'ended') => ({
+    id,
+    kind: 'hooks',
+    status,
+    user: { id: `u-${id}`, name },
+    token_name: 'laptop',
+    client: 'claude-code',
+    model: 'claude-opus-4-8',
+    effort: 'high',
+    title: 'Fix the retry bug',
+    prompt: null,
+    detail: true,
+    tool: { name: 'Bash', target: 'Run the tests' },
+    agents: [],
+    turns: 3,
+    spoor_calls: 7,
+    skills_spoor: 0,
+    skills_other: 0,
+    skill_names: [],
+    started_at: '2026-11-30T09:50:00Z',
+    last_seen_at: '2026-11-30T09:59:56Z',
+    ended_at: status === 'ended' ? '2026-11-30T09:59:00Z' : null,
+  })
+  const project = (slug: string, name: string, sessions: ReturnType<typeof session>[]) => ({
+    slug,
+    name,
+    live: {
+      enabled: true,
+      now: '2026-11-30T10:00:00Z',
+      timeout_s: 1800,
+      live_count: sessions.filter((s) => s.status !== 'ended').length,
+      working_count: sessions.filter((s) => s.status === 'working').length,
+      sessions,
+    },
+  })
+
+  it('shows the running sessions grouped by project above the cards, linking each project and /live', async () => {
+    mockApi({
+      'GET /api/v1/me': [200, meFixture()],
+      'GET /api/v1/projects': [200, list],
+      'GET /api/v1/live': [
+        200,
+        {
+          projects: [
+            project('acme', 'Acme', [session('a', 'Ann', 'working'), session('d', 'Dee', 'ended')]),
+            project('beta', 'Beta', [session('b', 'Bob', 'idle')]),
+          ],
+        },
+      ],
+    })
+    renderApp('/projects')
+    const section = (await screen.findByRole('heading', { level: 2, name: 'Live now' })).closest(
+      'section',
+    ) as HTMLElement
+    const live = within(section)
+    expect(live.getByText(/2 sessions in 2 projects · 1 working/)).toBeInTheDocument()
+    expect(live.getByRole('link', { name: 'Open live view' })).toHaveAttribute('href', '/live')
+    expect(live.getByRole('heading', { level: 3, name: 'Acme' })).toBeInTheDocument()
+    expect(live.getByRole('link', { name: 'Acme' })).toHaveAttribute('href', '/projects/acme/live')
+    expect(live.getByRole('heading', { level: 4, name: 'Ann' })).toBeInTheDocument()
+    expect(live.getByRole('heading', { level: 4, name: 'Bob' })).toBeInTheDocument()
+    // finished sessions are left to the project's own Live page
+    expect(live.queryByRole('heading', { name: 'Dee' })).not.toBeInTheDocument()
+    // the project card is still there, outside the section
+    const card = screen.getAllByRole('link', { name: 'Acme' }).find((l) => !section.contains(l))
+    expect(card).toHaveAttribute('href', '/projects/acme')
+  })
+
+  it('is left out while nothing runs', async () => {
+    mockApi({
+      'GET /api/v1/me': [200, meFixture()],
+      'GET /api/v1/projects': [200, list],
+      'GET /api/v1/live': [200, { projects: [project('acme', 'Acme', [session('d', 'Dee', 'ended')])] }],
+    })
+    renderApp('/projects')
+    await screen.findByRole('link', { name: 'Live sessions: 0 active' })
+    expect(screen.queryByRole('heading', { name: 'Live now' })).not.toBeInTheDocument()
+  })
+
+  it('is left out when the live list fails', async () => {
+    const m = mockApi({
+      'GET /api/v1/me': [200, meFixture()],
+      'GET /api/v1/projects': [200, list],
+      'GET /api/v1/live': [500, { error: 'internal', request_id: 'r' }],
+    })
+    renderApp('/projects')
+    await screen.findByRole('link', { name: 'Acme' })
+    await waitFor(() => expect(m.find('GET', '/api/v1/live').length).toBeGreaterThan(0))
+    expect(screen.queryByRole('heading', { name: 'Live now' })).not.toBeInTheDocument()
+  })
+})
