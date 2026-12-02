@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Layout: ARCHITECTURE.md section 4. Design: docs/design/deployment.md section 2.
-ARG NODE_IMAGE=node:22.23-bookworm-slim@sha256:c3de60bf2f9dd0ac6370e6117950ff62d6e339527e7472301c9c78a017978392
+# Node 26 LTS (EOL 2029-04). 26.13 = 26.13.1, the 2026-11-11 security release. Keep bookworm: the PGDG repo below follows its codename.
+ARG NODE_IMAGE=node:26.13-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9
 
 # ---- build: install, compile shared + server + web (+ cli), produce a pruned server tree -------
 FROM ${NODE_IMAGE} AS build

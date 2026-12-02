@@ -8,7 +8,7 @@ secrets: [auth-and-security.md](auth-and-security.md) §12.
 ## 1. Shape
 
 ```
-browser / agents ──HTTP──▶ [caddy]? ──▶ app (Node 22, Hono, SPA, MCP, jobs, local embeddings) ──▶ db (pgvector pg17)
+browser / agents ──HTTP──▶ [caddy]? ──▶ app (Node 26, Hono, SPA, MCP, jobs, local embeddings) ──▶ db (pgvector pg17)
                           profile "caddy"                 :3000                                      :5432, volume
 ```
 - Single tenant per deployment (BRIEF). The app container is stateless except the embedding model it carries and, since 0.8, the
@@ -20,13 +20,13 @@ browser / agents ──HTTP──▶ [caddy]? ──▶ app (Node 22, Hono, SPA,
 
 ## 2. Dockerfile (repo root)
 
-Multi-stage, pnpm 10.34.7 (2026-10-12; scaffold decision, the 12.x majors are too young, revisit later), `node:22.23-bookworm-slim` (glibc: `onnxruntime-node` has no musl build), run as the
+Multi-stage, pnpm 10.34.7 (2026-10-12; scaffold decision, the 12.x majors are too young, revisit later), `node:26.13-bookworm-slim` (Node 26 LTS, ADR-0076; glibc: `onnxruntime-node` has no musl build), run as the
 non-root `node` user. Build stages run on the target platform (QEMU for arm64 in CI, 10 to 20 minutes with cache);
 splitting the web build onto `$BUILDPLATFORM` is a later optimisation.
 
 ```dockerfile
 # syntax=docker/dockerfile:1.7
-ARG NODE_IMAGE=node:22.23-bookworm-slim@sha256:c3de60bf2f9dd0ac6370e6117950ff62d6e339527e7472301c9c78a017978392
+ARG NODE_IMAGE=node:26.13-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9
 
 # ---- build: install, compile shared + server + web, produce a pruned server tree -------------
 FROM ${NODE_IMAGE} AS build
@@ -619,7 +619,7 @@ Test a restore at least once before relying on it; the compose file makes it a f
 
 | item | pin | released / pushed | note |
 |---|---|---|---|
-| node image | `node:22.23-bookworm-slim` `sha256:c3de60bf…978392` | 2026-10-06 | multi-arch index digest |
+| node image | `node:26.13-bookworm-slim` (26.13.1) `sha256:0042e17d…4798c9` | 2026-11-24 | multi-arch index digest |
 | pgvector image | `pgvector/pgvector:0.8.7-pg17` `sha256:ac08538c…2a75d` | 2026-10-01 | D3 |
 | caddy image | `caddy:2.11.7-alpine` | 2026-10-06 (tag last pushed); 2.11.7 itself 2026-10-14 | from the Docker Hub tag list |
 | pnpm | 10.34.7 | 2026-10-12 | chosen at scaffold; 12.14.0 (2026-10-15) is too young a major. Needs `injectWorkspacePackages: true` for `pnpm deploy` |
@@ -635,7 +635,7 @@ Test a restore at least once before relying on it; the compose file makes it a f
 | actions/upload-artifact | v7.0.2 `cf430e03…6cd9` | 2026-10-07 | ci.yml `e2e-web`, report on failure |
 | esbuild (npm, devDependency of packages/cli) | 0.28.2 | 2026-08-08 | already in the lockfile via `tsx`; bundles the CLI (ADR 0013) |
 
-The npm publish uses the `npm` that ships with Node 22 on the runner (no action); no other npm package is added by this document.
+The npm publish uses the `npm` that ships with Node 26 (`.nvmrc`) on the runner (no action); no other npm package is added by this document.
 
 ## 10. Local development
 

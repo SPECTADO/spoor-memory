@@ -22,7 +22,7 @@ projects and one org-wide **shared** space. Each deployment is single tenant, so
           /p/:slug/api/* │   /p/:slug/mcp  │                                │ /api/v1/*
                          ▼                 ▼                                ▼
  ┌────────────────────────────────────────────────────────────────────────────────────┐
- │ app container (Node 22, Hono)                       packages/server/src/           │
+ │ app container (Node 26, Hono)                       packages/server/src/           │
  │  app.ts ── guards (modules/auth: cookie | bearer) ── module routes ── JSON 404     │
  │    ├─ mcp ── /p/:slug/mcp: Streamable HTTP, stateless for 2026-07-28 clients and   │
  │    │         token-bound sessions for 2025-era ones, nine tools delegating to the  │

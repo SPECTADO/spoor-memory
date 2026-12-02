@@ -524,7 +524,7 @@ flowchart TB
 
     subgraph server["Spoor server (Docker Compose)"]
         proxy["Caddy or your proxy<br/>TLS, optional"]
-        subgraph app["app container: Node 22, port 3000"]
+        subgraph app["app container: Node 26, port 3000"]
             mcp["MCP endpoint<br/>/p/:project/mcp, nine tools"]
             rest["REST API<br/>web UI and CLI"]
             core["Items, revisions, links<br/>search, digest, dedupe"]
@@ -682,7 +682,7 @@ TLS, proxies, restore, troubleshooting and releasing: [docs/operations.md](docs/
 
 ## Development
 
-Node 22 and pnpm 10.34.7 (`packageManager`). `pnpm install`, then `pnpm build`, `pnpm test`, `pnpm lint`, `pnpm typecheck`.
+Node 26 (`.nvmrc`; the CLI itself runs on Node 22 or later) and pnpm 10.34.7 (`packageManager`). `pnpm install`, then `pnpm build`, `pnpm test`, `pnpm lint`, `pnpm typecheck`.
 
 The server's integration and end-to-end tests need Postgres with pgvector: `pnpm test:db:up` starts one in Docker on port 55432
 (`pnpm test:db:down` removes it), or point `DATABASE_URL` at a database whose name ends in `_test`. `pnpm test` fails fast

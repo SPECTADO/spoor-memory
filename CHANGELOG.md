@@ -2,6 +2,14 @@
 
 All notable changes. Format after Keep a Changelog; versions follow semver.
 
+## [Unreleased]
+
+### Changed
+
+- **The image runs on Node 26 LTS** (`node:26.13-bookworm-slim`, 26.13.1). Node 22 is in maintenance only and reaches
+  end of life in April 2027. CI, release jobs and development follow `.nvmrc` (26). The `spoor` CLI still runs on
+  Node 22 or later. No upgrade steps.
+
 ## [0.10.1] - 2026-12-01
 
 No upgrade steps: a web UI change only.

@@ -1,6 +1,6 @@
 # @spoor/server
 
-The Spoor server: one Hono app on Node 22 serving the cookie API for the SPA (`/api/v1`), the bearer API
+The Spoor server: one Hono app on Node 26 serving the cookie API for the SPA (`/api/v1`), the bearer API
 and MCP endpoint for agents (`/p/:slug/api`, `/p/:slug/mcp`), the public device and install endpoints, and
 the SPA build. Behaviour is specified in [`docs/design/`](../../docs/design/); this file is about how the
 code is organised.

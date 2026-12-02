@@ -5,7 +5,7 @@ For whoever deploys and runs a Spoor instance. The design behind it is [design/d
 ## 1. What you run
 
 Two containers from `docker-compose.yml`: `db` (`pgvector/pgvector:0.8.7-pg17`, pinned by digest, volume `spoor-pgdata`) and `app`
-(the Spoor image: Node 22, the API, the MCP endpoint and the web UI on port 3000). An optional third, `caddy`, terminates TLS.
+(the Spoor image: Node 26, the API, the MCP endpoint and the web UI on port 3000). An optional third, `caddy`, terminates TLS.
 An optional fourth, `updater` (profile `updater`, the same image started as `node dist/updater.js`, volume `spoor-updater-state`),
 installs a newer release when an instance admin asks for it; it is the only container that holds the Docker socket and it is
 off unless you switch it on (section 7, "One-click update").
