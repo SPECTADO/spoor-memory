@@ -527,6 +527,8 @@ m12 [proc] Run `pnpm db:migrate` before integration tests
    <version> are missing); ask the user to run spoor init to update it|them (it takes effect in the next session).` on every
    session until the files are current. A file that is missing or not valid JSON is skipped. Read-only: the hook never runs
    `init` itself, because init rewrites committed files and Claude Code reads hooks only at session start.
+   No version marker is compared, only the rendered blocks, so the 0.11 entries (SubagentStart, the matcher-limited PostToolUse
+   group, PostToolUseFailure) make a 0.10 file "older" and an install without them keeps working with cards only.
    **Newer release.** When the response also carries `Spoor-Latest-Version` (the server's update check knows a newer stable
    release; operations.md "Update check") and it is newer than `Spoor-Server-Version`, the hook prints, after the version line
    and before the digest, `Spoor <latest> is available; this server runs <server>. Ask your instance admin to update.` At most
@@ -644,9 +646,11 @@ event in-process, next to their other work.
 | SessionStart (in `session-start`) | `session_start` | the model when the input names it, the session title |
 | UserPromptSubmit | `prompt` | a prompt excerpt; a skill use for a typed `/name` |
 | PreToolUse (no matcher) | `tool` | tool name and a short target; the subagent when inside one; skill uses |
-| SubagentStop | `agent_stop` | the subagent's id |
+| SubagentStart (0.11) | `agent_start` | the subagent's id and type, the turn (`prompt_id`); from its meta file the model, the spawn call id and the spawner's id |
+| PostToolUse, PostToolUseFailure (0.11, matcher `^(?:Agent\|mcp__(?:plugin_.*_)?spoor__.*)$`) | `tool_end` | an `Agent` call: duration, outcome, the spawned agent and its model; a Spoor call: operation, outcome, duration, size |
+| SubagentStop | `agent_stop` | the subagent's id; 0.11: its model (transcript), the coarse `background_tasks` |
 | Notification | `waiting` | nothing more; only for a permission dialog, an MCP elicitation or the idle prompt |
-| Stop (in `stop`) | `turn_end` | the model read from the transcript; `continued` when `stop_hook_active` |
+| Stop (in `stop`) | `turn_end` | the model read from the transcript; `continued` when `stop_hook_active`; 0.11: the coarse `background_tasks` |
 | SessionEnd | `session_end` | |
 
 Stop does not run when the user interrupts a turn, and a tool call that waits for the user's permission has already
@@ -658,9 +662,10 @@ as working until the idle prompt a minute later, and after a permission is grant
 its next reported event (the next tool call or the end of the turn). The Notification input was not captured from a
 real session (a `-p` session shows no dialog); the mapping follows the fields Claude Code documents.
 
-Any other `hook_event_name` sends nothing. No group is rendered for UserPromptExpansion, PostModelSwitch or SubagentStart:
+Any other `hook_event_name` sends nothing. No group is rendered for UserPromptExpansion or PostModelSwitch:
 `.claude/settings.json` is committed and shared, and how an older Claude Code treats event names it does not know is not
-established. A typed skill is recognised from the UserPromptSubmit line and a model switch from the transcript instead.
+established. SubagentStart, PostToolUse (second group) and PostToolUseFailure are rendered since 0.11 (captured with
+Claude Code 2.1.336, [../research/claude-code-harness.md](../research/claude-code-harness.md) §9). A typed skill is recognised from the UserPromptSubmit line and a model switch from the transcript instead.
 
 The event (`POST /p/<slug>/api/live`, [api.md](api.md) §7.4), one per request:
 
@@ -670,6 +675,63 @@ The event (`POST /p/<slug>/api/live`, [api.md](api.md) §7.4), one per request:
   "tool": { "name": "Bash", "target": "Run the tests" },
   "agent": { "id": "a83584e0b6be9177c", "type": "general-purpose" } }
 ```
+`v:2` (0.11) adds the optional fields `tool_use_id`, `prompt_id`, `requested_model`, `agent.model`/`agent.model_source`/`agent.parent_id`, `duration_ms`, `outcome`,
+`spoor`, `background` and `background_tasks`, and the events `agent_start` and `tool_end`; the wire format is in
+[api.md](api.md) §7.4. The server stores both versions as an event history ([data-model.md](data-model.md) §4).
+
+**Version gating (0.11).** Every `spoor hook report` is its own process, so it cannot remember what an earlier one saw,
+and it must not make a request just to learn the server's version. Two small files in `.spoor/session/` carry it:
+- `server-version.json` `{version, at}`: written by the SessionStart hook from the `Spoor-Server-Version` header of its
+  `GET /context` (removed when the answer has none: an older server). Good for 7 days. A resumed or forked session does
+  not ask the server (it prints nothing), so it uses the file.
+- `live-v1-<session id>`: written when the server answered a `v:2` event with 400. The rest of that session sends `v:1`
+  (and nothing for `agent_start` and `tool_end`, which have no `v:1` form); no pause is written. The shared
+  `server-version.json` stays, so other sessions of the checkout are not affected; a SessionStart of that session
+  removes the marker. The event that met the 400 is sent again at once as `v:1` when it has a `v:1` form. A 400 cannot say
+  whether the server is old or our event was malformed; both fall back, the cost being a session without a timeline.
+- `v:2` goes out only when the file names 0.11 or later (a `0.0.0` source build counts), no marker exists, and the
+  checkout's `.claude/settings.json` holds the 0.11 reporter entries (a `SubagentStart` group and a `PostToolUse` group
+  that run `spoor hook report`); a missing, expired, corrupt or older version is `v:1`. The CLI and the committed hook
+  block are upgraded separately: a CLI updated before `spoor init` reruns keeps the card on `v:1`, and the session page
+  asks for `spoor init` instead of drawing a timeline without sub-agent starts, spawn links and Spoor calls. `session_start`, `waiting` and `session_end` are always `v:1`: they have
+  nothing new.
+
+**What the 0.11 events carry (and what they never do).**
+- `tool` (PreToolUse) gains `tool_use_id` and `prompt_id`; an `Agent` call's target is its `subagent_type`. The
+  requested model alias (`tool_input.model`, absent when the call named none) has its own field `requested_model`,
+  because `agent` of an event names the agent it happened in. The server keeps it on the call's row and gives it to the
+  child (source `requested`) once the spawn is linked. The call's `tool_end` still sends the alias as `requested` when its
+  result names no model.
+- `tool_end` of an `Agent` call (PostToolUse): `duration_ms`, `outcome: ok`, `spawned_agent_id` = `tool_response.agentId`
+  and `agent` = the spawned agent (`id`, `agentType`, and `resolvedModel` as `model` with source `resolved`; the full id
+  the agent ran on, also when no model was named). When the call was made inside a sub-agent (a nested spawn),
+  `agent.parent_id` is that sub-agent's id, so the server records the call's end under the agent that made it. PostToolUseFailure gives `outcome` `error`, or `interrupted` for
+  `is_interrupt`, and the duration; never the error text. **A background launch** (`isAsync` or `status:
+  async_launched`) is sent with `background: true` and no `duration_ms`: the hook's duration is the time to launch, so
+  the page must not draw it as the run; the run is the agent's own events and its `agent_stop`.
+- `tool_end` of a Spoor call (`mcp__spoor__*`, and the plugin form `mcp__plugin_<plugin>_spoor__*`, also inside a
+  subagent): `spoor` = `{op, outcome, duration_ms, size}`. `op` is the tool name without `spoor_`, `size` the result's
+  text length / 4 (the content blocks' text, else the JSON length). Nothing of the query, the result, the handles or the
+  hit count is sent: the server takes those from its own request log (api.md §7.4). Other MCP servers' tools are not
+  reported.
+- `agent_start` (SubagentStart): `agent` `{id, type}` and `prompt_id`. The input has no model and no parent, so the
+  reporter reads `<transcript without .jsonl>/subagents/agent-<id>.meta.json` (one bounded read, at most 32 KB, the agent
+  id checked to be `[A-Za-z0-9_-]` first). The file may not exist yet, may be unreadable or not parse: then the event
+  is the plain start and the model comes later. From it only three keys are taken: `model` (the alias, or the full id for
+  an agent that named none; sent as `agent.model` with source `meta`), `parentAgentId` (`agent.parent_id`, absent for a
+  sub-agent of the main agent) and `toolUseId` (the event's `tool_use_id`: the Agent call that spawned it, which makes
+  the server's link exact at start, also between parallel spawns). Never `description`, the prompt or any other key.
+  A workflow agent's meta file is not looked for (its transcript is under `workflows/<runId>/`).
+- `agent_stop` (SubagentStop): also the model, read from the last 64 KB of `agent_transcript_path` (the newest assistant
+  line's `message.model`; source `transcript`; a missing or unreadable file sends none), and `background_tasks`.
+  The transcript is the best source and replaces the `meta` model of the start.
+- `background_tasks` (Stop, SubagentStop): `[{type, status, name?}]`, at most 8, `name` = a workflow's `name` or a
+  subagent's `agent_type`. Never the task `id`, `description` or `command`. An empty list is sent as is: it tells the
+  server that the earlier lists' tasks have finished.
+- Events inside a subagent carry `agent_id` / `agent_type`: the event is attributed to that agent (`agent`).
+- The privacy cuts of v:1 stay: a prompt excerpt only on `prompt` (none for a `<task-notification>`), no description or
+  prompt of an agent, no `tool_response` content, no `last_assistant_message`, no tool input beyond the short targets.
+
 `ts` is the clock at the start of the hook. `detail` is true for `spoor hook report` and false for the two in-process
 events, so the server can tell a repo whose hook block predates the reporter: its sessions show "activity not reported
 (run `spoor init`)" instead of looking idle.
@@ -698,9 +760,9 @@ events, so the server can tell a repo whose hook block predates the reporter: it
 matching `^/([\w:-]+)` followed by white space or the end (so a prompt that starts with a file path, such as a
 dragged-in screenshot, is not a command) that is not `/mcp__…` and not a local command of Claude Code itself such as
 `/clear` or `/model` (by the user; the list of local commands is a fixed snapshot in `cmd/live.ts`, and whether Claude
-Code runs UserPromptSubmit for them at all was not observed); and PreToolUse of `mcp__spoor__spoor_get` whose `ids` hold `K` handles, one use per distinct handle,
+Code runs UserPromptSubmit for them at all was not observed); and PreToolUse of `mcp__spoor__spoor_get` (or the plugin form `mcp__plugin_<plugin>_spoor__spoor_get`) whose `ids` hold `K` handles, one use per distinct handle,
 named `spoor:K<n>`, which is how an agent without MCP-delivered skills reads a Spoor skill. A skill counts as coming
-from Spoor when its name matches `^(spoor:|mcp__spoor__)`; everything else is "other".
+from Spoor when its name matches `^(spoor:|mcp__(plugin_.+_)?spoor__)`; everything else is "other".
 
 **Model and effort** (both best-effort). Checked against the stdin of Claude Code 2.1.332 (2026-11-28): SessionStart
 carried no `model` in a `-p` session, and `effort` / `CLAUDE_EFFORT` exist on tool events, SubagentStop and Stop but
@@ -730,6 +792,13 @@ not on SessionStart, UserPromptSubmit or SessionEnd.
   deletes the pause file; both the SessionStart hook and `spoor context` act on it. When the header ends a pause that
   held the SessionStart hook's own `session_start` back, the hook sends it then. The pause never changes what
   SessionStart prints.
+- `Spoor-Session: <session id>` (0.11): the hook's own REST calls, the SessionStart digest (`GET /context`) and the
+  prompt recall (`GET /recall`), send the live session id (the same value `session_id` of the reporter's events has,
+  hashed when it does not match the live pattern). The server uses it to count the injected tokens (an `inject` event)
+  for a live session of the same owner and project; it grants nothing and is never logged (api.md §4.1). The reporter's
+  `session_start` is sent next to the digest call, so on a brand-new session the digest may be answered before the row
+  exists and then goes unattributed. MCP calls carry no session id: the report hook's `spoor` events are matched
+  server-side to the request log (api.md §7.4).
 - A teammate without `spoor` on PATH runs only SessionStart, through its `npx` fallback (§7.2); every other Spoor hook
   exits at once. That run sends no `session_start` (npm names itself in the environment, `npm_command=exec`): a start
   that no turn end and no session end can follow would stay on the page as a live, idle session for half an hour.
@@ -738,7 +807,14 @@ not on SessionStart, UserPromptSubmit or SessionEnd.
   with `SPOOR_DISABLE=1` or `SPOOR_DRAFTING=1`. A read-only login reports like any other.
 - Delivery is at most once: there is no queue and no retry, so a lost event undercounts.
 - Cost: one `sh` and one `node` process per prompt and per tool call, also inside subagents. For an opted-out teammate
-  the process starts and exits without a request.
+  the process starts and exits without a request. 0.11 adds one more process per `Agent` call, per Spoor call, per
+  SubagentStart and per failure of those: the PostToolUse group is limited by its matcher, so a Bash, Read or Edit call
+  starts nothing extra. A process reads its stdin (the Spoor result inside `tool_response` can be about 32 KB for
+  `spoor_context`), reads two tiny files of `.spoor/session/`, sends one POST and exits; the entries are `async`, so no
+  tool call waits for them and there is no network call on the tool path. The cost is a process start (typically tens
+  of milliseconds of CPU, off the critical path) and at most one 1 s POST in the background.
+- A session started by an older CLI keeps reporting `v:1`; a project's earlier `spoor init` has no SubagentStart or
+  PostToolUse group, so its sessions have cards but no timeline (the page says "timeline needs spoor init (0.11)").
 - An older CLI with the new hook block prints the help text to stderr and exits 0. A newer CLI with an older block sends
   only `session_start` and `turn_end`.
 
@@ -921,7 +997,15 @@ Tool names are `mcp__spoor__spoor_context` and so on.
     "PostToolUse": [
       { "matcher": "Write|Edit",
         "hooks": [ { "type": "command", "timeout": 10,
-        "command": "command -v spoor >/dev/null 2>&1 && exec spoor hook post-tool-use || exit 0" } ] }
+        "command": "command -v spoor >/dev/null 2>&1 && exec spoor hook post-tool-use || exit 0" } ] },
+      { "matcher": "^(?:Agent|mcp__(?:plugin_.*_)?spoor__.*)$",
+        "hooks": [ { "type": "command", "async": true, "timeout": 5,
+        "command": "command -v spoor >/dev/null 2>&1 && exec spoor hook report || exit 0" } ] }
+    ],
+    "PostToolUseFailure": [
+      { "matcher": "^(?:Agent|mcp__(?:plugin_.*_)?spoor__.*)$",
+        "hooks": [ { "type": "command", "async": true, "timeout": 5,
+        "command": "command -v spoor >/dev/null 2>&1 && exec spoor hook report || exit 0" } ] }
     ],
     "Stop": [
       { "hooks": [ { "type": "command", "timeout": 15,
@@ -932,6 +1016,10 @@ Tool names are `mcp__spoor__spoor_context` and so on.
         "command": "command -v spoor >/dev/null 2>&1 && exec spoor hook report || exit 0" } ] }
     ],
     "PreToolUse": [
+      { "hooks": [ { "type": "command", "async": true, "timeout": 5,
+        "command": "command -v spoor >/dev/null 2>&1 && exec spoor hook report || exit 0" } ] }
+    ],
+    "SubagentStart": [
       { "hooks": [ { "type": "command", "async": true, "timeout": 5,
         "command": "command -v spoor >/dev/null 2>&1 && exec spoor hook report || exit 0" } ] }
     ],
@@ -950,7 +1038,9 @@ Tool names are `mcp__spoor__spoor_context` and so on.
   }
 }
 ```
-- The last five events hold the live-session reporter (§5.5): `async` entries without a matcher, except SessionEnd.
+- The last six events, PostToolUseFailure and the second PostToolUse group hold the live-session reporter (§5.5): `async` entries, without
+  a matcher except the PostToolUse and PostToolUseFailure ones (0.11; limited to `Agent` and the Spoor MCP tools, also
+  the plugin form; the matcher is anchored, because Claude Code reads it as an unanchored regex), and SessionEnd is not async.
   UserPromptSubmit is always rendered; with prompt recall on (§5.4) its entry follows the reporter's. The merge replaces
   every Spoor handler of an event the block renders, so two Spoor groups on one event are kept in the rendered order. An
   event a later release stops rendering keeps the group an earlier `spoor init` wrote: remove it by hand.

@@ -54,6 +54,10 @@ you turn on an external embedding provider.
   Ollama server are optional.
 - **Access control and audit.** Users, invites, three project roles (admin, editor, viewer), per-project tokens, an audit
   log and a 14-day log of agent requests.
+- **Live agent sessions with a timeline.** See which agent sessions run on a project, with their sub-agents and the model
+  each uses (and where Spoor learned it), a swimlane of the session branching into sub-agents, the track of the Spoor
+  calls the agent made, and statistics of what Spoor gave the agent (hit rate, handles fetched, writes, injected tokens).
+  Teammates re-run `spoor init` once to report it; prompts and tool results are never stored.
 - **Export and import** of a project as a zip of Markdown files with full history.
 - **Backups and one-click update.** Scheduled, verified backups with a full restore from the web UI. Optionally, an
   instance admin installs a newer release with one button: Spoor backs up first, replaces its own container and rolls

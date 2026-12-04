@@ -209,6 +209,7 @@ Only pending, unexpired codes can be looked up, approved or denied. Every 404 of
 | DELETE | `/api/v1/projects/:slug` | IA | `?confirm=<slug>` | 204. The shared project cannot be deleted (403 `forbidden`). One purge transaction: everything of the project cascades and its audit rows are removed with it; an instance-level `project.delete` row remains ([data-model.md](data-model.md) §4) |
 | GET | `/api/v1/projects/:slug/dashboard` | member; any for `_shared` | | 200 `{counts:{memories:{active,stale,archived},decisions:{…},docs:{…},library:{…},skills:{…}}, review:{stale,archived,expiring,conflicts,duplicates,push_conflicts}, recent:[{item:ItemSummary, change, actor:Actor, at}], last_requests:{read, write}, links, stats?, activity?}` (`DashboardResponse` in `@spoor/shared`). `counts`: items per lifecycle, archived included (`library` is only ever active or archived). `review`: the same numbers as `GET …/review` (all six sections, cleanup-and-jobs.md §6; a client reads a section an older server does not send as 0). `recent`: the last 15 content or lifecycle changes of items that still exist, newest first, read from the audit log; `change` is `create`, `update`, `supersede` (this item became superseded), `push`, `stale`, `archive`, `expire` or `restore` (verify and pin are not listed); `item` is the item as it is now. `last_requests`: the newest agent read and write of the request log (§10.3), each `{at, surface, operation, actor:{label, client_name}}` or null; any member sees them (ADR-0018). `links:{unlinked_items, dangling_refs}` (link health, ADR-0021): `unlinked_items` = items of the project that are `active` or `stale`, not `superseded` or `deprecated`, with no edge of any kind in either direction (a dangling outgoing wikilink counts as a link); `dangling_refs` = distinct `dst_ref` of dangling wikilinks written in such items. On `_shared`, incoming edges from every project count, whatever the viewer's memberships (deviations.md M3); for a regular project the numbers equal the default map's `meta.unlinked_count` and `meta.dangling_count` (§5.6). `stats` (every member, counts only; `DashboardStatsJson`): `window:{days:14, from, to}` (UTC days, `to` = today), `per_day:[{day, reads, writes, changes}]` (14 rows, oldest first; `reads`/`writes` = agent requests of the request log, `changes` = audit rows with the `recent` actions, items deleted since included), `requests:{today, last_7_days, agents_14_days}` (today = the current UTC day, 7 days = the last 7 UTC days with today, agents = distinct token and client pairs; `null` on `_shared`, which has no request log), `people_14_days` (distinct people or service tokens with a request or a non-system item change in the window), `items_changed_7_days` (distinct items with a `recent` change), `last_cleanup_at` (the instance's `cleanup` job, null if never). Two queries per call (per day and totals) on `request_log_project_idx` and `audit_project_idx`. `activity` (`DashboardRequestJson[]`): the newest 8 rows of the request log, `{id, at, kind, surface, operation, actor:{label, client_name, token_name}, outcome}`, no query, handles or token ids; only for viewers who may read the request log (project admins and IA, ADR-0018): the field is left out for editors and viewers and on `_shared`. `live_sessions` and `live_working` (0.9): how many agent sessions are live on the project right now and how many of them work, the numbers of `GET …/live` (§7.4); both are left out on `_shared` and while `live.enabled` is off (nothing is reported then, and a 0 would read as "no agent runs"). All four fields are optional: a client treats a missing one as not available, as older servers do not send them |
 | GET | `/api/v1/projects/:slug/live` | member (never `_shared`: 403) | | 200 `LiveResponse`, `Cache-Control: no-store` (§7.4) |
+| GET | `/api/v1/projects/:slug/live/:sessionId/events` | member (`live.read`; never `_shared`: 403) | `after?` (event id) | 200 `LiveEventsResponse`, `Cache-Control: no-store` (0.11, §7.4): the session in full and up to 500 of its events. 404 for a non-member, an id that is no session of this project (also an `mcp:` card id or a malformed one); 400 `invalid_input` for a malformed `after` |
 | GET | `/api/v1/live` | logged in | `all=1` | 200 `LiveAllResponse` `{projects:[{slug, name, live: LiveResponse}]}` (0.10), `Cache-Control: no-store`: every project where the caller holds `live.read`, by slug; projects without a live session left out unless `all=1` (§7.4) |
 | GET | `/api/v1/projects/:slug/context` | member; any for `_shared` | same query as §7.1 | the digest, so admins can preview what agents get (cookie twin of the bearer endpoint) |
 
@@ -538,6 +539,19 @@ With active project links (bearer only) the digest gains a `## Linked projects` 
 
 Never bumps `last_used_at`. The hook asks for `budget=1500` unless the CLI config says otherwise.
 
+`Spoor-Session: <session id>` (0.11, bearer `GET /context` and `GET /recall` only): the hook's own REST calls name the live
+session they belong to. The server reads it only after the answer is 200, and only when the value matches
+`[A-Za-z0-9_.:-]{1,128}` and a live session row with that id exists for the same owner (user, or service token) and
+project, is not ended, and the project keeps live sessions. Then it appends an `inject` event (`via` `digest` or
+`recall`, the item count, `chars / 4` tokens) and adds the tokens to `stats.tokens_injected.<digest|recall>`. In every
+other case the header is ignored without an error; it grants nothing, names no project, is never part of the request-log
+row, and a failure of the attribution never changes the answer. An empty recall adds nothing. On a brand-new session the digest
+usually arrives before the `session_start` that creates the row: when the header names a session that does not exist
+for that owner and project (and the project keeps live sessions), the server keeps the numbers (`via`, items, tokens;
+no text) in memory for 60 s, at most 4 per session and 500 sessions, and appends them as `inject` events in the same
+transaction that creates the row. They are bound to project, owner and session id like a direct attribution, are lost on
+a restart (best effort), and an ended session takes and keeps nothing.
+
 ### 7.2 Other bearer endpoints for the CLI
 
 | method | path | role | request | response |
@@ -638,6 +652,61 @@ any valid project token, any role (a read-only token reports too). Answer: `204`
 `event` is `session_start`, `prompt`, `tool`, `turn_end`, `waiting`, `agent_stop` or `session_end`. Unknown keys are rejected
 (`liveEventSchema` in `@spoor/shared`).
 
+**Wire `v:2` (0.11).** The same endpoint also takes `v:2`, which is `v:1` plus the optional fields below; `v:1` is
+unchanged and stays accepted. A malformed `v:2` event is 400 `invalid_input`.
+```
+{ v:2, ...the v:1 fields,                 // event may also be agent_start or tool_end
+  tool_use_id?, prompt_id?,               // 64 characters each
+  agent?:{id, type?, model?, model_source?:"requested"|"resolved"|"transcript"|"inherited"|"meta",
+          parent_id?},                    // parent_id: agent_start only, the spawner's id from the meta file
+  requested_model?,                       // tool (PreToolUse) of an Agent call: tool_input.model, the alias asked for
+  spawned_agent_id?,                      // tool_end of an Agent call: the subagent it started
+  duration_ms?, outcome?:"ok"|"error"|"interrupted",   // duration at most 1 day (86 400 000 ms)
+  background?:true,                       // tool_end of an Agent call that launched a background agent: no duration is sent
+  spoor?:{op, outcome, duration_ms?, size?},           // op matches [a-z][a-z0-9_]{0,31}; size in tokens, at most 1e7
+  background_tasks?:[{type, status, name?}] }          // at most 8; type and status 24 characters, name 64
+```
+- `agent_start` is SubagentStart, `tool_end` is PostToolUse or PostToolUseFailure of an `Agent` or Spoor tool.
+- `background: true` marks the `tool_end` of a background launch (`async_launched`): the hook's `duration_ms` is the launch,
+  so it is left out, the server stores `data.background = true` and a client draws no duration bar from the event; the
+  run is the spawned agent's own events (`agent_start`, its tools, `agent_stop`). A CLI sends `v:2` only to a server it
+  saw at 0.11 or later and answers a 400 with `v:1` (cli-and-hooks.md §5.5).
+- Never on the wire: a Spoor call's hits, handles or query, a command, a task description, a subagent's task text or a
+  tool result. A subagent's parent is derived by the server from the spawn call; the optional `agent.parent_id` and the
+  `tool_use_id` of an `agent_start` come from the sub-agent's meta file and only make the link exact at start. `requested_model` is
+  the alias of an `Agent` call, kept on the call's row (`data.requested_model`) and given to the child once the spawn is linked
+  (`requested`). A linked child no source named gets the spawner's model, for the main agent the session's, as `inherited`.
+- `prompt` stays the excerpt for the session card only; the event history keeps a turn marker without text.
+- The history of a session is a ring of `LIVE_EVENTS_MAX` (2000) events, the oldest tool events dropped first
+  ([data-model.md](data-model.md) §4 `live_events`). Both versions append to it, in the transaction of the session
+  statement; an event the session statement refuses (403 `live_disabled`, a new session over the owner's 20) adds
+  nothing. `v:1` events are stored with what they have (no ids, durations or models).
+- For an `Agent` call's `tool_end`, `agent` names the spawned subagent (`agent.id` = `spawned_agent_id`) and its
+  `model`; the spawning agent is the one of the call's `tool` event (same `tool_use_id`). A `tool_end` that carries
+  `spoor` is stored as a `spoor` event (operation, outcome, duration, size).
+- Nothing about an event is written to the request log or the audit log. There is no read API for the history yet.
+- **Spoor calls and the request log (read-only).** A `spoor` event is matched, in the same transaction, to the
+  `request_log` row of the same token and operation (`spoor_<op>`, surface `mcp`) within 5 s of its `ts` that no other
+  live event has claimed. The match is unique from both sides: only when exactly one such row exists, and no other
+  unmatched `spoor` event of that token and operation (any session of the project) lies within 5 s of that row, the event stores `matched_request_id` and copies
+  `hits` (the row's handle count), `handles` (at most 10) and the row's `outcome` into its `data`; `stats.hits` counts
+  the handles of matched `search` calls and `stats.handles_used` those of matched `get` calls. None or several
+  candidates leave the event unenriched, never guessed. The hook's event can arrive before the call's log row is
+  written, so the match is retried: on the end of a turn (`turn_end`) and by `LiveService.enrichSession`, which
+  `GET /projects/:slug/live/:sessionId/events` (below) calls on every read (so the late match runs there and at
+  `turn_end`, not on the polled `GET /live`). Both paths lock the session row first and then the project's advisory
+  lock, so a report and a read of one session cannot deadlock; each attempt covers the newest 10 unmatched `spoor` events younger than 30 s. `request_log`
+  is only read: no UPDATE, no column, no session identity in it.
+- **Statement budget per event.** An ordinary event is the session upsert (1), the history insert with the counter
+  update (1) and, for ring overflow, a delete (1), plus the `settle` reads and writes only for `agent_start`,
+  `Agent` spawn and result events (a read of the session row, at most one update of it, the spawn reads and one
+  update per link). A `spoor` event and a `turn_end` add the match: 1 select of the unmatched events (the end when
+  there are none), then for each (at most 10) 1 candidate select and, on a match, 1 update, under a per-project
+  advisory lock. An `inject` is 1 select and the append (2). The 600 events per minute per token limit and the cap of
+  20 live sessions per owner and project bound the rest; `live_events_project_idx` serves the `live.enabled` delete and
+  `live_events_matched_idx` (unique, partial) the claim check.
+- The 4 KB body limit and every v:1 limit apply to `v:2` too.
+
 - Limits: body at most 4 KB (413 `payload_too_large`); `session_id` matches `[A-Za-z0-9_.:-]{1,128}`; `model` 80
   characters, `effort` 16, `title` 80, `prompt` 160, `tool.name` 80, `tool.target` 120, a skill name 120, `agent.id` and
   `agent.type` 64, `client` 40; at most 5 skills. Anything else is 400 `invalid_input`. The server strips control
@@ -674,8 +743,9 @@ any valid project token, any role (a read-only token reports too). Answer: `204`
 { enabled, now, timeout_s, live_count, working_count,
   sessions: [{ id, kind:"hooks"|"mcp", status, user:{id,name}|null, token_name,
     client, model, effort, title, prompt, detail,
-    tool:{name,target}|null, agents:[{id,type,tool,target,at}],
+    tool:{name,target}|null, agents:[{id,type,tool,target,at,model,model_source}],
     turns, spoor_calls, skills_spoor, skills_other, skill_names,
+    spoor_line:{search,get,writes,tokens}|null,
     started_at, last_seen_at, ended_at }] }
 ```
 
@@ -700,6 +770,66 @@ any valid project token, any role (a read-only token reports too). Answer: `204`
   It is `working` while the last call is at most 180 s old, else `idle`, and is never stored or shown as ended. A token
   that reported through hooks in that time has no such card: its calls are counted by its hook sessions, client-side,
   because an MCP request carries no session id.
+
+- 0.11, what a card gets and what it does not (the list answers are polled every 5 s, so they must not grow with the
+  history): `agents[]` still lists only running subagents (not stopped, reported within 180 s) and gains `model` (the
+  best source's model, null = "model not reported") and `model_source` (`requested`, `resolved`, `meta`, `transcript` or
+  `inherited`; null with the model); `spoor_line` is `{search, get, writes, tokens}` from the session's counters
+  (calls of `spoor_search` and `spoor_get`, successful writes, tokens injected by tool results, digest and recall;
+  `tokens` is characters / 4) and null while all four are 0 and on `mcp` cards. Stopped subagents, `parent`, the full
+  counters, lanes and events are only in the detail answer below.
+
+**`GET /api/v1/projects/:slug/live/:sessionId/events?after=<id>`** (0.11): cookie, `live.read` (every member, as for the
+cards); 403 on `_shared`; `Cache-Control: no-store`. `:sessionId` is the `id` of a `hooks` session of the list. 404
+`not_found` when it is no live session of this project: another project's session id (also when the caller is a member
+of both), an unknown one, a malformed one, or an `mcp:` card id (those have no history). `after` is an event id (digits
+only, below 2^53; 400 `invalid_input` otherwise); without it the page starts at the oldest stored event. `LiveEventsResponse`
+in `@spoor/shared`:
+
+```
+{ enabled, now, timeline, next_after, truncated,
+  session: { ...the card's fields except agents and spoor_line,
+    agents: [{ id, type, model, model_source, parent, linked, started_at, stopped_at, at, tool, target, running }],
+    stats: { ops:{<op>:n}, errors, writes, tokens_injected:{tool,digest,recall}, hits, handles_used, dropped, refused, events },
+    lanes: [{ kind:"workflow"|"background", type, name, status, first_at, last_at }] } | null,
+  events: [{ id, ts, kind, agent_id, parent_agent_id, tool_use_id, name, target, model, model_source,
+    duration_ms, outcome, data }] }
+```
+
+- `events`: at most 500 (`LIVE_EVENTS_PAGE`) with an id above `after`, **ordered by id**, the arrival order. An event
+  can arrive after a later one (hooks run asynchronously), so ids do not follow time: **a client sorts what it holds
+  by `ts`, then `id`**, and a late event inside the window it already drew is placed locally; it does not refetch. A
+  client polls with `after = next_after` every 5 s. `next_after` is the last returned id, or the `after` given when
+  the page is empty (null if there was none). `truncated: true`: more events wait beyond this page, ask again at once.
+  The ring (data-model.md §4) deletes old tool rows, never rows with an id above the cursor, so an `after` never skips
+  a stored event.
+- `kind` is one of `session_start`, `prompt` (a turn marker, no text), `tool`, `tool_end`, `agent_start`, `agent_stop`,
+  `waiting`, `turn_end`, `spoor`, `inject`, `session_end`. `agent_id` null is the main agent. `parent_agent_id` is set
+  only on an `agent_start` whose spawn is known (`data.link` `exact` or `unique`). `data` holds what the kind adds:
+  `size`, `spawned_agent_id`, `background_tasks`, and for a Spoor call matched to its request-log row `hits`, `handles`
+  (at most 10) and `outcome`; for `inject` `via`, `items`, `tokens`. Never a prompt, a result, or a query.
+- `session.agents`: every subagent entry the session keeps (at most 16, stopped ones included), by start. `parent` is
+  the spawning agent (null = the main agent) and only meaningful when `linked` is `exact` (the `Agent` call's result
+  named the agent) or `unique` (one candidate); `linked: null` is "origin unknown" and `parent` is null too.
+  `started_at` is null for an agent known only through its tool calls; `stopped_at` is null while it runs.
+  `running` is false for a stopped agent, one silent for 180 s, and for every agent of an ended or lost session.
+- `session.stats`: the stored counters with every key present (0 when missing) and `events`, the rows stored now.
+  `hits` and `handles_used` are the handles of Spoor calls matched to the request log, so a call that could not be
+  matched uniquely is in `ops` but not in them. `errors` counts failed Spoor calls only (a failed `Agent` call is not
+  one); the counters are summed as bigint.
+- `session.lanes`: coarse lanes for work no hook reports exactly, read from the `background_tasks` lists of the
+  session's `turn_end` and `agent_stop` events: one per task `type` and `name` (`kind: "workflow"` for type
+  `workflow`, else `background`), with the first and last time a list named it and the status in the last list. No model
+  and no exact start or end.
+- `timeline`: false when no stored event carries a 0.11 field (a `tool_use_id`, a `prompt_id`, or the kinds
+  `agent_start`, `tool_end`, `spoor`): the session was reported on wire `v:1` (or predates the history). Then
+  `events` is empty and the UI says "timeline needs `spoor init` (0.11)"; the session is still well-formed. The CLI
+  sends `v:2` only when the checkout's `.claude/settings.json` holds the 0.11 reporter entries (`SubagentStart` and the
+  `PostToolUse` group, cli-and-hooks.md §5.5), so a CLI upgraded before `spoor init` reruns still reports `v:1` and
+  this flag stays false. A new 0.11 session reads as false until its first prompt or tool call.
+- `enabled: false` (the setting is off): `session` null, no events, `timeline` false; no session row is read then.
+- Before it reads, the call retries the read-only request-log match of the session's recent unmatched Spoor calls
+  (`LiveService.enrichSession`, §4.1), bounded as there; a failure of that step does not fail the read.
 
 **`GET /api/v1/live`** (0.10, design embedding-providers.md §21): cookie, any logged-in user; `Cache-Control: no-store`.
 The live sessions of every project where the caller holds `live.read`: the projects they are a member of, every project
@@ -789,6 +919,7 @@ Audit `data` never contains secrets or bodies.
 | method | path | role | notes |
 |---|---|---|---|
 | GET | `/api/v1/projects/:slug/requests` | PA, IA; `_shared`: 403 | one row per MCP tool call and per bearer REST call except `GET /whoami`, last 14 days. Filters `kind=read\|write`, `surface=mcp\|cli`, `operation=` (exact), `actor=` (substring of the actor label, token name or client name, case-insensitive), `since=` (inclusive), `until=` (exclusive); cursor on `id desc`. Row `{id, at, kind, surface, operation, actor:{user_id, label, token:{id, name, prefix}, client_name}, space, memory_type, handles, query, outcome, duration_ms, data}` (`RequestRowJson`); `outcome` is `ok` or the error code (`not_found`, `forbidden_role`, `duplicate`, `http_<status>`, ...) |
+| GET | `/api/v1/projects/:slug/requests/stats` | PA, IA; `_shared`: 403 | **new** (0.11). The request log aggregated for the statistics block of the request-log page. `Cache-Control: no-store`; no parameters (an unknown one is 400 `invalid_input`). `{window:{days:14, from, to}, totals:{requests, reads, writes, errors}, by_operation:[{operation, surface, kind, requests, errors}], by_outcome:[{outcome, requests}], by_surface:[{surface, requests, errors}], series:[operation…], per_day:[{day, requests, errors, operations:{<operation>:n}, groups:{search,get,context,other}, outcomes:{<outcome>:n}}], searches:{total, with_hits, hit_rate}}` (`RequestStatsJson`). Same permission as the list above (`requests.read`). Over the project's rows of the last 14 UTC days, today included; `per_day` has all 14 days, zeros included, with only the non-zero operations and outcomes. `by_operation` lists at most 50 rows (operation and surface, busiest first), `by_outcome` at most 30; `errors` counts outcomes other than `ok`. `series` is the 8 busiest operations (summed over surfaces) and `other` when more exist; `per_day[].operations` uses those names, the rest folded into `other`; `per_day[].groups` is `{search, get, context, other}` (context = digest and recall operations) counted over every operation of the day, before that fold, and is what the day chart draws. `searches` counts successful `spoor_search` rows (the only search operation of the log: the hooks use `GET /context` and `GET /recall`, and the web search writes no row); `with_hits` those whose row holds at least one handle (the log records the handles a search returned), `hit_rate` = `with_hits / total`, null without searches. No session identity: the log has none, so per-session numbers live in §7.4. Four to six grouped queries on the new index `request_log_project_at_idx (project_id, at)` (migration 0016) |
 
 The dashboard (§4.1) reads the same table: every member gets `last_requests` and the per-day counts in `stats`; only PA and IA get `activity`, the newest 8 rows without query, handles or token ids.
 
@@ -853,7 +984,7 @@ POST /api/v1/invites/{preview,accept}             GET|POST /api/v1/invites  DELE
 GET  /api/v1/users  GET|PATCH|DELETE /api/v1/users/:id
 GET  /api/v1/device/lookup                        POST /api/v1/device/{approve,deny}
 GET|POST /api/v1/projects                         POST /api/v1/projects/import
-GET|PATCH|DELETE /api/v1/projects/:slug           GET  …/:slug/{dashboard,context,audit,requests,jobs,export,resolve,search,graph,skills,live}
+GET|PATCH|DELETE /api/v1/projects/:slug           GET  …/:slug/{dashboard,context,audit,requests,requests/stats,jobs,export,resolve,search,graph,skills,live,live/:sessionId/events}
 POST …/:slug/import                               GET|POST …/:slug/members  PUT|DELETE …/members/:userId
 GET|POST …/:slug/tokens  DELETE …/tokens/:id
 GET|POST …/:slug/links  PATCH|DELETE …/links/:id  POST …/links/:id/{approve,reject}  GET …/links/:id/tokens  PUT|DELETE …/links/:id/tokens/:tokenId   (0.11, §4.5)

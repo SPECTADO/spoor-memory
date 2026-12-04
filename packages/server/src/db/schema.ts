@@ -16,6 +16,7 @@
  *   0014_embedding_queue.sql    per-chunk embedding state, pending indexes, dims repair, model health (0.10)
  *   0015_embedding_providers.sql  provider and model tables, the circular deferrable default-model FK, the
  *                               built-in `local` rows (0.10)
+ *   0016_live_events.sql        generated: the live event history, `live_sessions.stats` and `events_n` (0.11)
  *   0017_project_links.sql      generated tables `project_links` and `project_link_tokens`, then by hand: the
  *                               reserved-slug clash check and CHECK, the no-`_shared` link trigger, the service
  *                               token scope trigger (0.11)
@@ -811,6 +812,8 @@ export const requestLog = pgTable(
     index('request_log_project_idx').on(t.projectId, t.id.desc()),
     index('request_log_project_kind_idx').on(t.projectId, t.kind, t.id.desc()),
     index('request_log_at_idx').on(t.at),
+    // the project request statistics (api.md 10.3): one project over 14 days (migration 0016)
+    index('request_log_project_at_idx').on(t.projectId, t.at),
     check('request_log_kind_check', inList('kind', REQUEST_KINDS)),
     check('request_log_surface_check', inList('surface', REQUEST_SURFACES)),
     check('request_log_query_check', raw('length(query) <= 200')),
@@ -893,6 +896,10 @@ export const exportTasks = pgTable(
 // ---- 0.9 live agent sessions -----------------------------------------------------------------------
 
 export const LIVE_STATES = ['working', 'idle'] as const
+/** Mirror `LIVE_MODEL_SOURCES` and `LIVE_OUTCOMES` of @spoor/shared (0.11; a test pins them). */
+export const LIVE_MODEL_SOURCES = ['requested', 'resolved', 'transcript', 'inherited', 'meta'] as const
+export type LiveModelSource = (typeof LIVE_MODEL_SOURCES)[number]
+export const LIVE_OUTCOMES = ['ok', 'error', 'interrupted'] as const
 
 /**
  * One subagent of a live session: its type, what it last did and when (ms since the epoch, the event's `ts`).
@@ -904,6 +911,33 @@ export interface LiveAgentEntry {
   target?: string | null
   at: number
   stopped?: boolean
+  /** 0.11: when the agent started (SubagentStart, ms), and when it stopped. A stopped entry keeps what it had. */
+  started_at?: number
+  stopped_at?: number
+  /** 0.11: the spawning agent (null = the main agent); only meaningful when `linked`. */
+  parent?: string | null
+  /** 0.11: the spawn is known: `exact` (the Agent call's result names this agent) or `unique` (one candidate). */
+  linked?: 'exact' | 'unique'
+  model?: string | null
+  model_source?: LiveModelSource | null
+}
+
+/** 0.11: counters of a session (`live_sessions.stats`); a missing key is 0. */
+export interface LiveStats {
+  /** Spoor calls by operation (`search`, `get`, ...). */
+  ops?: Record<string, number>
+  errors?: number
+  writes?: number
+  /** Tokens (characters / 4) that reached the agent, by source: Spoor tool results (the hook's size estimate), the digest, recall. */
+  tokens_injected?: { tool?: number; digest?: number; recall?: number }
+  /** Handles of the `search` calls that were matched to their request-log row (0.11, read-only match). */
+  hits?: number
+  /** Handles of the `get` calls that were matched to their request-log row. */
+  handles_used?: number
+  /** Tool events the ring dropped (the oldest ones, to make room). */
+  dropped?: number
+  /** Protected events (Spoor calls, agent starts, turns...) refused at the hard cap: the history is incomplete. */
+  refused?: number
 }
 
 /**
@@ -949,11 +983,75 @@ export const liveSessions = pgTable(
     lastSeenAt: tstz().notNull().defaultNow(),
     endedAt: tstz(),
     endedTs: bigint({ mode: 'number' }),
+    /** 0.11: per-operation Spoor counts, errors, writes, tokens, dropped events (`LiveStats`). */
+    stats: jsonb().$type<LiveStats>().notNull().default({}),
+    /** 0.11: rows of this session in `live_events` (so the ring never counts them). */
+    eventsN: integer().notNull().default(0),
   },
   (t) => [
     unique('live_sessions_owner_key').on(t.projectId, t.owner, t.sessionKey),
     index('live_sessions_project_idx').on(t.projectId, t.lastSeenAt.desc()),
     check('live_sessions_state_check', inList('state', LIVE_STATES)),
+  ],
+)
+
+export const LIVE_EVENT_KINDS = [
+  'session_start',
+  'prompt',
+  'tool',
+  'tool_end',
+  'agent_start',
+  'agent_stop',
+  'waiting',
+  'turn_end',
+  'spoor',
+  'inject',
+  'session_end',
+] as const
+export type LiveEventKind = (typeof LIVE_EVENT_KINDS)[number]
+
+/**
+ * The event history of a live session (0.11, data-model.md section 4): a bounded ring owned by the session row,
+ * deleted with it (prune, `live.enabled` off, its project). Telemetry like the row: never exported, backed up or
+ * written to the request log. No prompt text (a `prompt` row is a turn marker), no tool output, no search query.
+ * `ts` is the event clock (capped at the server's), `id` the arrival order. `parent_agent_id` is only set on an
+ * `agent_start` whose spawn is known (`data.link`); null alone does not mean "the main agent".
+ */
+export const liveEvents = pgTable(
+  'live_events',
+  {
+    id: bigint({ mode: 'number' }).primaryKey().generatedAlwaysAsIdentity(),
+    sessionId: uuid()
+      .notNull()
+      .references(() => liveSessions.id, { onDelete: 'cascade' }),
+    /** Denormalised from the session, so the `live.enabled` delete and project counts need no join. */
+    projectId: uuid().notNull(),
+    ts: tstz().notNull(),
+    kind: text({ enum: LIVE_EVENT_KINDS }).notNull(),
+    /** null = the main agent. */
+    agentId: text(),
+    parentAgentId: text(),
+    toolUseId: text(),
+    promptId: text(),
+    name: text(),
+    target: text(),
+    model: text(),
+    modelSource: text({ enum: LIVE_MODEL_SOURCES }),
+    durationMs: integer(),
+    outcome: text({ enum: LIVE_OUTCOMES }),
+    data: jsonb().$type<Record<string, unknown>>().notNull().default({}),
+    /** Later, read-only matching of a Spoor call to its `request_log` row; nothing is written to that table. */
+    matchedRequestId: bigint({ mode: 'number' }),
+  },
+  (t) => [
+    index('live_events_session_idx').on(t.sessionId, t.id),
+    index('live_events_project_idx').on(t.projectId),
+    // one request-log row is claimed by one event; also the lookup of the claim check of the read-only match
+    uniqueIndex('live_events_matched_idx').on(t.matchedRequestId).where(sql`matched_request_id IS NOT NULL`),
+    check('live_events_kind_check', inList('kind', LIVE_EVENT_KINDS)),
+    // a NULL passes a CHECK, so the optional columns need no IS NULL branch
+    check('live_events_model_source_check', inList('model_source', LIVE_MODEL_SOURCES)),
+    check('live_events_outcome_check', inList('outcome', LIVE_OUTCOMES)),
   ],
 )
 
@@ -1257,6 +1355,7 @@ export const TABLES = {
   instanceSettings,
   exportTasks,
   liveSessions,
+  liveEvents,
   embeddingModelHealth,
   embeddingProviders,
   embeddingModels,

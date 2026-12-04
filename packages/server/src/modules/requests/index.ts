@@ -19,7 +19,7 @@ export {
   type RequestNote,
 } from './log.js'
 export { bearerRequestLog, bearerSubpath } from './middleware.js'
-export { RequestLogService, requestLogQuery, requestRowJson } from './service.js'
+export { RequestLogService, requestLogQuery, requestRowJson, requestStatsQuery } from './service.js'
 
 export function createRequestsModule(deps: ServerDeps) {
   const log = new RequestLog(deps.db, deps.logger)

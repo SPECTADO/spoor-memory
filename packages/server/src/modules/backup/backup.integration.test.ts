@@ -289,6 +289,11 @@ describe.skipIf(!pg.available)('bundles through the pg tools', () => {
     await createItem(db(), { projectId: acme.id, title: 'Postgres pooling', body: 'We use pgbouncer.' })
     await createItem(db(), { projectId: acme.id, space: 'docs', title: 'Intro', body: '# Intro\n\nHello.\n' })
     await createItem(db(), { projectId: shared.id, title: 'Shared fact', body: 'Shared.' })
+    // a live session with an event (0.9, 0.11): telemetry that is never in a dump
+    await db().execute(sql`
+      WITH s AS (
+        INSERT INTO live_sessions (project_id, owner, session_key) VALUES (${acme.id}, 'u:x', 's1') RETURNING id)
+      INSERT INTO live_events (session_id, project_id, ts, kind) SELECT id, ${acme.id}, now(), 'prompt' FROM s`)
     return { shared, acme }
   }
 
@@ -369,6 +374,9 @@ describe.skipIf(!pg.available)('bundles through the pg tools', () => {
     expect(text).toMatch(/CREATE TABLE public\.sessions /)
     expect(text).not.toMatch(/COPY public\.sessions /)
     expect(text).not.toMatch(/COPY public\.request_log /)
+    expect(text).toMatch(/CREATE TABLE public\.live_events /)
+    expect(text).not.toMatch(/COPY public\.live_sessions /)
+    expect(text).not.toMatch(/COPY public\.live_events /)
     expect(text).not.toMatch(/CREATE EXTENSION/)
 
     expect(await auditActions()).toEqual(['backup.create'])

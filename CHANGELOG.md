@@ -2,11 +2,11 @@
 
 All notable changes. Format after Keep a Changelog; versions follow semver.
 
-## [0.11.0] - unreleased
+## [0.11.0] - 2026-12-05
 
 One feature release (ADR-0077 (0.11 scope)): linked projects, with read access, search and digest across them,
-cross-project relations, proposals, suggested links from a scan, and an optional AI judge. Migrations 0017 to 0022 are
-one-way.
+cross-project relations, proposals, suggested links from a scan, and an optional AI judge; and the live session
+timeline with sub-agent models and Spoor call statistics. Migrations 0016 to 0022 are one-way.
 
 ### Upgrade notes
 
@@ -24,8 +24,12 @@ Full notes: operations.md §7, "Upgrading to 0.11". In short:
   `SPOOR_SECRETS_KEY`; Re-encrypt (key rotation) covers it.
 - **Rolling back to 0.10** means restoring the backup taken before the upgrade; a 0.10 image refuses to write to a 0.11
   database. `link_suggestions` and the scan cursors are derived data and are not in backups or exports.
-- **CLI.** Install the matching CLI (`npm i -g spoor-memory@0.11.0`) and run `spoor init` again to refresh the pinned hook
-  fallback.
+- **CLI and hooks.** Install the matching CLI (`npm i -g spoor-memory@0.11.0`) and run `spoor init` again in every
+  repository. It refreshes the pinned hook fallback and installs the hooks the live timeline needs (`SubagentStart`,
+  `PostToolUseFailure` and a `PostToolUse` group limited to the Agent tool and Spoor MCP tools). Until then a session
+  keeps its card as in 0.10 and its page says the timeline needs `spoor init`.
+- **Live history.** Migration 0016 adds `live_events`. It follows the rules of live sessions: pruned with the session,
+  deleted when `live.enabled` is switched off, not in backups or exports.
 
 ### Added
 
@@ -55,8 +59,19 @@ Full notes: operations.md §7, "Upgrading to 0.11". In short:
   or `refusal` stop as an invalid reply; the OpenAI-compatible client falls back to JSON mode only when the server's 400 is
   about `response_format` / `json_schema`.
 - `spoor status --remote` lists what the token can read through links.
-
-## [Unreleased]
+- **Live session timeline** (web-ui.md §8, api.md §7.4). Each live session has a page with one lane per agent, the calls
+  of each agent, connectors from an Agent call to the sub-agent it started, turn boundaries without prompt text, and
+  coarse lanes for workflow and background tasks, which Claude Code reports only at turn end. A spawn is connected only
+  when the match is exact or unique; otherwise the lane says "origin unknown". The history is a ring of 2000 events per
+  session that drops the oldest tool events first.
+- **Sub-agents show their model while they run**, on the cards and in the timeline, with its source: the agent's meta
+  file at start, the Agent tool's result, the requested alias, or inherited from the agent that started it.
+- **Spoor calls in the timeline and statistics.** A track of Spoor calls per agent, and per session: counts per
+  operation, errors, search hit rate, handles fetched after a search, writes, injected tokens split into digest, recall
+  and tool results, and call durations. The hook reports operation, outcome, duration and size only; hits and handles
+  come from a read-only match against the request log, and no session identity is written into that log.
+- **Spoor usage over 14 days** on the project's request log page: per operation, outcome, surface and day, and the share
+  of searches with a hit.
 
 ### Changed
 

@@ -1,3 +1,4 @@
+import { settingsJsonBlock } from '@spoor/shared'
 import { describe, expect, it } from 'vitest'
 import {
   lineDiff,
@@ -23,7 +24,7 @@ describe('mergeSettingsJson', () => {
     expect(once.permissions).toEqual({ allow: ['Bash(ls)', 'mcp__spoor'], deny: ['Read(.env)'] })
     const hooks = once.hooks as Record<string, unknown[]>
     expect(hooks.Notification).toEqual(existing.hooks.Notification)
-    expect(hooks.PostToolUse).toEqual([existing.hooks.PostToolUse[0], renderedSettings.hooks.PostToolUse[0]])
+    expect(hooks.PostToolUse).toEqual([existing.hooks.PostToolUse[0], ...renderedSettings.hooks.PostToolUse])
     expect(hooks.SessionStart).toEqual(renderedSettings.hooks.SessionStart)
     expect(mergeSettingsJson(once, renderedSettings)).toEqual(once)
   })
@@ -52,6 +53,48 @@ describe('mergeSettingsJson', () => {
     ])
     const again = mergeSettingsJson({ hooks: out }, renderedSettings).hooks as Record<string, unknown[]>
     expect(again).toEqual(out)
+  })
+})
+
+describe('mergeSettingsJson on a settings file from 0.10', () => {
+  const values = { server: 'https://spoor.example.com', slug: 'acme', version: '0.11.0' }
+  const REPORT = 'command -v spoor >/dev/null 2>&1 && exec spoor hook report || exit 0'
+  const report = { hooks: [{ type: 'command', async: true, timeout: 5, command: REPORT }] }
+  const mine = { matcher: 'Bash', hooks: [{ type: 'command', command: 'lint.sh' }] }
+  const old = () => ({
+    hooks: {
+      PostToolUse: [
+        mine,
+        {
+          matcher: 'Write|Edit',
+          hooks: [
+            {
+              type: 'command',
+              timeout: 10,
+              command: 'command -v spoor >/dev/null 2>&1 && exec spoor hook post-tool-use || exit 0',
+            },
+          ],
+        },
+      ],
+      PreToolUse: [report],
+      SubagentStop: [report],
+    },
+  })
+
+  it('adds the 0.11 groups, keeps the user hooks in place and is idempotent', () => {
+    const block = settingsJsonBlock(values)
+    const once = mergeSettingsJson(old(), block)
+    const hooks = once.hooks as Record<string, { matcher?: string }[]>
+    expect(hooks.PostToolUse?.[0]).toEqual(mine)
+    expect(hooks.PostToolUse?.map((g) => g.matcher)).toEqual([
+      'Bash',
+      'Write|Edit',
+      '^(?:Agent|mcp__(?:plugin_.*_)?spoor__.*)$',
+    ])
+    expect(hooks.PostToolUseFailure).toHaveLength(1)
+    expect(hooks.SubagentStart).toHaveLength(1)
+    expect(hooks.SubagentStop).toEqual([report])
+    expect(mergeSettingsJson(once, block)).toEqual(once)
   })
 })
 

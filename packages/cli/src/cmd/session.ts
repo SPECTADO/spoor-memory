@@ -60,7 +60,13 @@ import { mergeMcpJson, mergeSettingsJson } from '../settings-files.js'
 import { addPending, type Drafted, readState, type State, updateState } from '../state.js'
 import { padAdr } from '../writeback.js'
 import { contextQuery, latestLines } from './info.js'
-import { applyLiveHeader, reportInProcess } from './live.js'
+import {
+  applyLiveHeader,
+  liveSessionHeaders,
+  liveSessionId,
+  rememberServerVersion,
+  reportInProcess,
+} from './live.js'
 
 export const SESSION_START_DEADLINE_MS = 7000
 export const STOP_DEADLINE_MS = 6000
@@ -374,6 +380,7 @@ export async function sessionStart(ctx: Ctx, input: HookInput, deadline: Deadlin
     const client = clientFor(ctx, { breaker: 'check' })
     const r = await api<unknown>(client, 'GET', projectPath(ctx, `/api/context${contextQuery({ files })}`), {
       timeoutMs: deadline.cap(4000),
+      headers: liveSessionHeaders(input),
     })
     if (r.kind === 'ok') {
       answered = true
@@ -384,6 +391,8 @@ export async function sessionStart(ctx: Ctx, input: HookInput, deadline: Deadlin
       update = latestLines(r.headers?.get(SERVER_VERSION_HEADER), r.headers?.get(LATEST_VERSION_HEADER))
       // `live.enabled` of the project: off pauses the reporter for an hour, on ends a pause (older servers: no header)
       // (a pause that held this session's start back is over: send it now)
+      // and the server version, which tells the reporter processes whether the server takes wire v:2 (0.11)
+      rememberServerVersion(ctx, r.headers?.get(SERVER_VERSION_HEADER), liveSessionId(input))
       if (applyLiveHeader(ctx, r.headers?.get(LIVE_HEADER))) reportInProcess(ctx, 'session_start', input)
       if (update.length > 0 && !oncePerDay(ctx.root, 'update', ctx.rt.now())) update = []
       const text = typeof r.body === 'string' ? r.body : JSON.stringify(r.body)
@@ -451,7 +460,7 @@ export async function userPromptSubmit(ctx: Ctx, input: HookInput, deadline: Dea
     clientFor(ctx, { breaker: 'off', auto: true }),
     'GET',
     projectPath(ctx, `/api/recall?${params.toString()}`),
-    { timeoutMs: deadline.cap(2000) },
+    { timeoutMs: deadline.cap(2000), headers: liveSessionHeaders(input) },
   )
   if (r.kind !== 'ok' || typeof r.body !== 'string' || r.body.trim() === '') return ''
   const text = cutOutput(r.body.endsWith('\n') ? r.body : `${r.body}\n`, 2000)

@@ -71,6 +71,7 @@ import type {
   LinkTokensResponse,
   LinkWriteMode,
   LiveAllResponse,
+  LiveEventsResponse,
   LiveResponse,
   LoginBody,
   MemberJson,
@@ -106,6 +107,7 @@ import type {
   RelationKind,
   RequestFilters,
   RequestRowJson,
+  RequestStatsJson,
   RestoreBody,
   RestorePrepareResponse,
   RestoreStartedResponse,
@@ -193,6 +195,12 @@ export const deleteProject = (slug: string) =>
 export const getDashboard = (slug: string, o: Sig = {}) => api<DashboardJson>(`${P(slug)}/dashboard`, o)
 /** The live agent sessions of a project (api.md §7.4); never on `_shared`. */
 export const getLive = (slug: string, o: Sig = {}) => api<LiveResponse>(`${P(slug)}/live`, o)
+/** 0.11: the timeline of one live session; `after` is the last event id held (incremental polling). */
+export const getLiveEvents = (slug: string, sessionId: string, o: Sig & { after?: number | null } = {}) =>
+  api<LiveEventsResponse>(`${P(slug)}/live/${seg(sessionId)}/events`, {
+    ...(o.signal ? { signal: o.signal } : {}),
+    ...(o.after != null ? { query: { after: o.after } } : {}),
+  })
 /** The live agent sessions of every project the user may read them in, by slug; only projects with one. */
 export const getLiveAll = (o: Sig = {}) => api<LiveAllResponse>('/live', o)
 /** The skills a project sees: its own and the shared ones, with what makes each active there (ADR-0044). */
@@ -387,6 +395,8 @@ export const listInstanceAudit = (f: Omit<AuditFilters, 'item'> = {}, o: Sig = {
   api<Page<AuditRowJson>>('/audit', { query: { ...f }, ...o })
 export const listProjectRequests = (slug: string, f: RequestFilters = {}, o: Sig = {}) =>
   api<Page<RequestRowJson>>(`${P(slug)}/requests`, { query: { ...f }, ...o })
+export const getProjectRequestStats = (slug: string, o: Sig = {}) =>
+  api<RequestStatsJson>(`${P(slug)}/requests/stats`, o)
 export const getProjectJobs = (slug: string, o: Sig = {}) => api<ProjectJobsJson>(`${P(slug)}/jobs`, o)
 export const getInstanceJobs = (o: Sig = {}) => api<InstanceJobsJson>('/jobs', o)
 export const getInstanceStatus = (o: Sig = {}) => api<InstanceStatusJson>('/status', o)

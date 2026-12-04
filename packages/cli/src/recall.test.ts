@@ -43,6 +43,8 @@ describe('hook user-prompt-submit', () => {
     expect(q?.get('limit')).toBe('3')
     expect(q?.get('min_cos')).toBeNull()
     expect(q?.get('exclude')).toBeNull()
+    // the live session this call belongs to, so the server can count what it injected (0.11)
+    expect(recalls()[0]?.headers['spoor-session']).toBe('s1')
     await hook('user-prompt-submit', repo, { session_id: 's1', prompt: PROMPT })
     expect(recalls()[1]?.query.get('exclude')).toBe('m12,ADR-0007')
     // another session starts clean
@@ -155,10 +157,12 @@ describe('spoor init --recall', () => {
     expect(Object.keys(settings(repo).hooks).sort()).toEqual([
       'Notification',
       'PostToolUse',
+      'PostToolUseFailure',
       'PreToolUse',
       'SessionEnd',
       'SessionStart',
       'Stop',
+      'SubagentStart',
       'SubagentStop',
       'UserPromptSubmit',
     ])

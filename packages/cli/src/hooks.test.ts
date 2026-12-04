@@ -115,6 +115,8 @@ describe('hook session-start', () => {
         DIGEST,
     )
     const req = srv.requests.find((q) => q.path === '/p/acme/api/context')
+    // the digest names its live session (0.11), so the server can count the tokens it injected
+    expect(req?.headers['spoor-session']).toBe('abc123')
     // working-tree changes first, then the last commit's files (AGENTS.md, CLAUDE.md and the marker came with it)
     expect(req?.query.getAll('file')).toEqual([
       'src/a.ts',
@@ -408,6 +410,17 @@ describe('hook session-start: the CLI version check', () => {
     )
     srv.on('GET /p/acme/api/context', { text: DIGEST, headers: { 'Spoor-Server-Version': VERSION } })
     expect((await start(repo)).out).toBe(DIGEST)
+    // a file from 0.10 (no SubagentStart, no PostToolUseFailure, no Agent/Spoor PostToolUse group) is older again
+    const h = { ...(current.hooks as Record<string, unknown[]>) }
+    h.SubagentStart = undefined as never
+    h.PostToolUseFailure = undefined as never
+    h.PostToolUse = (h.PostToolUse as unknown[]).slice(0, 1)
+    writeFile(
+      repo,
+      '.claude/settings.json',
+      JSON.stringify({ hooks: JSON.parse(JSON.stringify(h)), permissions: current.permissions }),
+    )
+    expect((await start(repo)).out).toBe(`${line}\n${DIGEST}`)
   })
 
   it('passes on a newer release the server reports, once a day, and never for an older or unknown one', async () => {

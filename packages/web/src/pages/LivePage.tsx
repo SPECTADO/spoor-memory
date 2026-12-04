@@ -133,7 +133,7 @@ function Sessions({ slug, data, updatedAt }: { slug: string; data: LiveResponse;
         ) : (
           <ul aria-labelledby="live-running-h" className="space-y-3">
             {running.map((s) => (
-              <SessionCard key={s.id} s={s} now={now} />
+              <SessionCard key={s.id} s={s} now={now} slug={slug} />
             ))}
           </ul>
         )}
@@ -144,7 +144,7 @@ function Sessions({ slug, data, updatedAt }: { slug: string; data: LiveResponse;
             Last finished
           </h2>
           <ul aria-labelledby="live-finished-h" className="space-y-3">
-            <SessionCard s={newest} now={now} />
+            <SessionCard s={newest} now={now} slug={slug} />
           </ul>
           {earlier.length > 0 && (
             <>
@@ -166,7 +166,7 @@ function Sessions({ slug, data, updatedAt }: { slug: string; data: LiveResponse;
                 hidden={!showEarlier}
                 className="mt-3 space-y-3"
               >
-                {showEarlier && earlier.map((s) => <SessionCard key={s.id} s={s} now={now} />)}
+                {showEarlier && earlier.map((s) => <SessionCard key={s.id} s={s} now={now} slug={slug} />)}
               </ul>
             </>
           )}

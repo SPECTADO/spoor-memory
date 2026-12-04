@@ -483,14 +483,16 @@ describe('DoD 2: admin sets up a project and a user; the user logs in from the r
       hooks: Record<string, unknown[]>
     }
     expect(settings.permissions.allow).toContain('mcp__spoor')
-    // all but PostToolUse, SessionStart and Stop run the live-session reporter (cli-and-hooks.md 5.5)
+    // all but SessionStart and Stop (and the Write|Edit group of PostToolUse) run the live-session reporter (cli-and-hooks.md 5.5)
     expect(Object.keys(settings.hooks).sort()).toEqual([
       'Notification',
       'PostToolUse',
+      'PostToolUseFailure',
       'PreToolUse',
       'SessionEnd',
       'SessionStart',
       'Stop',
+      'SubagentStart',
       'SubagentStop',
       'UserPromptSubmit',
     ])

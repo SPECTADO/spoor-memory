@@ -28,6 +28,7 @@ const session = (over: Partial<LiveSessionJson> = {}): LiveSessionJson => ({
   skills_spoor: 0,
   skills_other: 0,
   skill_names: [],
+  spoor_line: null,
   started_at: ago(720),
   last_seen_at: ago(4),
   ended_at: null,
@@ -107,6 +108,34 @@ describe('LiveAllPage', () => {
     // finished sessions are left to the project's own page
     expect(beta.queryByRole('heading', { level: 3, name: 'Dee' })).not.toBeInTheDocument()
     expect(screen.getByText('3 sessions in 2 projects · 2 working')).toHaveAttribute('role', 'status')
+  })
+
+  it('shows the 0.11 line, subagent models and the detail link under each project', async () => {
+    const agent = {
+      id: 'a1',
+      type: 'Explore',
+      tool: null,
+      target: null,
+      at: ago(3),
+      model: 'claude-haiku-4-5',
+      model_source: 'resolved' as const,
+    }
+    setup([
+      200,
+      answer([
+        'beta',
+        'Beta',
+        [session({ id: 'x1', agents: [agent], spoor_line: { search: 1, get: 2, writes: 0, tokens: 900 } })],
+      ]),
+    ])
+    renderApp('/live')
+    const beta = within(await group('Beta'))
+    expect(beta.getByText('search 1 · get 2 · writes 0 · ~900 tok injected')).toBeInTheDocument()
+    expect(beta.getByText(/Explore/).closest('li')).toHaveTextContent('Explore · claude-haiku-4-5')
+    expect(beta.getByRole('link', { name: /Session details/ })).toHaveAttribute(
+      'href',
+      '/projects/beta/live/x1',
+    )
   })
 
   it('says when no project has a live session', async () => {

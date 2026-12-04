@@ -5,7 +5,7 @@
  * cli-and-hooks.md 5.5.
  */
 import type { ServerDeps } from '../../lib/deps.js'
-import { liveBearerRoutes, liveRoutes } from './routes.js'
+import { liveAttribution, liveBearerRoutes, liveRoutes } from './routes.js'
 import { LiveService, type LiveServiceOptions } from './service.js'
 
 export { RateWindow } from './limiter.js'
@@ -20,6 +20,8 @@ export function createLiveModule(deps: ServerDeps, opts: LiveServiceOptions = {}
     routes: liveRoutes(deps, service),
     /** After `bearerApiGuards` on `/p/:slug/api`. */
     bearerRoutes: liveBearerRoutes(service),
+    /** After the request log on `/p/:slug/api`: the `Spoor-Session` header of the hook's own REST calls. */
+    attribution: liveAttribution(service),
   }
 }
 

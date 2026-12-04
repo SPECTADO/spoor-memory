@@ -69,6 +69,15 @@ export const reportHookGroup = () => ({
   hooks: [{ type: 'command', async: true, timeout: 5, command: spoorHookCommand('report', 'exit 0') }],
 })
 
+/**
+ * 0.11: the PostToolUse and PostToolUseFailure reporter entry. The matcher limits it to the `Agent` tool and the Spoor
+ * MCP tools (also the plugin form `mcp__plugin_<plugin>_spoor__*`), so every other tool call starts no extra process.
+ * Claude Code reads a matcher with any character outside `[A-Za-z0-9_- ,|]` as an unanchored JavaScript regex
+ * (docs/research/claude-code-harness.md), so it is anchored here: `^Agent$` and not every tool whose name contains it.
+ */
+export const REPORT_TOOL_MATCHER = '^(?:Agent|mcp__(?:plugin_.*_)?spoor__.*)$'
+export const reportToolEndHookGroup = () => ({ matcher: REPORT_TOOL_MATCHER, ...reportHookGroup() })
+
 /** The SessionEnd reporter entry: not `async`, because a `-p` session kills async hooks when it tears down. */
 export const reportEndHookGroup = () => ({
   hooks: [{ type: 'command', timeout: 3, command: spoorHookCommand('report', 'exit 0') }],
@@ -78,7 +87,10 @@ export const reportEndHookGroup = () => ({
 export const REPORT_HOOK_EVENTS = [
   'UserPromptSubmit',
   'PreToolUse',
+  'SubagentStart',
   'SubagentStop',
+  'PostToolUse',
+  'PostToolUseFailure',
   'Notification',
   'SessionEnd',
 ] as const
@@ -108,10 +120,15 @@ export function settingsJsonBlock(v: InstallBlockValues, opts: { recall?: boolea
           matcher: 'Write|Edit',
           hooks: [{ type: 'command', timeout: 10, command: spoorHookCommand('post-tool-use', 'exit 0') }],
         },
+        // 0.11: the end of an Agent call or Spoor call, for the live timeline (async, matcher-limited)
+        reportToolEndHookGroup(),
       ],
+      PostToolUseFailure: [reportToolEndHookGroup()],
       Stop: [{ hooks: [{ type: 'command', timeout: 15, command: spoorHookCommand('stop', 'exit 0') }] }],
       UserPromptSubmit: [reportHookGroup(), ...(opts.recall ? [recallHookGroup()] : [])],
       PreToolUse: [reportHookGroup()],
+      // 0.11: a sub-agent started (its type and id; the model comes from the Agent call's result or its transcript)
+      SubagentStart: [reportHookGroup()],
       SubagentStop: [reportHookGroup()],
       // a permission dialog or the idle prompt: the session waits for the user, which no other hook says
       Notification: [reportHookGroup()],

@@ -4,6 +4,8 @@
  * docs/design/web-ui.md §3 implemented once in `invalidateItemScope` and friends. Components never call
  * `queryClient.invalidateQueries` themselves.
  */
+
+import { isLiveStatus } from '@spoor/shared'
 import {
   type InfiniteData,
   keepPreviousData,
@@ -15,6 +17,7 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query'
+import { foldEvents, type LiveEventsState } from '../lib/liveTimeline'
 import { ApiError } from './client'
 import * as E from './endpoints'
 import { qk } from './keys'
@@ -411,6 +414,54 @@ export const useLive = (slug: string, enabled = true) =>
     refetchInterval: LIVE_REFRESH_MS,
     refetchIntervalInBackground: false,
   })
+
+/** Every this many reads of a live timeline the whole history is read again (see `useLiveEvents`). */
+export const LIVE_FULL_EVERY = 6
+/** Pages one poll follows while the server says more events wait (500 events each). */
+const LIVE_PAGES_MAX = 20
+
+/**
+ * The timeline of one live session (0.11). Polls every 5 s while the session runs and stops once it has ended
+ * or was lost. A poll asks only for events after the last id held (`after`), and follows `truncated` at once.
+ * The cursor never returns an event that changed after it was read (a Spoor call matched to the request log
+ * later, a spawn link made later), so every `LIVE_FULL_EVERY`th read, and the one that sees the session end, reads
+ * the whole history again and replaces what is held. The session part (agents, links, counters) is always new.
+ */
+export const useLiveEvents = (slug: string, sessionId: string, enabled = true) => {
+  const qc = useQueryClient()
+  const key = qk.liveEvents(slug, sessionId)
+  return useQuery<LiveEventsState>({
+    queryKey: key,
+    enabled,
+    staleTime: 0,
+    structuralSharing: false,
+    refetchInterval: (q) => {
+      const s = q.state.data?.session
+      return q.state.data?.enabled && s && isLiveStatus(s.status) ? LIVE_REFRESH_MS : false
+    },
+    refetchIntervalInBackground: false,
+    queryFn: async ({ signal }): Promise<LiveEventsState> => {
+      const prev = qc.getQueryData<LiveEventsState>(key)
+      const read = async (from: LiveEventsState | undefined): Promise<LiveEventsState> => {
+        let state = from
+        let r = await E.getLiveEvents(slug, sessionId, { after: state?.next_after ?? null, signal })
+        state = foldEvents(state, r)
+        for (let i = 1; r.truncated && i < LIVE_PAGES_MAX; i++) {
+          r = await E.getLiveEvents(slug, sessionId, { after: r.next_after, signal })
+          state = foldEvents(state, r)
+        }
+        return state
+      }
+      const polls = (prev?.polls ?? 0) + 1
+      const full = prev === undefined || polls % LIVE_FULL_EVERY === 0
+      let state = await read(full ? undefined : prev)
+      const wasLive = prev?.session ? isLiveStatus(prev.session.status) : false
+      if (!full && wasLive && state.session && !isLiveStatus(state.session.status))
+        state = await read(undefined)
+      return { ...state, polls }
+    },
+  })
+}
 
 /** The live agent sessions of every project the user may read them in (`/live`), polled like `useLive`. */
 export const useLiveAll = () =>
@@ -1031,6 +1082,14 @@ export const useProjectRequests = (slug: string, filters: Omit<RequestFilters, '
       E.listProjectRequests(slug, { ...filters, cursor: pageParam }, { signal }),
     initialPageParam: undefined as Cursor,
     getNextPageParam: nextCursor,
+  })
+
+/** The request log's statistics of a project (admins): 14 days of the log, refetched every 60 s. */
+export const useProjectRequestStats = (slug: string) =>
+  useQuery({
+    queryKey: qk.requestStats(slug),
+    queryFn: ({ signal }) => E.getProjectRequestStats(slug, { signal }),
+    refetchInterval: 60_000,
   })
 
 /** Polls every 5 s while a re-embed runs (`embedding.target` set), web-ui.md §3. */

@@ -62,6 +62,16 @@ describe('install.json (cli-and-hooks.md 7.1, 7.2, 7.4)', () => {
                 },
               ],
             },
+            {
+              matcher: '^(?:Agent|mcp__(?:plugin_.*_)?spoor__.*)$',
+              hooks: [{ type: 'command', async: true, timeout: 5, command: REPORT }],
+            },
+          ],
+          PostToolUseFailure: [
+            {
+              matcher: '^(?:Agent|mcp__(?:plugin_.*_)?spoor__.*)$',
+              hooks: [{ type: 'command', async: true, timeout: 5, command: REPORT }],
+            },
           ],
           Stop: [
             {
@@ -77,6 +87,7 @@ describe('install.json (cli-and-hooks.md 7.1, 7.2, 7.4)', () => {
           // the live-session reporter (cli-and-hooks.md 5.5): async, except at the end of a session
           UserPromptSubmit: [{ hooks: [{ type: 'command', async: true, timeout: 5, command: REPORT }] }],
           PreToolUse: [{ hooks: [{ type: 'command', async: true, timeout: 5, command: REPORT }] }],
+          SubagentStart: [{ hooks: [{ type: 'command', async: true, timeout: 5, command: REPORT }] }],
           SubagentStop: [{ hooks: [{ type: 'command', async: true, timeout: 5, command: REPORT }] }],
           Notification: [{ hooks: [{ type: 'command', async: true, timeout: 5, command: REPORT }] }],
           SessionEnd: [{ hooks: [{ type: 'command', timeout: 3, command: REPORT }] }],

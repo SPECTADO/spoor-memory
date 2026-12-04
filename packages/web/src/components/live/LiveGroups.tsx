@@ -63,7 +63,7 @@ function ProjectGroup({ p, now, level }: { p: LiveAllProject; now: number; level
       </div>
       <ul aria-labelledby={headingId} className="space-y-3">
         {running.map((s) => (
-          <SessionCard key={s.id} s={s} now={now} level={level === 2 ? 3 : 4} />
+          <SessionCard key={s.id} s={s} now={now} level={level === 2 ? 3 : 4} slug={p.slug} />
         ))}
       </ul>
     </section>

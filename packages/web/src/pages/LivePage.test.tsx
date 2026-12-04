@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { describe, expect, it } from 'vitest'
 import { qk } from '../api/keys'
 import type { LiveResponse, LiveSessionJson } from '../api/types'
+import { compactTokens, spoorLineText } from '../components/live/SessionCard'
 import { projectFixture } from '../test/browseFixtures'
 import { apiError, meFixture, mockApi, type Reply, renderApp } from '../test/utils'
 import { liveSummary } from './LivePage'
@@ -30,6 +31,7 @@ const session = (over: Partial<LiveSessionJson> = {}): LiveSessionJson => ({
   skills_spoor: 2,
   skills_other: 1,
   skill_names: ['spoor:K3', 'spoor:review', 'simplify'],
+  spoor_line: null,
   started_at: ago(720),
   last_seen_at: ago(4),
   ended_at: null,
@@ -68,7 +70,15 @@ const card = async (name: string) =>
 
 describe('liveSummary', () => {
   it('counts the subagents of live sessions only and uses singular forms', () => {
-    const agent = { id: 'a', type: 'Explore', tool: null, target: null, at: NOW }
+    const agent = {
+      id: 'a',
+      type: 'Explore',
+      tool: null,
+      target: null,
+      at: NOW,
+      model: null,
+      model_source: null,
+    }
     expect(
       liveSummary(answer([session({ agents: [agent] }), ended({ agents: [agent, { ...agent, id: 'b' }] })])),
     ).toBe('1 session · 1 working · 1 subagent')
@@ -112,8 +122,16 @@ describe('LivePage', () => {
 
   it('lists the subagents of a session with what each does', async () => {
     const agents = [
-      { id: 'a1', type: 'Explore', tool: 'Grep', target: 'liveStatus', at: ago(5) },
-      { id: 'a2', type: null, tool: null, target: null, at: ago(9) },
+      {
+        id: 'a1',
+        type: 'Explore',
+        tool: 'Grep',
+        target: 'liveStatus',
+        at: ago(5),
+        model: null,
+        model_source: null,
+      },
+      { id: 'a2', type: null, tool: null, target: null, at: ago(9), model: null, model_source: null },
     ]
     setup([200, answer([session({ agents, tool: null })])])
     renderApp('/projects/acme/live')
@@ -123,6 +141,98 @@ describe('LivePage', () => {
     expect(rows[1]).toHaveTextContent('subagent: started')
     expect(c.getByText('Now:').parentElement).toHaveTextContent('Now: waiting for its subagents')
     expect(screen.getByText('1 session · 1 working · 2 subagents')).toBeInTheDocument()
+  })
+
+  describe('0.11 card: subagent models, the Spoor line, the detail link', () => {
+    const agent = (id: string, over: Partial<LiveSessionJson['agents'][number]> = {}) => ({
+      id,
+      type: 'Explore',
+      tool: null,
+      target: null,
+      at: ago(5),
+      model: null,
+      model_source: null,
+      ...over,
+    })
+    const line = { search: 4, get: 7, writes: 2, tokens: 3140 }
+
+    it('formats the Spoor line compactly', () => {
+      expect(spoorLineText(line)).toBe('search 4 · get 7 · writes 2 · ~3.1k tok injected')
+      expect(spoorLineText({ ...line, tokens: 850 })).toBe('search 4 · get 7 · writes 2 · ~850 tok injected')
+      expect(compactTokens(0)).toBe('0')
+      expect(compactTokens(12_000)).toBe('12k')
+    })
+
+    it('shows type and model per subagent, degrading: as reported, inherited (muted, approximate), unknown', async () => {
+      const agents = [
+        agent('a1', { model: 'claude-haiku-4-5', model_source: 'resolved' }),
+        agent('a2', { type: 'Plan', model: 'claude-opus-4-8', model_source: 'inherited' }),
+        agent('a3', { type: 'general-purpose' }),
+        agent('a4', { type: 'Review', model: 'claude-sonnet-4-6', model_source: 'transcript' }),
+      ]
+      setup([200, answer([session({ agents, spoor_line: line })])])
+      renderApp('/projects/acme/live')
+      const c = within(await card('Ann'))
+      const rows = within(c.getByRole('list', { name: 'Subagents' })).getAllByRole('listitem')
+      expect(rows[0]).toHaveTextContent('Explore · claude-haiku-4-5: started')
+      expect(rows[1]).toHaveTextContent('Plan · ≈ claude-opus-4-8')
+      expect(rows[1]).toHaveTextContent('inherited from the session, approximate')
+      expect(
+        within(rows[1] as HTMLElement)
+          .getByText('claude-opus-4-8', { exact: false })
+          .closest('span'),
+      ).toHaveClass('text-muted')
+      expect(rows[2]).toHaveTextContent('general-purpose · model not reported: started')
+      expect(rows[3]).toHaveTextContent('Review · claude-sonnet-4-6')
+    })
+
+    it('uses the session model for an inherited subagent that carries none', async () => {
+      const agents = [agent('a1', { model: null, model_source: 'inherited' })]
+      setup([200, answer([session({ agents, spoor_line: line })])])
+      renderApp('/projects/acme/live')
+      const rows = within(await card('Ann')).getAllByRole('listitem')
+      expect(rows.some((r) => r.textContent?.includes('Explore · ≈ claude-opus-4-8'))).toBe(true)
+    })
+
+    it('shows the Spoor line and a link to the session detail route', async () => {
+      setup([200, answer([session({ id: 'sess-1', spoor_line: line })])])
+      renderApp('/projects/acme/live')
+      const c = within(await card('Ann'))
+      expect(c.getByText('search 4 · get 7 · writes 2 · ~3.1k tok injected')).toBeInTheDocument()
+      expect(c.getByRole('link', { name: /Session details/ })).toHaveAttribute(
+        'href',
+        '/projects/acme/live/sess-1',
+      )
+    })
+
+    it('the detail route opens the session page (not a placeholder)', async () => {
+      mockApi({
+        'GET /api/v1/me': [
+          200,
+          meFixture({}, [{ project: { id: 'p-acme', slug: 'acme', name: 'Acme' }, role: 'viewer' }]),
+        ],
+        'GET /api/v1/projects/acme': [200, projectFixture('acme', 'viewer')],
+        'GET /api/v1/projects/acme/live/sess-1/events': apiError(404, 'not_found'),
+      })
+      renderApp('/projects/acme/live/sess-1')
+      expect(await screen.findByRole('heading', { level: 1, name: 'Session not found' })).toBeInTheDocument()
+    })
+
+    it("a session of an older init keeps today's card: no model text, no Spoor line", async () => {
+      const agents = [agent('a1', { tool: 'Grep', target: 'x' })]
+      setup([200, answer([session({ agents, spoor_line: null })])])
+      renderApp('/projects/acme/live')
+      const c = within(await card('Ann'))
+      expect(c.getByRole('list', { name: 'Subagents' })).not.toHaveTextContent('model')
+      expect(c.queryByText(/tok injected/)).not.toBeInTheDocument()
+    })
+
+    it('an MCP-only card has neither the line nor a detail link', async () => {
+      setup([200, answer([session({ kind: 'mcp', id: 'mcp:t:c', user: { id: 'u', name: 'Mia' } })])])
+      renderApp('/projects/acme/live')
+      const c = within(await card('Mia'))
+      expect(c.queryByRole('link', { name: /Session details/ })).not.toBeInTheDocument()
+    })
   })
 
   it('says what is known for idle, quiet, undetailed and unknown-model sessions', async () => {

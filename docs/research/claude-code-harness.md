@@ -171,6 +171,86 @@ pastes "Follow https://HOST/p/<slug>/install.md" into Claude; Claude uses the We
 - Alternative: `claude -p` / shell `curl URL | claude` not needed; or ship the install as `npx spoor-memory init`.
   Permission rules reference: https://code.claude.com/docs/en/permissions
 
+## 9. Timeline hook inputs (v0.11 live timeline) [TESTED 2.1.336]
+Captured 2026-12-04 with Claude Code 2.1.336 (`claude -p --model haiku`, four short runs; hooks for PreToolUse,
+PostToolUse, PostToolUseFailure, SubagentStart, SubagentStop, Stop, SessionStart and UserPromptSubmit appending their
+raw stdin to a log; a project `.mcp.json` with a tiny local stdio server). Fixtures, scrubbed: `liveHookInputs` in
+`packages/cli/src/testing/hook-inputs.ts`: `liveHookInputs` (hook inputs, including the no-model Agent Post,
+the task-notification UserPromptSubmit and second Stop, the workflow SubagentStop and MCP calls inside a sub-agent),
+`subagentTranscriptLines` (the `agent-<id>.jsonl` shape: only assistant lines carry `message.model` and
+`requestedModel`) and `subagentMeta` (the `agent-<id>.meta.json` shapes: `parentAgentId`, `spawnDepth`, `toolUseId`,
+`model` alias or full id with `modelNotNamed`). Fields edited on purpose are marked `Edited:` in the fixture (the
+combined `stopWithBackgroundTasks` merges entries of three captured Stops, each of which had one entry). Verdicts the
+live timeline is built on:
+
+- **PostToolUse `duration_ms`: CONFIRMED.** Present on every PostToolUse (Bash 2105, Agent 1435, MCP 5, Workflow 4,
+  ToolSearch 0-1) and on PostToolUseFailure (784). Integer milliseconds. The bare key `duration` does not exist.
+  For a background launch (Agent, Bash, Workflow) it is the time to LAUNCH (12, 964, 4), not the run.
+- **`tool_use_id`: CONFIRMED.** On Pre, Post and PostToolUseFailure of every tool, equal between the pair
+  (`toolu_...`). The Agent PreToolUse id is also the `toolUseId` of the sub-agent's `agent-<id>.meta.json`.
+- **PostToolUseFailure: CONFIRMED.** `error` (string, `Exit code 1\n<stderr>`), `is_interrupt`, `duration_ms`,
+  `tool_input`, `tool_use_id`; no `tool_response`.
+- **Agent `tool_name`: CONFIRMED** `Agent` (not `Task`). **`tool_input` keys:** `description`, `prompt`, then only the
+  keys the model sent: `subagent_type` (sent on 2 of the 5 calls captured; absent otherwise), `model` (alias as sent, e.g. `sonnet`; ABSENT
+  when the call named none), `run_in_background` (boolean; sent on 4 of 5, absent on the nested call). Treat all three as optional.
+- **Agent `tool_response` (PostToolUse): CONFIRMED.** Foreground: `status: 'completed'`, `agentId`, `agentType`,
+  `prompt`, `content` (text blocks), `resolvedModel` (the FULL model id the agent ran on, e.g. `claude-sonnet-5-5`,
+  also when no model was named: the parent's, `claude-haiku-5-5`), `totalDurationMs`, `totalTokens`,
+  `totalToolUseCount`, `usage`, `canContinueAgent`, and sometimes `toolsUsed`, `toolStats`. Background (async launch
+  marker): `isAsync: true`, `status: 'async_launched'`, `agentId`, `description`, `resolvedModel`, `outputFile`,
+  `canReadOutputFile`, `canContinueAgent`; no `content`, no usage. The key is `resolvedModel` (camelCase).
+- **`agent_id` / `agent_type` on hooks inside a sub-agent: CONFIRMED.** Every PreToolUse, PostToolUse,
+  PostToolUseFailure and SubagentStop inside an agent carries them; `agent_type` is `general-purpose` for the
+  built-in, `workflow-subagent` for agents of a workflow. They are ABSENT on main-session events. No parent agent
+  id and no parent session id is on any hook input: **parent linkage is ABSENT** on the hooks. It is derivable: the
+  PreToolUse of an Agent call made INSIDE a sub-agent carries that sub-agent's `agent_id`, and the next
+  SubagentStart is the child (CONFIRMED for one nested call; parallel spawns would need `tool_use_id` matching with
+  the meta file below). The transcript side has it: `subagents/agent-<id>.meta.json` holds `parentAgentId`,
+  `spawnDepth`, `toolUseId`, `agentType`, `description`, `model` (alias as named, or the full id with
+  `modelNotNamed: true`), `requestShape` (`foreground` or `background`).
+- **Nested sub-agents: CONFIRMED in `-p`** (depth 2, `spawnDepth: 2`, `parentAgentId` in the meta file). Nested
+  transcripts are flat in the same `subagents/` directory.
+- **SubagentStart fields: CONFIRMED** common fields (`session_id`, `transcript_path` of the PARENT session, `cwd`,
+  `prompt_id`) plus `agent_id`, `agent_type`. NO `model`, no `description`, no `tool_use_id`, no `permission_mode`,
+  no `effort`. SubagentStop adds `permission_mode`, `effort`, `stop_hook_active`, `agent_transcript_path`,
+  `last_assistant_message`, `background_tasks`, `session_crons`.
+- **Order of SubagentStart vs PreToolUse Agent: CONFIRMED** PreToolUse(Agent) first, then SubagentStart; a foreground
+  call then runs SubagentStop BEFORE PostToolUse(Agent). A background call runs PostToolUse(Agent, async) right after
+  SubagentStart, the agent's own events continue afterwards, and its SubagentStop comes late (after the turn's Stop
+  when the model ended its turn first). So SubagentStart cannot be tied to its Agent call by order alone when calls
+  run in parallel: use the meta file's `toolUseId`, or `resolvedModel`/`agentId` of the PostToolUse.
+- **`agent_transcript_path` content: CONFIRMED.** JSONL, one object per line, `agentId` and `sessionId` on every
+  line. `assistant` lines carry `message.model` (full id, e.g. `claude-sonnet-5-5`) and `requestedModel`; `user`,
+  `attachment`, `api-request*`, `data-flow-records` lines do not. The explicit model (`sonnet`) appeared as
+  `claude-sonnet-5-5` and an unnamed one as the parent's model. The file is complete when SubagentStop fires; for
+  a workflow agent the path is `.../subagents/workflows/<runId>/agent-<id>.jsonl`.
+- **MCP tool payloads: CONFIRMED.** `tool_name` is `mcp__<server>__<tool>` (`mcp__cap__ping`). Pre and Post carry
+  `mcp_server: { name, source }` (`source: 'project'`). `tool_response` is the bare content array
+  (`[{ type: 'text', text: 'pong' }]`), not an object. In a sub-agent the same, plus `agent_id`/`agent_type`.
+  Note: MCP tools are deferred, so the model first calls `ToolSearch` (a normal Pre/Post pair, `tool_response`
+  `{ matches, query, total_deferred_tools }`).
+  **Gate note: no `mcp__spoor__*` call was captured.** The brief's capture gate asked for one; the runs used the
+  local stdio server `cap` instead, and the PostToolUse inside a sub-agent (`postToolUseInSubagent`) is assembled from
+  two runs (marked `Edited:`). Taken as equivalent because Claude Code builds an MCP hook input the same way for every
+  server (`tool_name` = `mcp__<server>__<tool>`, the content array as `tool_response`), and the reporter reads only
+  the tool name (the Spoor operation) and the text length of that array (the size); it never reads `mcp_server` or a
+  Spoor-specific key. Not verified: the HTTP transport Spoor uses (`cap` is stdio) and the plugin name form
+  `mcp__plugin_<plugin>_spoor__*`. A real `mcp__spoor__spoor_search` pair, ideally from inside a sub-agent, should be
+  captured before the 0.11 release and added to `liveHookInputs`.
+- **`background_tasks` on Stop / SubagentStop: CONFIRMED** (running entries only; empty once all finished). Entries:
+  `{ id, type, status: 'running', description }` plus `agent_type` (type `subagent`), `command` (type `shell`, for a
+  background Bash) or `name` (type `workflow`). `id` equals the agent id, the Bash `backgroundTaskId` or the
+  Workflow `taskId`. A Stop with running tasks is followed by a `UserPromptSubmit` whose `prompt` is a
+  `<task-notification>` and then a second Stop when the task finishes: the turn is not over at the first Stop.
+- **Workflow / background task: CONFIRMED in `-p`** (Workflow tool, launched with `async_launched`, `taskType`
+  `local_workflow`, `taskId`, `runId`). Its agents fire SubagentStart/Stop with `agent_type: 'workflow-subagent'`
+  and their hooks carry `agent_id`; nothing links them to the workflow on the hook input (only the transcript path
+  `.../workflows/<runId>/` and the Stop's `background_tasks` do).
+- **Not in any hook: NOT CAPTURED / ABSENT.** A model on SessionStart (absent, as in 2.1.332), the sub-agent model on
+  SubagentStart (ABSENT), a per-agent duration on SubagentStop (ABSENT; use Start/Stop times), the model of a
+  tool call (ABSENT). Not captured: resumed sub-agents (SubagentStart on resume), agent teams/teammates,
+  an agent defined by frontmatter with its own `model`, `CLAUDE_CODE_SUBAGENT_MODEL`.
+
 ## Gotchas summary
 1. settings.local.json is gitignored only through the GLOBAL excludes on the creating machine; add it to repo .gitignore.
 2. `${SPOOR_TOKEN}` resolves from settings env (tested via --mcp-config); also visible to hooks. Verify plain
