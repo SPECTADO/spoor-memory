@@ -41,7 +41,12 @@ export interface Caller {
    * the cookie routes set it; MCP, the CLI and the mirror never do, so every human-only write is denied
    * to them by default.
    */
-  rights?: { item: boolean; library: boolean }
+  rights?: {
+    item: boolean
+    library: boolean
+    /** `edge.remove_incoming`: an admin of the project may remove a foreign relation pointing into it (0.11). */
+    incoming?: boolean
+  }
 }
 
 export interface Actor extends EdgeActor {
@@ -129,7 +134,16 @@ export function libraryGuardError(err: unknown, space?: Space): unknown {
     })
   }
   if (code === 'SPL02') return readOnlySpace(space === 'skills' ? 'skills' : 'library')
+  if (code === 'SPL05') return crossProjectKind()
   return err
+}
+
+/** The kinds that never leave a project (migration 0018, SPL05): 400 `wrong_space`. */
+export function crossProjectKind(kind?: string): ApiError {
+  return new ApiError('wrong_space', {
+    message: `${kind ?? 'This kind of link'} stays inside one project; only refines, supports and depends_on cross into a linked project.`,
+    hint: 'Use refines, supports or depends_on to point at an item of a linked project.',
+  })
 }
 
 export function invalid(path: string, message: string, extra: ErrorExtra = {}): ApiError {

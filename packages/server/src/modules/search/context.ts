@@ -4,8 +4,9 @@
  * builder in digest.ts. Nothing here bumps
  * `last_used_at` (cleanup-and-jobs.md section 3).
  */
-import { estimateTokens, normalizeFiles, scoreAnchors } from '@spoor/shared'
+import { estimateTokens, formatLinkedHandle, normalizeFiles, scoreAnchors } from '@spoor/shared'
 import { type SQL, sql } from 'drizzle-orm'
+import type { LinkedProject } from '../../lib/auth-context.js'
 import type { ServerDeps } from '../../lib/deps.js'
 import type { Space } from '../../ports.js'
 import { type ActiveSkill, activeSkills, itemHandle } from '../items/index.js'
@@ -15,6 +16,7 @@ import {
   type DigestCandidate,
   type DigestInput,
   type DigestResult,
+  type LinkedDigestEntry,
   orderLibrary,
 } from './digest.js'
 import type { SearchService } from './service.js'
@@ -55,6 +57,11 @@ export interface ContextParams {
   query?: string | null
   files?: readonly string[]
   includeShared?: boolean
+  /**
+   * The providers the caller may read (`AuthContext.linked`; bearer calls only). Absent or empty: no Linked projects
+   * section and no foreign item in the digest.
+   */
+  linked?: LinkedProject[]
 }
 
 /**
@@ -62,6 +69,8 @@ export interface ContextParams {
  * `live.enabled` (whether the CLI's live-session reporter should send at all).
  */
 export interface ContextResult extends DigestResult {
+  /** The linked providers whose items made it into the digest, with their handles (the provider's request-log row). */
+  providers: { projectId: string; handles: string[] }[]
   memoryExclusive: boolean
   liveEnabled: boolean
 }
@@ -86,6 +95,14 @@ type Row = {
 const COLUMNS = sql.raw(`i.id, i.project_id, i.space, i.number, i.adr_number, i.title, i.type, i.status,
   i.provenance, i.confidence, i.decided_on::text AS decided_on, i.expires_at, i.anchors, i.last_verified_at`)
 
+/**
+ * At most a third of tier 4 may be foreign: with `own` own hits that is `own / 2` foreign ones (at least one, so a
+ * lone strong match is not shut out; intended), the best first.
+ */
+export function foreignAllowance(own: number): number {
+  return Math.max(1, Math.floor(own / 2))
+}
+
 export class ContextService {
   constructor(
     private readonly deps: ServerDeps,
@@ -97,6 +114,23 @@ export class ContextService {
       sql`SELECT ${COLUMNS} FROM items i WHERE ${where} AND ${DIGEST_ELIGIBLE} ORDER BY ${order} LIMIT ${limit}`,
     )
     return res.rows
+  }
+
+  /** Slug, title and live item count of each linked provider, in the order of `linked`. */
+  async #linkedEntries(linked: readonly LinkedProject[]): Promise<LinkedDigestEntry[]> {
+    if (linked.length === 0) return []
+    const res = await this.deps.db.execute<{ id: string; name: string; n: number }>(sql`
+      SELECT p.id, p.name,
+             (SELECT count(*)::int FROM items i
+              WHERE i.project_id = p.id AND i.space IN ('memories', 'decisions', 'docs')
+                AND i.lifecycle = 'active' AND i.status NOT IN ('superseded', 'deprecated')
+                AND (i.expires_at IS NULL OR i.expires_at > now())) AS n
+      FROM projects p WHERE p.id IN ${inList(linked.map((l) => l.projectId))} AND p.kind = 'project'`)
+    const byId = new Map(res.rows.map((r) => [r.id, r]))
+    return linked.flatMap((l) => {
+      const row = byId.get(l.projectId)
+      return row ? [{ slug: l.slug, title: row.name, items: Number(row.n), writeMode: l.writeMode }] : []
+    })
   }
 
   /** Build the digest for a project; `est(text) <= budget` always. */
@@ -132,6 +166,9 @@ export class ContextService {
       expiresAt: r.expires_at === null ? null : new Date(r.expires_at),
       anchor: anchor ?? null,
     })
+
+    // the Linked projects section: the providers of the caller's active links, with their live item counts
+    const linkedEntries = await this.#linkedEntries(params.linked ?? [])
 
     // 0. library (project + shared): own pages first, then number; own pages matching `files` move to the front
     const libraryRows = await this.#rows(
@@ -203,6 +240,7 @@ export class ContextService {
     }
     // 4. relevant: hybrid search restricted to eligible items (project + shared, every space)
     let relevant: DigestCandidate[] = []
+    const foreignHandles = new Map<string, string[]>()
     if (query) {
       const res = await this.search.search({
         projectId: project.id,
@@ -211,11 +249,31 @@ export class ContextService {
         includeShared: shared !== undefined,
         includeInactive: false,
         digestEligible: true,
+        // the same rules as search: a floor per foreign model, none for a scope behind an unacknowledged egress
+        linked: params.linked,
+        // only human-reviewed foreign hits are fetched, so planted agent items take no foreign slot
+        linkedHumanOnly: true,
       })
-      relevant = res.hits.map((h) => ({
+      // a foreign hit enters only when a human wrote or reviewed it; library and skills never reach search
+      const own = res.hits.filter((h) => h.linkedSlug === null)
+      const foreign = res.hits
+        .filter((h) => h.linkedSlug !== null && h.provenance === 'human')
+        .slice(0, foreignAllowance(own.length))
+      const keep = new Set([...own, ...foreign])
+      const kept = res.hits.filter((h) => keep.has(h))
+      for (const h of foreign) {
+        const got = foreignHandles.get(h.projectId) ?? []
+        got.push(formatLinkedHandle(h.linkedSlug as string, itemHandle(h, false)))
+        foreignHandles.set(h.projectId, got)
+      }
+      relevant = kept.map((h) => ({
         id: h.id,
-        handle: itemHandle(h, h.shared),
+        handle:
+          h.linkedSlug === null
+            ? itemHandle(h, h.shared)
+            : formatLinkedHandle(h.linkedSlug, itemHandle(h, false)),
         agent: h.provenance === 'agent',
+        foreign: h.linkedSlug !== null,
         space: h.space,
         type: h.type,
         status: h.status,
@@ -241,11 +299,31 @@ export class ContextService {
       4: relevant,
       5: verified.map((r) => toCandidate(r)),
     }
-    const result = buildDigest({ slug: project.slug, budget, decisionWindowDays: days, query, tiers })
+    const result = buildDigest({
+      slug: project.slug,
+      budget,
+      decisionWindowDays: days,
+      query,
+      tiers,
+      linked: linkedEntries,
+    })
     if (estimateTokens(result.text) > budget) {
       // cannot happen (buildDigest guarantees it); logged loudly if it ever does
       this.deps.logger.error({ budget }, 'digest exceeded its budget')
     }
-    return { ...result, memoryExclusive: settings.memory.exclusive, liveEnabled: settings.live.enabled }
+    // only foreign items that were printed count as read in the provider
+    const printed = new Set(result.items)
+    const providers = [...foreignHandles].flatMap(([projectId, hs]) => {
+      const handles = hs.filter((h) => printed.has(h))
+      return handles.length > 0
+        ? [{ projectId, handles: handles.map((h) => h.slice(h.indexOf(':') + 1)) }]
+        : []
+    })
+    return {
+      ...result,
+      providers,
+      memoryExclusive: settings.memory.exclusive,
+      liveEnabled: settings.live.enabled,
+    }
   }
 }

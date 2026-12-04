@@ -82,7 +82,7 @@ secret value) and exits 1.
 | `SPOOR_BACKUP_DIR` | compose: `/var/lib/spoor/backups` (named volume `spoor-backups`) | the backup directory (ADR-0038): `backups/<id>/` bundles, `exports/` (Markdown zips, safety archives), `.tmp/`. Unset = backups unavailable; the app still runs. A bind mount must be writable by uid 1000 (the image's `node` user). Scheduled backups stay off until an instance admin enables them on `/admin/backups` |
 | `SPOOR_PG_BIN_DIR` | `/usr/lib/postgresql/17/bin` in the image | pg_dump, pg_restore and psql (major 17); unset = PATH. Tools older than the database server make backups unavailable |
 | `SPOOR_UPDATER_SECRET` | unset | switches one-click update on (section 7): the secret the app shows the updater, at least 32 characters (`openssl rand -hex 32`); a shorter one is a configuration error. Compose gives the same value to both services. Unset: the app never calls an updater |
-| `SPOOR_SECRETS_KEY` | unset | encrypts the embedding-provider API keys instance admins store in the database (ADR-0067). At least 32 random bytes as base64, base64url or hex (`openssl rand -base64 32`); a passphrase or a shorter value is a configuration error. Unset: provider keys come from env only. See "Secrets key" below |
+| `SPOOR_SECRETS_KEY` | unset | encrypts the embedding-provider API keys and the AI judge's API key (0.11) that instance admins store in the database (ADR-0067). At least 32 random bytes as base64, base64url or hex (`openssl rand -base64 32`); a passphrase or a shorter value is a configuration error. Unset: provider keys come from env only. See "Secrets key" below |
 | `SPOOR_SECRETS_KEY_PREVIOUS` | unset | the key before the last rotation, still read until "Re-encrypt"; needs `SPOOR_SECRETS_KEY` and must differ from it. See "Secrets key" below |
 | `SPOOR_UPDATER_URL` | `http://updater:8765` | where the updater listens (http or https); the default is the compose service on the internal `updater` network. Not passed through by the repository's compose file |
 | `SPOOR_WEB_DIR`, `SPOOR_MIGRATIONS_DIR` | set by the image | only for runs outside the image |
@@ -118,6 +118,13 @@ Spoor 0.10 lets instance admins store embedding-provider API keys in the databas
 encrypted with AES-256-GCM under `SPOOR_SECRETS_KEY` and bound to the provider and the host they are sent to
 (auth-and-security.md §16). You need the key only to store keys in the database: Ollama, keyless OpenAI-compatible
 servers and keys set in env work without it.
+
+Since 0.11 the same key also seals the API key of the AI judge (Admin, AI judge; project-links.md section 11). It is stored in
+`judge_providers`, bound to that row and the host it is sent to, set in the web UI only (there is no env variable for it), and
+rotated with the others: **Re-encrypt** on Admin, Embedding re-encrypts the judge key as well. Without `SPOOR_SECRETS_KEY` the
+judge works only with a provider that needs no key (Ollama, a keyless OpenAI-compatible server). The AI judge is off until an
+admin enables a provider AND a project switches it on; it sends item text of such projects to the provider you configure
+(auth-and-security.md §18), so a hosted provider means that text leaves your network.
 
 **Setup.**
 
@@ -297,7 +304,7 @@ over (the environment may differ from the backup's). Model health, probe results
 `secrets_key_id` with the live keys and warns: when the backup used the previous key, press **Re-encrypt** on Admin, Embedding
 after the restore; when it used a key this instance does not have, either enter the keys again on Admin, Embedding, or set that
 key as `SPOOR_SECRETS_KEY_PREVIOUS` (and restart) before or after the restore. An instance without any `SPOOR_SECRETS_KEY`
-sets that key as `SPOOR_SECRETS_KEY` instead (startup refuses `SPOOR_SECRETS_KEY_PREVIOUS` alone). Until then the affected providers show
+sets that key as `SPOOR_SECRETS_KEY` instead (startup refuses `SPOOR_SECRETS_KEY_PREVIOUS` alone). The AI judge's key follows the same rules: unreadable after a restore it shows "cannot be decrypted" on Admin, AI judge, the judge stays off, and entering the key again fixes it. Until then the affected providers show
 `secret_unavailable`: their projects search full-text only and new chunks wait as pending. The same holds for a dump restored by hand or on
 another instance.
 
@@ -327,6 +334,29 @@ the server after `spoor init` is rerun and the changed `.claude/settings.json` i
 releases: after the upgrade, every session start whose CLI differs from the server says so in the digest and names both commands,
 and once the CLI matches, every session start in a repo whose committed `.claude/settings.json` or `.mcp.json` is from an older
 `spoor init` asks for `spoor init` again.
+
+**Upgrading to 0.11 (linked projects, proposals, link suggestions, the AI judge; ADR-0077 (0.11 scope)).** Back up first, as
+always (the one-click update makes a `pre-update` backup itself). Nothing else is required, but check one thing before you start.
+
+- *Reserved slugs.* `shared`, `s` and `adr` are now handle prefixes of linked projects (`shared:m1`, `s:d3`, `adr:...`) and cannot
+  be project slugs. Migration 0017 **stops with an error that names the projects** when one of them holds such a slug; rename it
+  in SQL first (`UPDATE projects SET slug = ... WHERE slug = 's'`) and re-point its tokens and the `.spoor` configs of its
+  repositories (`spoor init` again), then restart. Slugs are immutable in the API, which is why the migration does not rename for you.
+- *Migrations 0017 to 0022* add `project_links`, `project_link_tokens`, the cross-project edge column and its scope trigger, `proposals`
+  (with `item_revisions.origin`), the link's embedding-egress provider, `link_suggestions` and `link_scan_cursors` (derived data, not
+  in backups) and `judge_providers` and `judge_usage` (in backups; the sealed judge key needs the same `SPOOR_SECRETS_KEY`). They are
+  one-way: going back to 0.10 means restoring the backup, and a 0.10 image on a 0.11 database refuses to write.
+- *Nothing links until people ask.* No project has a link after the upgrade; every setting defaults off or to the old behaviour. The
+  `link-scan` job (every 15 minutes) does nothing without an active link, and `link-judge` does nothing without a judge provider.
+- *New project settings* `links.scan.enabled` (default on) and `links.scan.judge` (default off), changed by a project admin.
+  Saving an AI judge provider of another kind or host switches `links.scan.judge` off in every project (audited in each).
+- *New instance setting* `judge` (`max_calls_per_day` 200, `max_input_chars` 1500, `top_k_per_item` 3, `min_cos` 0.7), edited on Admin,
+  AI judge; there is no env variable. **The judge is off until an instance admin configures a provider AND a project switches it on**;
+  then item text of those projects is sent to the provider you chose (a hosted provider means outside your network). The call budget
+  is a hard daily cap for the instance. A key for it is stored only with `SPOOR_SECRETS_KEY` set.
+- *Outbound traffic.* Linked reads and the link scan make no outbound request. Searching across projects that use different
+  embedding providers sends the query text to the provider's embedding service only after the consumer's admin acknowledged
+  that provider on the link.
 
 **Upgrading to 0.10 (embedding providers, queue fix, all-projects live dashboard; ADR-0074).** Back up first, as always; nothing
 else is required (embedding-providers.md §14).
@@ -836,6 +866,10 @@ responses (`request_id`) and in the UI's error panels, so a user report maps to 
 
 | symptom | likely cause and fix |
 |---|---|
+| a link request or a search into a linked project answers `not_found` | the link is not active, the user is not a member of the provider (user tokens read a provider only while their user is a member of it), or a service token was not approved on the link by the provider's admin; the answer is the same for an unknown project on purpose |
+| Links panel says the scan skips a link ("different models") | the two projects use different embedding models, so their vectors cannot be compared; the scan does nothing for that link until both follow the same model |
+| Admin, AI judge shows an error excerpt and `link-judge` waits | the last provider call failed (auth, a wrong model name, unreachable); the job backs off for 30 minutes after a failure and resumes after a call succeeds; use **Test** on the page. A reply the model made that is not a valid verdict is not an error: it counts as a call and stores no verdict |
+| the judge used up its calls early | every HTTP request that carries item text is one call, an invalid reply and a JSON-mode retry of an OpenAI-compatible server included; raise `max_calls_per_day` on Admin, AI judge or lower `top_k_per_item` |
 | `docker compose up` stops with "set POSTGRES_PASSWORD" | a required `.env` value is empty |
 | app exits at once, log says `invalid configuration` | read the listed variables; common: admin password under 12 characters, `SPOOR_EMBEDDING_DEFAULT=openai` without a key, both `X` and `X_FILE` set |
 | app exits: extension `vector` missing | external Postgres without pgvector, or `DATABASE_MIGRATE_URL` unset and the extensions not created by hand |

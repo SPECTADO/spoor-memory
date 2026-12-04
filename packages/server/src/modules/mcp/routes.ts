@@ -225,8 +225,12 @@ export function mcpRoutes(deps: ServerDeps, { store, services, extend }: McpRout
     extra: { ...extra },
   })
 
-  const buildServer = async (scope: McpServerScope, exclusive: boolean): Promise<McpServer> => {
-    const mcp = buildMcpServer(services, scope.role, exclusive)
+  const buildServer = async (
+    scope: McpServerScope,
+    exclusive: boolean,
+    linked: boolean,
+  ): Promise<McpServer> => {
+    const mcp = buildMcpServer(services, scope.role, exclusive, linked)
     await extend?.(mcp, scope)
     return mcp
   }
@@ -240,6 +244,7 @@ export function mcpRoutes(deps: ServerDeps, { store, services, extend }: McpRout
       return buildServer(
         { era: 'modern', projectId: x.projectId, sharedProjectId: x.sharedProjectId, role: x.role },
         x.memoryExclusive,
+        x.linked.length > 0,
       )
     },
     {
@@ -335,6 +340,7 @@ export function mcpRoutes(deps: ServerDeps, { store, services, extend }: McpRout
     const mcp = await buildServer(
       { era: 'legacy', projectId: auth.project.id, sharedProjectId: sharedId, role: auth.role },
       await memoryExclusive(deps, auth.project.id),
+      (auth.linked?.length ?? 0) > 0,
     )
     let session: McpSession | undefined
     const transport = new WebStandardStreamableHTTPServerTransport({

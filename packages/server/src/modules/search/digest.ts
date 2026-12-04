@@ -16,6 +16,8 @@ export const TIER_SHARE = {
   pinned: 0.3,
   decisions: 0.25,
   reserve: 0.35,
+  /** The Linked projects section: taken from the reserve, not from the tiers' shares (project-links.md section 5c). */
+  linked: 0.08,
 } as const
 
 /** 0 library, `skills`, 1 pinned, 2 decisions, 3 anchored, 4 relevant, 5 recently verified. */
@@ -43,12 +45,26 @@ export interface DigestCandidate {
   expiresAt: Date | null
   /** Tiers 0 and 3: the first matched anchor (tier 0: own-project library pages only). */
   anchor?: string | null
+  /** A hit of a linked provider (`<slug>:` handle): printed only while the Linked projects section is. */
+  foreign?: boolean
+}
+
+/** One line of the `## Linked projects` section: a provider this token may read. */
+export interface LinkedDigestEntry {
+  slug: string
+  title: string
+  /** Live items of the provider's memories, decisions and docs. */
+  items: number
+  /** `propose`: writes become proposals a human of the provider accepts. */
+  writeMode: 'none' | 'propose'
 }
 
 export interface DigestInput {
   slug: string
   budget: number
   decisionWindowDays: number
+  /** The providers of the caller's active links; absent or empty: no section. */
+  linked?: readonly LinkedDigestEntry[]
   /** Tier 4 header text; `null` when no query was given. */
   query: string | null
   /**
@@ -210,6 +226,48 @@ export function sectionHeader(
   }
 }
 
+/** The section header: read-only, the id form and `project=`, with the first project as the example. */
+export function linkedHeader(first: string): string {
+  return `## Linked projects (read-only; ids ${first}:m42; search with project="${first}")`
+}
+
+export function linkedLine(e: LinkedDigestEntry): string {
+  const mode = e.writeMode === 'propose' ? `writes become proposals a ${e.slug} human accepts` : 'read only'
+  return `- ${e.slug} · ${truncateTitle(e.title, 60)} · ${e.items} item${e.items === 1 ? '' : 's'} · ${mode}`
+}
+
+const linkedRollUp = (n: number) => `+${n} more linked projects: spoor_search project="<slug>"`
+
+/**
+ * The Linked projects section (project-links.md section 5c): its lines and what they cost. It gets about 8 % of
+ * `avail`, at least its header and first line (never more than a quarter of `avail`: a tiny budget drops it
+ * rather than starve the tiers). Lines that do not fit become one roll-up line.
+ */
+export function linkedSection(entries: readonly LinkedDigestEntry[], avail: number): string[] {
+  const first = entries[0]
+  if (!first) return []
+  const header = linkedHeader(first.slug)
+  const lines = entries.map(linkedLine)
+  const fixed = lineCost(header)
+  const need = fixed + lineCost(lines[0] as string) + (entries.length > 1 ? lineCost(linkedRollUp(99)) : 0)
+  const cap = Math.min(Math.max(Math.floor(avail * TIER_SHARE.linked), need), Math.floor(avail * 0.25))
+  if (need > cap) return []
+  const out = [header]
+  let used = fixed
+  let placed = 0
+  for (const l of lines) {
+    const rest = entries.length - placed - 1
+    // keep room for the roll-up line while lines remain
+    const reserve = rest > 0 ? lineCost(linkedRollUp(99)) : 0
+    if (used + lineCost(l) + reserve > cap) break
+    out.push(l)
+    used += lineCost(l)
+    placed++
+  }
+  if (placed < entries.length) out.push(linkedRollUp(entries.length - placed))
+  return out
+}
+
 export function rollUpLine(tier: TierId, n: number, days: number): string {
   switch (tier) {
     case 0:
@@ -292,12 +350,29 @@ export function buildDigest(input: DigestInput): DigestResult {
   // what the Skills section took: off the top, so the shares of the tiers after it are of what is left
   let skillsUsed = 0
   const handles: string[] = []
+  // the Linked projects section comes first and is paid from the reserve: it counts against `avail` but not
+  // against the shares of tiers 0 to 2 (tierCap is given `used` without it)
+  let linkedUsed = 0
+  if (avail > 0) {
+    const section = linkedSection(input.linked ?? [], avail)
+    for (const l of section) {
+      body.push(l)
+      linkedUsed += lineCost(l)
+    }
+    used = linkedUsed
+  }
 
+  // every line of a foreign item must sit under the read-only notice: a dropped section takes them with it
+  const linkedShown = linkedUsed > 0 || (input.linked ?? []).length === 0
+  const tierItems = (t: TierId): readonly DigestCandidate[] => {
+    const all = input.tiers[t] ?? []
+    return linkedShown ? all : all.filter((c) => !c.foreign)
+  }
   if (avail > 0) {
     const hasCandidates = {} as Record<TierId, boolean>
-    for (const t of tiers) hasCandidates[t] = (input.tiers[t] ?? []).length > 0
+    for (const t of tiers) hasCandidates[t] = tierItems(t).length > 0
     for (const tier of tiers) {
-      const candidates = (input.tiers[tier] ?? []).filter((c) => !seen.has(c.id))
+      const candidates = tierItems(tier).filter((c) => !seen.has(c.id))
       if (candidates.length === 0) continue
       const header = sectionHeader(tier, input)
       const sectionCost = lineCost(header) + lineCost(rollUpLine(tier, 999, days))
@@ -312,7 +387,7 @@ export function buildDigest(input: DigestInput): DigestResult {
         tier === 0 && hasCandidates.skills
           ? avail - Math.floor(avail * TIER_SHARE.skills)
           : avail - skillsUsed
-      const cap = tierCap(tier, shareBase, used - skillsUsed, hasCandidates, minimum)
+      const cap = tierCap(tier, shareBase, used - skillsUsed - linkedUsed, hasCandidates, minimum)
       let open = false
       let tierUsed = 0
       const tierDropped: string[] = []

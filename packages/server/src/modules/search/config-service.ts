@@ -59,6 +59,7 @@ import {
 } from '../../lib/secrets.js'
 import type { EmbeddingProvider } from '../../ports.js'
 import type { UserContext } from '../auth/index.js'
+import { rekeyJudgeSecret } from '../judge/service.js'
 import { lockAssignable, modelByTagFresh } from './assignable.js'
 import { ensureHnswIndex } from './hnsw.js'
 import { syncEmbeddingTargets } from './jobs.js'
@@ -716,12 +717,14 @@ export class EmbeddingConfigService {
           return u.rows.length > 0
         },
       })
+      // the AI judge's key is sealed with the same key and rotates with it (project-links.md section 11)
+      const judgeRekeyed = await rekeyJudgeSecret(tx, this.#opts.secrets)
       await writeAudit(tx, webActor(ctx), {
         action: 'embedding.secrets_rekeyed',
-        summary: `${ctx.user.email} re-encrypted ${result.rekeyed} embedding provider key(s)`,
-        data: { count: result.rekeyed },
+        summary: `${ctx.user.email} re-encrypted ${result.rekeyed} embedding provider key(s)${judgeRekeyed ? ' and the AI judge key' : ''}`,
+        data: { count: result.rekeyed, ...(judgeRekeyed ? { judge: judgeRekeyed } : {}) },
       })
-      return result
+      return { rekeyed: result.rekeyed + judgeRekeyed }
     })
   }
 

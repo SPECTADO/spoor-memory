@@ -12,7 +12,7 @@ import {
   DEFAULT_PASSWORD,
 } from '../../../test/factories.js'
 import { json, loginAs, testApp } from '../../../test/http.js'
-import { auditLog, projects, tokens, users } from '../../db/schema.js'
+import { auditLog, projectLinks, projects, tokens, users } from '../../db/schema.js'
 import { sha256 } from '../../lib/crypto.js'
 import { VERSION } from '../../version.js'
 
@@ -209,6 +209,35 @@ describe('bearer middleware on /p/:slug/api', () => {
       await bearer(app, '/p/acme/api/whoami', t.secret),
     )
     expect(again.token.expires_at).toBe(exp.toISOString())
+  })
+
+  it('whoami lists the linked providers the token reads now, with the write mode, and nothing otherwise', async () => {
+    const { app, p, ed } = await setup()
+    const billing = await createProject(db(), { slug: 'billing' })
+    const ledger = await createProject(db(), { slug: 'ledger' })
+    await addMember(db(), billing.id, ed.id, 'viewer') // a member of billing, not of ledger
+    await db()
+      .insert(projectLinks)
+      .values([
+        {
+          consumerId: p.id,
+          providerId: billing.id,
+          status: 'active',
+          writeMode: 'propose',
+          approvedAt: new Date(),
+        },
+        { consumerId: p.id, providerId: ledger.id, status: 'active', approvedAt: new Date() },
+      ])
+    const t = await createToken(db(), { projectId: p.id, userId: ed.id })
+    const who = await json<{ linked?: unknown }>(await bearer(app, '/p/acme/api/whoami', t.secret))
+    expect(who.linked).toEqual([{ slug: 'billing', write_mode: 'propose' }])
+    // a token below editor cannot file proposals: its write mode reads none
+    const ro = await createToken(db(), { projectId: p.id, userId: ed.id, role: 'viewer' })
+    const roWho = await json<{ linked?: unknown }>(await bearer(app, '/p/acme/api/whoami', ro.secret))
+    expect(roWho.linked).toEqual([{ slug: 'billing', write_mode: 'none' }])
+    await db().update(projectLinks).set({ status: 'revoked' }).where(eq(projectLinks.providerId, billing.id))
+    const after = await json<{ linked?: unknown }>(await bearer(app, '/p/acme/api/whoami', t.secret))
+    expect(after).not.toHaveProperty('linked')
   })
 
   it('effective role: membership capped by the token role; service tokens keep their fixed role', async () => {

@@ -4,7 +4,7 @@
  * Each transition and its audit rows (`actor_label='system'`, `via='system'`) are ONE statement, so they
  * cannot diverge, and every UPDATE is predicate-guarded, so re-running after a crash only touches rows that
  * still match. Time is the transaction's `now()`. Then the Ollama pull retention (finished `ollama_pulls` rows
- * older than 30 days, ADR-0070) and the chunk consistency sweep of the search module.
+ * older than 30 days, ADR-0070), the pending proposals older than 30 days (0.11) and the chunk consistency sweep of the search module.
  *
  * The TypeScript twins of the predicates are in lifecycle.ts; keep both in step.
  */
@@ -14,6 +14,7 @@ import type { Db, Tx } from '../../lib/db.js'
 import { withTx } from '../../lib/db.js'
 import { loggableError } from '../../lib/errors.js'
 import { resolveSettings } from '../projects/index.js'
+import { expireStale } from '../proposals/expire.js'
 import type { CleanupSettings } from './lifecycle.js'
 import type { SearchJobs } from './search-jobs.js'
 import { jobErrorMessage } from './store.js'
@@ -133,6 +134,7 @@ export async function runCleanup(ctx: JobContext, search: Pick<SearchJobs, 'chun
     rechunked: 0,
     failed_projects: 0,
     pulls_deleted: 0,
+    proposals_expired: 0,
   }
   for (const project of list) {
     throwIfAborted(ctx.signal)
@@ -156,6 +158,8 @@ export async function runCleanup(ctx: JobContext, search: Pick<SearchJobs, 'chun
     DELETE FROM ollama_pulls
     WHERE status IN ('done', 'failed') AND coalesce(finished_at, created_at) < now() - interval '30 days'`)
   stats.pulls_deleted = pulls.rowCount ?? 0
+  // proposals nobody decided in 30 days (0.11): expired, history kept, one audit row each in the target
+  stats.proposals_expired = await withTx(ctx.db, (tx) => expireStale(tx))
   const sweep = await search.chunkSweep(ctx)
   stats.rechunked = sweep.rechunked
   if (sweep.rechunked > 0) {

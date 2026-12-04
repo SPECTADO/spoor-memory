@@ -21,6 +21,7 @@ export {
   PushAdmission,
   pushFlags,
 } from './admission.js'
+export { CROSS_PROJECT_KINDS, type TypedKind } from './links.js'
 export { type CanonicalInput, canonicalFrontmatter } from './markdown.js'
 export { type PushError, type PushResult, PushService } from './push.js'
 export {
@@ -35,6 +36,7 @@ export {
   handleOf,
   type ItemJson,
   type ItemSummaryJson,
+  isForeign,
   type LoadedItem,
   loadedColumns,
   loadItems,

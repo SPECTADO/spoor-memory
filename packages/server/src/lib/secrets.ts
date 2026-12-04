@@ -64,6 +64,8 @@ export interface SecretBinding {
   kind: string
   /** `scheme://host:port` of the effective base URL ({@link secretOrigin}), or the fixed API origin of the kind. */
   origin: string
+  /** The table of the row, in the AAD. Default `embedding_providers`; the AI judge binds `judge_providers`. */
+  table?: 'embedding_providers' | 'judge_providers'
 }
 
 /**
@@ -78,7 +80,7 @@ export function secretOrigin(url: string): string {
 
 function aad(kid: string, b: SecretBinding): Buffer {
   return Buffer.from(
-    `${VERSION}.${kid}|spoor:embedding_providers:${b.providerId}:${b.kind}:${b.origin}:secret`,
+    `${VERSION}.${kid}|spoor:${b.table ?? 'embedding_providers'}:${b.providerId}:${b.kind}:${b.origin}:secret`,
     'utf8',
   )
 }

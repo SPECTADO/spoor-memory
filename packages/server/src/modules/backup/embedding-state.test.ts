@@ -25,6 +25,17 @@ describe('dump exclusions', () => {
   })
 })
 
+describe('link scan exclusions (0.11)', () => {
+  it('leaves out the data of the derived suggestions and cursors; a restore lets the scan find them again', () => {
+    for (const t of ['link_suggestions', 'link_scan_cursors']) {
+      expect(DUMP_EXCLUDED_TABLE_DATA).toContain(t)
+      expect(DUMP_ARGS).toContain(`--exclude-table-data=public.${t}`)
+    }
+    // the links themselves are configuration and stay in the dump
+    expect(DUMP_EXCLUDED_TABLE_DATA).not.toContain('project_links')
+  })
+})
+
 describe('secretsKeyWarning', () => {
   it('is silent when the backup used the current key or named none', () => {
     expect(secretsKeyWarning('kidAAAAAAAA', keys('kidAAAAAAAA'))).toBeNull()

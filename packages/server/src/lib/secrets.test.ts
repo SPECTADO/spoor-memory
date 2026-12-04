@@ -86,6 +86,22 @@ describe('createSecrets', () => {
     }
   })
 
+  it('a judge ciphertext is bound to its table: it does not open as an embedding provider secret, nor the reverse', () => {
+    const s = createSecrets({ current: KEY_A })
+    const judge: SecretBinding = {
+      providerId: 'default',
+      kind: 'ollama',
+      origin: 'http://gpu:11434',
+      table: 'judge_providers',
+    }
+    const sealed = s.seal(judge, 'judge-key-text')
+    expect(s.open(judge, sealed)).toBe('judge-key-text')
+    expect(s.open({ ...judge, table: undefined }, sealed)).toBeInstanceOf(SecretUnavailable)
+    expect(s.open({ ...judge, table: 'embedding_providers' }, sealed)).toBeInstanceOf(SecretUnavailable)
+    const emb = s.seal({ ...judge, table: undefined }, 'emb')
+    expect(s.open(judge, emb)).toBeInstanceOf(SecretUnavailable)
+  })
+
   it('a wrong key is secret_unavailable (unknown kid)', () => {
     const sealed = createSecrets({ current: KEY_A }).seal(binding, 'k')
     const r = createSecrets({ current: KEY_B }).open(binding, sealed)

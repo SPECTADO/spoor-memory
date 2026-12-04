@@ -24,6 +24,14 @@ export interface WhoamiResponse {
   token: { id: string; name: string; kind: string; prefix: string; role: string; expires_at?: string | null }
   user: { label: string }
   server: { version: string }
+  /** Linked providers this token reads (0.11); absent when none. */
+  linked?: { slug: string; write_mode: string }[]
+}
+
+/** `billing (proposals), design-system (read-only)`: what an agent here can read through links, and what it may propose. */
+export function linkedLine(linked: WhoamiResponse['linked']): string | null {
+  if (!linked || linked.length === 0) return null
+  return linked.map((l) => `${l.slug} (${l.write_mode === 'propose' ? 'proposals' : 'read-only'})`).join(', ')
 }
 
 /**
@@ -156,6 +164,9 @@ export async function cmdStatus(ctx: Ctx, o: { remote?: boolean }): Promise<numb
         const exp =
           typeof e === 'string' ? `expires ${e.slice(0, 10)}` : e === null ? 'no expiry' : 'expiry unknown'
         out.push('', `remote   ${whoamiLine(r.body)} · ${exp}`)
+        // projects this token reads through links; a `proposals` link files proposals a human there accepts
+        const linkedText = linkedLine(r.body.linked)
+        if (linkedText) out.push(`linked   ${linkedText}`)
         if (
           isReleaseVersion(VERSION) &&
           isReleaseVersion(r.body.server.version) &&

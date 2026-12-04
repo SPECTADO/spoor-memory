@@ -14,11 +14,13 @@
  *   (k = 60), project and shared merged by score; shared skills that are not active in the project
  *   (ADR-0044) are left out unless inactive items are asked for.
  */
-import { type EmbeddingDefaultsRow, spaces } from '@spoor/shared'
-import { eq, type SQL, sql } from 'drizzle-orm'
-import { chunks as chunksTable } from '../../db/schema.js'
+import { type EmbeddingDefaultsRow, recallMinCos, spaces } from '@spoor/shared'
+import { and, eq, inArray, type SQL, sql } from 'drizzle-orm'
+import { chunks as chunksTable, projectLinks } from '../../db/schema.js'
+import type { LinkedProject } from '../../lib/auth-context.js'
 import type { DbOrTx, Tx } from '../../lib/db.js'
 import type { ServerDeps } from '../../lib/deps.js'
+import { ApiError } from '../../lib/errors.js'
 import type {
   ChunkSource,
   DedupeCandidate,
@@ -39,7 +41,7 @@ import { toProviderError } from './embed-queue.js'
 import { EmbeddingHealth } from './health.js'
 import { LocalE5Provider } from './providers/local.js'
 import { dimsOfTag, fallbackCount, withTimeout } from './providers/util.js'
-import { buildTsQuery, makeSnippet, mergeScopes, normalizeQuery, queryTokens } from './query.js'
+import { buildTsQuery, makeSnippet, mergeCapped, normalizeQuery, queryTokens } from './query.js'
 import { relatedCandidates } from './related.js'
 import {
   DIGEST_ELIGIBLE,
@@ -59,6 +61,15 @@ export const BRANCH_LIMIT = 50
 export const NOTE_VECTOR_UNAVAILABLE = 'vector search unavailable'
 export const NOTE_REEMBEDDING = 'vector search unavailable (re-embedding)'
 export const SPACES_ALL: Space[] = [...spaces]
+/** Spaces of a linked project that search reaches: its library pages and skills are read by handle only. */
+export const LINKED_SEARCH_SPACES: Space[] = ['memories', 'decisions', 'docs']
+/**
+ * The cosine floor of a linked scope whose model has no measured recall floor (docs/design/project-links.md
+ * section 5b): high on purpose, so only a strong match crosses a link.
+ */
+export const LINKED_FALLBACK_MIN_COS = 0.8
+/** `project` value that narrows search to the project's own items (and `_shared`). */
+export const PROJECT_OWN = 'own'
 
 // ---- token counters ---------------------------------------------------------------------------------
 
@@ -128,6 +139,15 @@ export interface SearchParams {
    * tag (`null`: keep none). A hit found by full text alone has no cosine and is dropped.
    */
   minCos?: (modelTag: string) => number | null
+  /**
+   * The linked providers the caller may read (`AuthContext.linked`). Absent or empty: no linked scope. Each is
+   * searched under its own embedding model, with a cosine floor, at most a third of `limit` hits in all.
+   */
+  linked?: LinkedProject[]
+  /** Linked scopes return human-provenance items only (the digest; a foreign agent item never enters it). */
+  linkedHumanOnly?: boolean
+  /** `own`: no linked scope. A linked slug: only that project. Anything else is `not_found`. */
+  project?: string
 }
 
 export interface SearchHit {
@@ -135,6 +155,8 @@ export interface SearchHit {
   projectId: string
   /** The item lives in `_shared` and the search ran from a regular project (handle gets `S:`). */
   shared: boolean
+  /** The item lives in this linked provider project (handle gets `<slug>:`); `null` for an own or shared item. */
+  linkedSlug: string | null
   space: Space
   number: number
   adrNumber: number | null
@@ -158,7 +180,12 @@ export interface SearchResult {
   hits: SearchHit[]
   /** `vector search unavailable` / `vector search unavailable (re-embedding)`, deduplicated. */
   notes: string[]
+  /** The linked providers whose rows were searched, for the provider-side request-log row. */
+  searched: { projectId: string; slug: string }[]
 }
+
+/** The provider id of a model tag (`ollama:model/768` gives `ollama`). */
+const providerOfTag = (tag: string) => tag.slice(0, Math.max(0, tag.indexOf(':')))
 
 type HitRow = {
   id: string
@@ -395,7 +422,10 @@ export class SearchService implements SearchPort {
   }
 
   relatedCandidates(db: DbOrTx, q: RelatedQuery): Promise<RelatedResult> {
-    return relatedCandidates(this.#registry, db, q)
+    return relatedCandidates(this.#registry, db, q, {
+      // a foreign candidate obeys the foreign floor of the search (project-links.md section 5b)
+      foreignMinCos: (tag) => recallMinCos(tag, this.modelRow(tag)) ?? LINKED_FALLBACK_MIN_COS,
+    })
   }
 
   /** The query vector for a tag (LRU cached), or null when the provider fails. */
@@ -419,10 +449,16 @@ export class SearchService implements SearchPort {
     notes: Set<string>,
     /** A further condition on the item row `i` (the shared scope: skills not active in the project). */
     extraFilter?: SQL,
+    /** Keywords only: the query text is not embedded (a linked scope behind an unacknowledged egress). */
+    noVector = false,
+    /** The provider the egress decision was taken with (linked scope): the model is not looked up a second time. */
+    decided?: { provider: EmbeddingProvider | undefined },
   ): Promise<SearchHit[]> {
-    const provider = this.#registry.byTag(scope.model)
+    const provider = decided ? decided.provider : this.#registry.byTag(scope.model)
     let vector: Float32Array | null = null
-    if (!provider) notes.add(NOTE_REEMBEDDING)
+    if (noVector) {
+      // nothing is embedded and no text leaves the server
+    } else if (!provider) notes.add(NOTE_REEMBEDDING)
     else {
       vector = await this.#queryVector(provider, normQuery)
       if (!vector) notes.add(NOTE_VECTOR_UNAVAILABLE)
@@ -500,6 +536,7 @@ export class SearchService implements SearchPort {
       id: r.id,
       projectId: r.project_id,
       shared: sharedFromProject,
+      linkedSlug: null,
       space: r.space,
       number: r.number,
       adrNumber: r.adr_number,
@@ -528,23 +565,151 @@ export class SearchService implements SearchPort {
     return buildTsQuery(res.rows[0]?.u ?? '')
   }
 
-  /** Hybrid search over the project (and `_shared` when asked), section 4. Never bumps `last_used_at`. */
+  /**
+   * The linked scopes to search, each with how: under its model with a floor (`vector`), or by keywords only
+   * (`keyword`: the provider's embedding provider differs and the link carries no egress acknowledgement, so the
+   * query text must not be sent to it; only reached with an explicit `project`). Notes say what was left out.
+   */
+  async #linkedScopes(
+    own: ProjectModels,
+    p: SearchParams,
+    target: LinkedProject | undefined,
+    notes: Set<string>,
+  ): Promise<
+    {
+      link: LinkedProject
+      scope: ProjectModels
+      keywordOnly: boolean
+      provider: EmbeddingProvider | undefined
+    }[]
+  > {
+    const candidates = target ? [target] : (p.linked ?? [])
+    if (candidates.length === 0) return []
+    // the link is read again here: a revoked link stops working within the request, and the ack is the link's
+    const rows = await this.deps.db
+      .select({
+        providerId: projectLinks.providerId,
+        ack: projectLinks.embeddingEgressAck,
+        ackProvider: projectLinks.embeddingEgressProvider,
+      })
+      .from(projectLinks)
+      .where(
+        and(
+          eq(projectLinks.consumerId, p.projectId),
+          eq(projectLinks.status, 'active'),
+          inArray(
+            projectLinks.providerId,
+            candidates.map((l) => l.projectId),
+          ),
+        ),
+      )
+    const acked = new Map(rows.map((r) => [r.providerId, r]))
+    const out: {
+      link: LinkedProject
+      scope: ProjectModels
+      keywordOnly: boolean
+      provider: EmbeddingProvider | undefined
+    }[] = []
+    for (const link of candidates) {
+      const row = acked.get(link.projectId)
+      if (row === undefined) continue
+      const scope = await projectModels(this.deps.db, link.projectId)
+      if (scope?.kind !== 'project') continue
+      // the decision is taken here, once: the provider found now is the one that embeds the query (or none does)
+      const provider = this.#registry.byTag(scope.model)
+      // the query would be embedded by the provider's model: remote and a different provider is egress (defect 2)
+      const egress = providerOfTag(scope.model) !== providerOfTag(own.model) && provider?.remote === true
+      // an acknowledgement counts for the provider it was given for only
+      const ack = row.ack && row.ackProvider !== null && row.ackProvider === providerOfTag(scope.model)
+      if (egress && !ack) {
+        notes.add(
+          target
+            ? `linked project ${link.slug} is excluded from vector search: its embedding provider (${providerOfTag(scope.model)}) differs from this project's (${providerOfTag(own.model)}) and the link has no embedding egress acknowledgement, so the query text is not sent to it (keyword matching only)`
+            : `linked project ${link.slug} is left out of search: its embedding provider (${providerOfTag(scope.model)}) differs from this project's (${providerOfTag(own.model)}) and the link has no embedding egress acknowledgement; search it with project="${link.slug}" for keyword matching`,
+        )
+        if (!target) continue
+      }
+      out.push({ link, scope, keywordOnly: egress && !ack, provider })
+    }
+    return out
+  }
+
+  /**
+   * Hybrid search over the project, `_shared` when asked and the linked providers (section 4;
+   * project-links.md section 5b). Never bumps `last_used_at`, in any project.
+   */
   async search(p: SearchParams): Promise<SearchResult> {
     const notes = new Set<string>()
+    const wanted = p.project
+    let target: LinkedProject | undefined
+    if (wanted !== undefined && wanted !== PROJECT_OWN) {
+      target = (p.linked ?? []).find((l) => l.slug === wanted)
+      // a slug that is not linked, a revoked link and a provider the user is not a member of read the same
+      if (!target) {
+        const own = await projectModels(this.deps.db, p.projectId)
+        if (!own || own.slug !== wanted) {
+          throw new ApiError('not_found', {
+            message: `No linked project ${JSON.stringify(wanted.slice(0, 64))} readable from this project; use project="own" or a linked project's slug.`,
+          })
+        }
+      }
+    }
     const normQuery = normalizeQuery(p.query)
     const project = await projectModels(this.deps.db, p.projectId)
-    if (!project || normQuery === '') return { hits: [], notes: [] }
+    if (!project || normQuery === '') return { hits: [], notes: [], searched: [] }
     const tsq = await this.tsQueryFor(normQuery)
-    const own = await this.#searchScope(project, false, tsq, normQuery, p, notes)
+    let own: SearchHit[] = []
     let shared: SearchHit[] = []
-    if (p.includeShared && project.kind !== 'shared') {
-      const s = await sharedProjectModels(this.deps.db)
-      // a shared skill that is not active in this project (optional and not switched on, or replaced by an
-      // own skill of the same name: ADR-0044) is left out, unless inactive items are asked for
-      const activeOnly = p.includeInactive ? undefined : sql`NOT ${inactiveSharedSkill(project.id)}`
-      if (s) shared = await this.#searchScope(s, true, tsq, normQuery, p, notes, activeOnly)
+    if (!target) {
+      own = await this.#searchScope(project, false, tsq, normQuery, p, notes)
+      if (p.includeShared && project.kind !== 'shared') {
+        const s = await sharedProjectModels(this.deps.db)
+        // a shared skill that is not active in this project (optional and not switched on, or replaced by an
+        // own skill of the same name: ADR-0044) is left out, unless inactive items are asked for
+        const activeOnly = p.includeInactive ? undefined : sql`NOT ${inactiveSharedSkill(project.id)}`
+        if (s) shared = await this.#searchScope(s, true, tsq, normQuery, p, notes, activeOnly)
+      }
     }
-    return { hits: mergeScopes(own, shared, p.limit), notes: [...notes] }
+    const foreign: SearchHit[] = []
+    const searched: SearchResult['searched'] = []
+    const wantedSpaces = (p.spaces && p.spaces.length > 0 ? p.spaces : SPACES_ALL).filter((sp) =>
+      LINKED_SEARCH_SPACES.includes(sp),
+    )
+    if (project.kind !== 'shared' && wanted !== PROJECT_OWN && wanted !== project.slug) {
+      if (target && wantedSpaces.length === 0) {
+        notes.add(
+          'library pages and skills of a linked project are read by handle only; search does not list them',
+        )
+      } else if (wantedSpaces.length > 0) {
+        for (const { link, scope, keywordOnly, provider } of await this.#linkedScopes(
+          project,
+          p,
+          target,
+          notes,
+        )) {
+          // a hit counts only above the model's floor: a weak foreign hit must not ride rank fusion upward
+          const floor = (tag: string) => recallMinCos(tag, this.modelRow(tag)) ?? LINKED_FALLBACK_MIN_COS
+          const sp = { ...p, spaces: wantedSpaces, minCos: keywordOnly ? undefined : floor }
+          const hits = await this.#searchScope(
+            scope,
+            false,
+            tsq,
+            normQuery,
+            sp,
+            notes,
+            p.linkedHumanOnly ? sql`i.provenance = 'human'` : undefined,
+            keywordOnly,
+            { provider },
+          )
+          searched.push({ projectId: link.projectId, slug: link.slug })
+          foreign.push(...hits.map((h) => ({ ...h, linkedSlug: link.slug })))
+        }
+      }
+    }
+    // at most floor(limit / 3) foreign hits in the returned list (none below a limit of 3, however few own hits there
+    // are); an explicit `project` is the caller's own choice of scope and is not capped
+    const cap = target ? p.limit : Math.floor(p.limit / 3)
+    return { hits: mergeCapped(own, shared, foreign, p.limit, cap), notes: [...notes], searched }
   }
 }
 

@@ -21,14 +21,22 @@ import {
   uniqueSlug,
 } from '@spoor/shared'
 import { and, eq, inArray, sql } from 'drizzle-orm'
-import { auditLog, edges, itemRevisions, items, projects } from '../../db/schema.js'
+import {
+  auditLog,
+  edges,
+  itemRevisions,
+  items,
+  memberships,
+  projectLinks,
+  projects,
+} from '../../db/schema.js'
 import { webActor, writeAudit } from '../../lib/audit.js'
 import { isUniqueViolation, pgError, type Tx, withTx } from '../../lib/db.js'
 import type { ServerDeps } from '../../lib/deps.js'
 import { ApiError } from '../../lib/errors.js'
 import type { EmbeddingProvider, Space } from '../../ports.js'
 import type { UserContext } from '../auth/index.js'
-import { canonicalFrontmatter, itemHandle } from '../items/index.js'
+import { CROSS_PROJECT_KINDS, canonicalFrontmatter, itemHandle } from '../items/index.js'
 import { type ProjectRow, resolveSettings } from '../projects/index.js'
 import { embeddingSettingsFor, lockAssignable, resolveModelFresh } from '../search/assignable.js'
 import {
@@ -318,6 +326,46 @@ async function resolveTarget(
     }
   }
   return { project: row, created: false, notes }
+}
+
+/**
+ * The items among `ids` that live in a project this project reads through an ACTIVE link (consumer = `projectId`)
+ * AND that the importing user may read under the link rule of `spoor_get` (a member of the provider, an instance
+ * admin counting as one), with their space. Anything else stays dangling, so the answer does not tell an importer
+ * who cannot read the provider whether a uuid exists there. Nothing else about them leaves the query.
+ */
+async function activeLinkTargets(
+  tx: Tx,
+  projectId: string,
+  importer: { id: string; isAdmin: boolean },
+  ids: string[],
+): Promise<Map<string, Space>> {
+  const out = new Map<string, Space>()
+  const unique = [...new Set(ids.filter((id) => UUID_RE.test(id)))]
+  for (let i = 0; i < unique.length; i += 1000) {
+    const rows = await tx
+      .select({ id: items.id, space: items.space })
+      .from(items)
+      .innerJoin(
+        projectLinks,
+        and(
+          eq(projectLinks.providerId, items.projectId),
+          eq(projectLinks.consumerId, projectId),
+          eq(projectLinks.status, 'active'),
+        ),
+      )
+      .where(
+        and(
+          inArray(items.id, unique.slice(i, i + 1000)),
+          importer.isAdmin
+            ? undefined
+            : sql`EXISTS (SELECT 1 FROM ${memberships} m WHERE m.project_id = ${items.projectId}
+                            AND m.user_id = ${importer.id})`,
+        ),
+      )
+    for (const r of rows) out.set(r.id, r.space as Space)
+  }
+  return out
 }
 
 async function existingIds(tx: Tx, table: typeof items | typeof edges, ids: string[]): Promise<string[]> {
@@ -654,6 +702,17 @@ async function importLossless(
   const shared = needsShared ? new RefIndex(await sharedRows(tx)) : null
   const dangling: { from: string; dst_ref: string }[] = []
   const dropped: string[] = []
+  // a relation into a linked project (exported as the provider item's uuid, nothing else: no slug, no title) is
+  // re-linked only while an active link from this project to the item's project exists and the importer may read
+  // that project; otherwise it stays dangling
+  const foreignTargets = await activeLinkTargets(
+    tx,
+    project.id,
+    o.importer.user,
+    a.edges
+      .filter((e) => CROSS_PROJECT_KINDS.includes(e.kind) && e.dst_id !== null && !byOldId.has(e.dst_id))
+      .map((e) => e.dst_id as string),
+  )
   // a copy of `_shared` (sharedAsProject): its `[[shared:...]]` wikilinks keep meaning the live shared space
   let sharedLinksOfCopy = 0
   const edgeRows = a.edges.flatMap((e) => {
@@ -682,6 +741,12 @@ async function importLossless(
       if (dst) {
         dstId = mapId(e.dst_id)
         dstSpace = dst.m.space
+      } else {
+        const foreign = foreignTargets.get(e.dst_id)
+        if (foreign && CROSS_PROJECT_KINDS.includes(e.kind)) {
+          dstId = e.dst_id
+          dstSpace = foreign
+        }
       }
     } else if (targetShared) {
       dstSpace = sharedRefSpace(e.dst_ref)

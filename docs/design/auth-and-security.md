@@ -242,9 +242,14 @@ LE member with the `library_editor` flag · U any logged-in user · ST service t
 | agent request log (ADR-0018; never `_shared`) | IA, PA | — | — |
 | live agent sessions: read (`live.read`, 0.9; never `_shared`) | IA, PA, E, V | — | — |
 | live agent sessions: report an event (`POST /p/:slug/api/live`; no matrix action) | — | any valid project token, read-only ones included | — |
+| project links (0.11, project-links.md): request a link as the consumer, withdraw a request, revoke from the consumer's side (`link.request`; never `_shared`) | IA, PA of the consumer | — | — |
+| file a proposal into a linked project (`item.propose`: a token whose role is at least editor, through a link readable by it with write mode `propose`; never `_shared`, never a cookie user) | — | UT editor/admin, ST editor | UT editor/admin, ST editor |
+| accept or reject a proposal filed into this project (`proposal.decide`; re-checked at use; never `_shared`) | IA, PA, E | — | — |
+| project links: approve or reject a request, set the write mode, approve or remove consumer service tokens, revoke from the provider's side (`link.approve`; never `_shared`) | IA, PA of the provider | — | — |
 | backups: status, schedule, back up now, pin, verify, delete; full restore; projects from a backup (restore as copy or overwrite, Markdown zip) (`backups.manage`, 0.8, ADR-0038 to ADR-0041) | IA | — | — |
 | one-click update: see whether it is possible, start it, read the run (`/api/v1/status/update*`, 0.9, §15; no matrix action: the instance-admin guard of the status routes) | IA | — | — |
 | embedding providers and models: config, create, change, delete, test connection, probe, pulls, failures, retry, rekey, the provider and instance defaults (`embedding.manage`, 0.10, §17) | IA | — | — |
+| the AI judge: provider, key, daily budget, test call, usage (`judge.manage`, 0.11, §18); the status route (`GET /api/v1/judge/status`) is for any signed-in user and returns the kind and host only | IA | — | — |
 | the list of enabled embedding models a project may pick (`GET /api/v1/embedding/models/enabled`; `embedding.models.read`, 0.10): labels, dims and host classes only | U | — | — |
 | Markdown zip export tasks of a live project: create, list (`project.transfer`, ADR-0041) | PA, IA (`_shared`: IA) | — | — |
 | one export task: read, cancel, download | the requester while they still have `project.transfer` (a backup source: IA only), IA (anyone else: 404; the runner re-checks the requester before it reads) | — | — |
@@ -641,3 +646,40 @@ ADR-0066 to ADR-0071; api.md §14). The rules:
 - **Egress.** Choosing a remote model sends item text and search queries to that provider. The project settings name
   the provider and its host class ("a vendor service", "a self-hosted server") before an admin saves, and every
   enabled model can be picked by any project admin (owner decision, embedding-providers.md §20 Q4).
+
+## 18. The AI judge: who configures it and what leaves the server (0.11)
+
+Design: project-links.md section 11. The judge is the one place where the server sends item text to an LLM (ADR-0008 is
+superseded for it only, by a later ADR). Rules:
+
+- **Who.** The provider, its key, the budget, the test call and the usage table are `judge.manage` (IA, cookie only; no token,
+  no MCP tool, not under `/p/:slug/api`; matrix row above). A project admin only switches `links.scan.judge` for their
+  project (`settings.manage`); `GET /judge/status` tells them, as any signed-in user, whether a provider is usable and its kind
+  and host, never a URL, key or model.
+- **When text leaves.** Only for a pair whose two projects both have `links.scan.judge` on, while an enabled provider with a
+  readable key exists and the daily cap is not used (`JudgeService.judge`, checked at use). Each item is cut to
+  `max_input_chars`. Never library pages, skills or `_shared`. The instance admin's page and the project's settings both say
+  where the text goes (provider kind and host; "stays on this instance" only for loopback, RFC 1918 and single-label hosts).
+  The switch is consent to that destination: saving a provider of another kind or host (or the first one) switches
+  `links.scan.judge` off in every project in the same transaction, audited in each, so text never follows a new destination
+  that no project admin saw. Per item, at most `top_k_per_item` calls as a source and as a target. A stop of the job during a
+  call (shutdown, lost lease) is no provider error and starts no backoff.
+- **Untrusted text.** Item text goes in as a JSON document under a system prompt that says it is data. The model has no tools,
+  answers in a fixed JSON schema which is checked with zod on every reply (a reply that does not match is dropped), and its
+  output only ever becomes a suggestion that a person accepts or dismisses (section 10 of project-links.md). Agents never see
+  judge output.
+- **The job** (`link-judge`, project-links.md §11a) is the only caller. Egress is gated three times: the provider is enabled, both
+  projects have the switch on (re-read at the call) and the daily cap is not used. Injection: the content is a JSON string value
+  in a data block, the reply is parsed and validated against a strict schema (an obeyed injection that asks for
+  `conflicts_with`, extra keys or a long text is dropped), the stored reason is stripped of control and format characters and cut
+  to 200, and the web renders it as escaped text labelled "machine suggestion". The provider's error excerpt is for instance admins
+  only; project members see only the verdict.
+- **The key** is sealed as in §16 and bound to `judge_providers`, the row, the kind and the origin; write-only; never in an API
+  response, audit row, log line, error text or backup manifest. Error texts from the provider are sanitised and cut to 300
+  characters (ADR-0073); the reply body is never quoted.
+- **Transport** is §17's: `assertOutboundUrl` before each request (metadata and link-local refused, also after DNS), no key over
+  plain http to a public host, redirects refused, response size cap, full TLS verification, `http:`/`https:` only. Only
+  instance admins set the URL.
+- **Audit.** `judge.provider` and `judge.settings` (instance level, no key, no text). No per-call audit row; calls and tokens
+  are counted in `judge_usage` (counters only).
+

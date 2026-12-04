@@ -21,7 +21,9 @@ import * as E from '../../api/endpoints'
 import {
   flattenPages,
   reviewRowKey,
+  useLinkSuggestions,
   useProject,
+  useProposals,
   useReviewAction,
   useReviewBulk,
   useReviewCounts,
@@ -51,6 +53,8 @@ import {
   useToast,
 } from '../../ui'
 import { PromoteRestoreDialog, SupersedeDialog } from './dialogs'
+import { LinkSuggestionsView } from './LinkSuggestionsView'
+import { ProposalsView } from './ProposalsView'
 
 const SECTIONS: { key: ReviewSection; label: string }[] = [
   { key: 'stale', label: 'Stale' },
@@ -72,7 +76,11 @@ const SKIP_REASONS: Record<string, string> = {
 
 /** Not a review-queue section of api.md §8: its own endpoint, read-only, no bulk actions. */
 const UNDRAFTED = { key: 'undrafted', label: 'Undrafted decisions' } as const
-type Tab = ReviewSection | typeof UNDRAFTED.key
+/** Writes agents of linked projects proposed into this project (0.11): its own endpoint, decided by editors. */
+const PROPOSALS = { key: 'proposals', label: 'Proposals from linked projects' } as const
+/** Pairs of items in two linked projects the link scan found (0.11): its own endpoint, linked by editors. */
+const LINK_SUGGESTIONS = { key: 'link-suggestions', label: 'Suggested links (other projects)' } as const
+type Tab = ReviewSection | typeof UNDRAFTED.key | typeof PROPOSALS.key | typeof LINK_SUGGESTIONS.key
 
 export function isReviewSection(s: string | null): s is ReviewSection {
   return SECTIONS.some((x) => x.key === s)
@@ -82,10 +90,18 @@ export function ReviewPageImpl() {
   const slug = useProjectSlug()
   const counts = useReviewCounts(slug)
   const undrafted = useUndraftedDecisions(slug)
+  const proposals = useProposals(slug)
+  const suggestions = useLinkSuggestions(slug)
   const [params] = useSearchParams()
   const requested = params.get('section')
 
-  if (counts.isPending && !isReviewSection(requested) && requested !== UNDRAFTED.key) {
+  if (
+    counts.isPending &&
+    !isReviewSection(requested) &&
+    requested !== UNDRAFTED.key &&
+    requested !== PROPOSALS.key &&
+    requested !== LINK_SUGGESTIONS.key
+  ) {
     return (
       <section>
         <PageHeader title="Review" />
@@ -97,12 +113,18 @@ export function ReviewPageImpl() {
   const section: Tab =
     requested === UNDRAFTED.key
       ? UNDRAFTED.key
-      : isReviewSection(requested)
-        ? requested
-        : ((c && SECTIONS.find((s) => c[s.key] > 0)?.key) ?? 'stale')
+      : requested === PROPOSALS.key
+        ? PROPOSALS.key
+        : requested === LINK_SUGGESTIONS.key
+          ? LINK_SUGGESTIONS.key
+          : isReviewSection(requested)
+            ? requested
+            : ((c && SECTIONS.find((s) => c[s.key] > 0)?.key) ?? 'stale')
   const tabs: { key: Tab; label: string; count: number | undefined }[] = [
     ...SECTIONS.map((s) => ({ ...s, count: c?.[s.key] })),
     { ...UNDRAFTED, count: undrafted.data?.items.length },
+    { ...PROPOSALS, count: proposals.data?.pending },
+    { ...LINK_SUGGESTIONS, count: suggestions.data?.suggestions.length },
   ]
 
   return (
@@ -141,6 +163,10 @@ export function ReviewPageImpl() {
       </nav>
       {section === UNDRAFTED.key ? (
         <UndraftedView slug={slug} query={undrafted} />
+      ) : section === PROPOSALS.key ? (
+        <ProposalsView slug={slug} />
+      ) : section === LINK_SUGGESTIONS.key ? (
+        <LinkSuggestionsView slug={slug} />
       ) : (
         <SectionView key={section} slug={slug} section={section} />
       )}

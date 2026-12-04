@@ -2,6 +2,60 @@
 
 All notable changes. Format after Keep a Changelog; versions follow semver.
 
+## [0.11.0] - unreleased
+
+One feature release (ADR-0077 (0.11 scope)): linked projects, with read access, search and digest across them,
+cross-project relations, proposals, suggested links from a scan, and an optional AI judge. Migrations 0017 to 0022 are
+one-way.
+
+### Upgrade notes
+
+Full notes: operations.md §7, "Upgrading to 0.11". In short:
+
+- **Reserved slugs.** `shared`, `s` and `adr` are handle prefixes of linked projects and can no longer be project slugs.
+  Migration 0017 stops, naming the projects, if one holds such a slug; rename it in SQL, re-point its tokens and repo
+  configs, and start again.
+- **Nothing links by itself.** After the upgrade no project has a link, every new setting defaults to the old behaviour, and
+  the `link-scan` and `link-judge` jobs do nothing until there is an active link or a judge provider.
+- **New project settings:** `links.scan.enabled` (default on) and `links.scan.judge` (default off).
+- **New instance setting `judge`** (`max_calls_per_day` 200, `max_input_chars` 1500, `top_k_per_item` 3, `min_cos` 0.7),
+  on Admin, AI judge. **The judge is off until an instance admin configures a provider and a project switches it on.** Then
+  item text of that project goes to the provider you chose, which may be a hosted service. Storing its key needs
+  `SPOOR_SECRETS_KEY`; Re-encrypt (key rotation) covers it.
+- **Rolling back to 0.10** means restoring the backup taken before the upgrade; a 0.10 image refuses to write to a 0.11
+  database. `link_suggestions` and the scan cursors are derived data and are not in backups or exports.
+- **CLI.** Install the matching CLI (`npm i -g spoor-memory@0.11.0`) and run `spoor init` again to refresh the pinned hook
+  fallback.
+
+### Added
+
+- **Linked projects** (project-links.md). An admin of a consumer project requests a one-way link, an admin of the provider
+  approves, either side (and an instance admin) revokes. At most five active links per consumer; `_shared` is never a side;
+  not transitive. Audited in both projects. Web: Settings, Links, and a read-only Linked projects list on the dashboard.
+- **Read access through a link.** `<slug>:<handle>` ids in `spoor_get`, `spoor_search` (own embedding model per project,
+  relevance floor, at most a third of the hits from other projects, `project` to narrow it) and the web search page. A user
+  token reads a provider only while its user is a member of it; a service token only when the provider's admin approved it on
+  the link. A provider on another embedding provider is searched only after the consumer's admin acknowledged that provider.
+- **Digest** gains a Linked projects section and human-reviewed foreign hits above a floor; agent-written foreign items and
+  library pages or skills of providers never reach it.
+- **Cross-project relations.** A consumer's items may point at a provider's with `refines`, `supports` or `depends_on`
+  (`relations` of the write tools, `spoor_relate`, the item page, the map's ghost nodes). The edge is the consumer's data;
+  it reads `(no access)` to anyone who cannot read the provider, and the provider's admins can remove it. `conflicts_with` never crosses.
+- **Proposals.** With write mode `propose` on a link, `spoor_remember` and `spoor_decide` take `project=<slug>` and file a
+  proposal (`billing#P7`) that a human editor of the provider accepts or rejects in its review queue; nothing is stored until
+  then. At most 50 pending per link, 64 KB each, expired after 30 days or when the link ends.
+- **Link suggestions.** The `link-scan` job (every 15 minutes) compares embeddings of the two projects of an active link on the
+  same model and files pairs between the related floor and the duplicate threshold under Review, Suggested links (other
+  projects); an editor of the source project links or dismisses them. No item text leaves the server.
+- **The optional AI judge** (project-links.md §11). One provider (OpenAI-compatible, Anthropic or Ollama; free-text model; key
+  sealed like an embedding key) on Admin, AI judge, a daily call cap, and the `link-judge` job that adds a validated
+  related or unrelated verdict, a proposed kind and a one-line reason to suggestions of projects that both switched it on.
+  It never creates an edge and agents never see it. Every HTTP request that carries item text counts as a call, an invalid
+  reply included. The Anthropic client asks for `max_tokens` 4096 (current models think adaptively) and treats a `max_tokens`
+  or `refusal` stop as an invalid reply; the OpenAI-compatible client falls back to JSON mode only when the server's 400 is
+  about `response_format` / `json_schema`.
+- `spoor status --remote` lists what the token can read through links.
+
 ## [Unreleased]
 
 ### Changed

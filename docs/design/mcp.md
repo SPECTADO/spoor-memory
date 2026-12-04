@@ -149,7 +149,7 @@ with it the writer text is 1,010 characters and 460 estimated tokens (402 before
   `related: <handle>[ [<type>]] "<short title>" (<cos>) · … · link: spoor_relate from=<this item's handle> to=<handle> kind=refines|supports|depends_on|conflicts_with`.
   At most 3 items from the related query (search-and-digest.md §5a, api.md §5.7: the project's floor and exclusions, plus
   items linked in the same call); `[type]` (the memory type: fact, procedure, observation, decision) only for memories;
-  `cos` with 2 decimals; shared items as `S:…`; `to=<handle>` is literal. Omitted when nothing qualifies, when the item has
+  `cos` with 2 decimals; shared items as `S:…`; items of a linked project as `<slug>:<handle>` (0.11, project-links.md §10), in which case the line adds "`slug:` items are read-only references from a linked project" (the foreign floor applies, only human-reviewed foreign items are listed, the provider gets its handles-only request-log row for each one printed, and no stored suggestion is ever shown to an agent; the same rules hold for `see also:`); `to=<handle>` is literal. Omitted when nothing qualifies, when the item has
   no vector yet (embedding pending), or when the lookup fails: the failure is logged as a warning (`related items lookup
   failed`) and never turns the committed write into an error. The request log row (api.md §10.3) records the number of
   items shown as `data.related` (0 when none qualified; absent when pending or failed); `spoor_get` with `depth` > 0
@@ -187,7 +187,7 @@ with `alwaysLoad`, are paid for in every session):
 | `spoor_decide` | Record a decision made or confirmed now as a one-line note; put the why in body. An ADR is drafted from it later. Returns the handle, or DUPLICATE (same or near-copy). |
 | `spoor_doc_write` | Create or update a long-form doc (architecture, runbook) in the docs space. Updates need id and revision. Repo-mirrored docs are edited in their file instead. |
 | `spoor_supersede` | Replace an outdated memory: create the new claim, or name an existing one, and mark the old one superseded. Memories only. |
-| `spoor_relate` | Add or remove a typed link between two items: refines, supports, depends_on or conflicts_with. The source must be in this project. |
+| `spoor_relate` | Add or remove a typed link between two items: refines, supports, depends_on or conflicts_with. The source must be in this project; the target may be shared or linked (slug:m42; not conflicts_with). |
 | `spoor_verify` | Confirm memories are still true: resets their staleness clock and returns stale ones to active. Archived, shared, library and skill items are skipped. |
 
 **Budget test**: a unit test serialises the full `tools/list` result (writer session, all nine tools) and
@@ -220,6 +220,16 @@ change's in ADR-0014 and the amendment's in ADR-0024.
 ```
 The output is the digest from search-and-digest.md §7, which starts with the Library tier (tier 0) when the project or `_shared` has active library pages, followed by the Skills section when the project has active skills (§9). It does not bump `last_used_at`.
 
+With active links the digest opens, before the Library, with the section the agent reads as its init information about linked projects (project-links.md section 5c):
+
+```
+## Linked projects (read-only; ids billing:m42; search with project="billing")
+- billing · Billing service · 214 items · writes become proposals a billing human accepts
+- design-system · Design system · 88 items · read only
+```
+
+`## Relevant` may then hold lines such as `billing:m42 [fact] …` from a linked project: human-reviewed items only, above the relevance floor, at most a third of the tier, never in `## Anchored`, and never a library page or skill of the provider.
+
 ### spoor_search (read)
 ```json
 {"type":"object","required":["query"],"properties":{
@@ -229,7 +239,8 @@ The output is the digest from search-and-digest.md §7, which starts with the Li
   "tags":{"type":"array","maxItems":5,"items":{"type":"string"}},
   "limit":{"type":"integer","minimum":1,"maximum":20,"default":8},
   "include_shared":{"type":"boolean","default":true},
-  "include_inactive":{"type":"boolean","default":false}},
+  "include_inactive":{"type":"boolean","default":false},
+  "project":{"type":"string","minLength":1,"maxLength":64}},
  "additionalProperties":false}
 ```
 Output:
@@ -241,7 +252,11 @@ m12 r1 [fact] (stale) Sessions table is pruned hourly | …
 ```
 `spoor_search` does not bump `last_used_at`. The default searches all five spaces; `space=library` narrows it to library pages (`L3 r2 [lib] Graphics guide | …`) and `space=skills` to skills (`K2 r1 [skill] Release notes | …`). A shared skill that is not active in the project (§9) is left out unless `include_inactive` is set.
 
+With active links the search also covers the linked projects the token may read (project-links.md section 5b): each under its own embedding model, with a relevance floor, at most `floor(limit / 3)` hits from other projects (none below a limit of 3). A foreign hit is printed `billing:m42 r1 [fact] …` (`~` after the handle when agent-written), a `note:` line carries the reference-only banner for each such project, and only memories, decisions and docs are listed (library pages and skills are read by handle). `project` narrows the search to one linked slug (no cap, no own or shared hits) or to `own` (own and shared only); any other value, a revoked link and a provider the user is not a member of alike give `ERR not_found`. A linked project on another embedding provider is left out unless the link carries the egress acknowledgement, and a `note:` says so.
+
 ### spoor_get (read)
+An id may be `<slug>:<handle>` (`billing:m42`) for an item of a linked project the token may read (project-links.md section 5a): the item is printed with a read-only banner, and anything else is `not_found`.
+
 ```json
 {"type":"object","required":["ids"],"properties":{
   "ids":{"type":"array","minItems":1,"maxItems":5,"items":"Id"},
@@ -305,11 +320,12 @@ hop 2: m12 "Tokens are hashed with argon2id" —depends_on→ ADR-0006 "Per-user
   "relations":"Relations",
   "id":"Id",
   "revision":{"type":"integer","minimum":1},
-  "allow_duplicate":{"type":"boolean","default":false}},
+  "allow_duplicate":{"type":"boolean","default":false},
+  "project":{"type":"string","maxLength":64,"description":"linked slug: files a proposal a human there accepts; relation ids are theirs"}},
  "additionalProperties":false}
 ```
 `Relations` (the same on `spoor_remember`, `spoor_decide` and `spoor_doc_write`) =
-`{"type":"array","maxItems":10,"items":{"type":"object","required":["kind","to"],"properties":{"kind":{"enum":["refines","supports","depends_on","conflicts_with"]},"to":"Id"}},"description":"links to add: refines = narrows or details, supports = evidence for, depends_on = requires, conflicts_with = contradicts (symmetric)"}`.
+`{"type":"array","maxItems":10,"items":{"type":"object","required":["kind","to"],"properties":{"kind":{"enum":["refines","supports","depends_on","conflicts_with"]},"to":"Id"}},"description":"refines = narrows, supports = evidence, depends_on = requires, conflicts_with = contradicts"}` (shortened in 0.11 to make room for `project` inside the tools/list budget of ADR-0024; the agent guide §4 has the full meaning).
 The edges are written in the same transaction as the item (`src` = this item; each distinct kind and target once); an
 unknown target is `ERR not_found: relations.<i>.to: no item "…".` and nothing is written. When to use which kind and the
 direction convention: [agent-guide.md](../agent-guide.md) §4 (Links).
@@ -353,9 +369,11 @@ related: m30~ [fact] "Refresh tokens rotate on every use" (0.81) · ADR-0007 "Cl
   "anchors":"Anchors","tags":"Tags",
   "supersedes":"Id",
   "relations":"Relations",
-  "allow_duplicate":{"type":"boolean","default":false}},
+  "allow_duplicate":{"type":"boolean","default":false},
+  "project":{"type":"string","maxLength":64}},
  "additionalProperties":false}
 ```
+- `project` (0.11) is the same on `spoor_remember` and `spoor_decide`; see "Proposals into a linked project" below.
 - Creates a memory with `type='decision'` and `confidence='high'`, using the same dedupe as
   `spoor_remember`, except that the item named in `supersedes` is never a duplicate candidate (the
   replacement of a decision is by nature close to it).
@@ -365,6 +383,23 @@ related: m30~ [fact] "Refresh tokens rotate on every use" (0.81) · ADR-0007 "Cl
   `note: linked <kind>→<handle>` per edge created from `relations`,
   then `note: decision recorded; an ADR is drafted from it by spoor adr draft (Claude Code with Spoor hooks: automatically at turn end)`,
   then the optional `related:` line (§4; the item named in `supersedes` is never listed).
+
+### Proposals into a linked project (`project=<slug>` on `spoor_remember` and `spoor_decide`, 0.11)
+
+With `project` set nothing is written to the token's project and nothing is stored in the linked one: a proposal is filed
+that a human of that project must accept (project-links.md section 8). It needs an editor token, a link readable by the
+token (the `linked` list of the request) and write mode `propose` on it. Bare handles in `relations` mean the linked
+project's items; `id`, `revision` and `supersedes` are refused. Errors: `not_found` (unknown slug, revoked link and a
+provider the token cannot read look the same), `link_not_writable`, `proposal_limit` (50 pending per link), `invalid_input`.
+Result:
+```
+PROPOSED billing#P7 [mem]: NOT stored yet. A human of billing must accept it first.
+note: review link: https://spoor.example.com/projects/billing/proposals/7
+note: tell the user now: pass on this message and the link (open https://spoor.example.com/projects/billing/proposals/7); it waits there for 30 days
+note: ids in relations were read in billing, not in this project
+```
+(`[dec]` for a decision). Without a public base URL the link line carries the path and the instruction says that no public
+URL is configured. The request log gets the provider-side row with the handle `P7` only.
 
 ### spoor_doc_write (write: editor+)
 ```json
@@ -433,7 +468,12 @@ related: m30~ [fact] "Refresh tokens rotate on every use" (0.81) · ADR-0007 "Cl
  "additionalProperties":false}
 ```
 - `from` must be an item of the token's project (`read_only_space` for a shared one, a library page or a skill, also with `remove=true`). `to` may be an item of
-  the token's project or a shared item; any other project's item is `not_found`.
+  the token's project, a shared item, or (0.11) an item of a linked project as `<slug>:<handle>` under the read rule of
+  `spoor_get` (a user token while its user is a member of that project, a service token only if approved on the link);
+  any other project's item is `not_found`. A foreign target takes `refines`, `supports` and `depends_on` only (`conflicts_with`
+  is `wrong_space`; `supersedes` and `drafted_from` never cross). The edge belongs to the caller's project and nothing is written to
+  the provider (no `last_used_at`, no audit row); the provider gets its request-log row. `relations[].to` of the write tools takes the same
+  ids. After a revoke `spoor_get` prints such a link as `refines→(no access)`. Result: `OK m42 refines billing:m12`.
 - No revision is created: edges are not item content. The change is recorded in `audit_log`.
 - `to` may be a library page or a skill for `refines`, `supports` and `depends_on`; `conflicts_with` to one is `wrong_space`. With `remove=true` and a project item as the source, the link is removed even when a human created it: an agent may unlink from its own side.
 - Adding an existing edge, or removing a missing one, is a no-op (`OK unchanged`).
@@ -465,7 +505,8 @@ Shared-space behaviour:
   (`include_shared`), and `spoor_get` with `S:` handles.
 - No MCP tool writes to the shared space; such writes return `read_only_space`.
 - A project item may point to a shared item through `spoor_relate`, wikilinks `[[shared:slug]]` or
-  `relations[].to`. The edge row belongs to the project.
+  `relations[].to`, and (0.11) to an item of a linked project through `spoor_relate` or `relations[].to` as `<slug>:<handle>`
+  (project-links.md §6). The edge row belongs to the project.
 - Shared items never show links to or from other projects. `spoor_get` on a shared item lists, in both
   directions and including the symmetric `conflicts_with`, only edges whose other end is shared or in the
   caller's own project.
@@ -489,6 +530,7 @@ Skills behaviour (ADR-0044):
 | `invalid_input` | semantic validation (bad anchor, both `new` and `new_id`, missing `type`) | which field |
 | `forbidden_role` | write with a viewer or read-only token | ask a project admin for editor |
 | `read_only_space` | write to a shared item, a library page or a skill, or such an item in a source / `new_id` position | shared items, library pages and skills are edited by humans in the web UI |
+| `linked_read_only` | a `<slug>:<handle>` id of a linked project in a write position | linked projects are read-only reference |
 | `wrong_space` | tool does not apply to that item's space | names the right tool or path |
 | `mirrored_item` | MCP edit of a repo-mirrored ADR or doc | edit the repo file |
 | `not_found` | id does not resolve in the token's project (or in shared for `S:` and read/`to` positions); a uuid of another project is reported exactly like a missing one | `spoor_search` |

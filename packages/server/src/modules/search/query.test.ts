@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   buildTsQuery,
   makeSnippet,
+  mergeCapped,
   mergeScopes,
   normalizeQuery,
   queryTokens,
@@ -108,5 +109,24 @@ describe('makeSnippet', () => {
     const s = makeSnippet(`T\n${'word '.repeat(100)}`, ['zzz'])
     expect([...s].length).toBe(160)
     expect(s.endsWith('…')).toBe(true)
+  })
+})
+
+describe('mergeCapped', () => {
+  const h = (id: string, score: number) => ({ id, score })
+  it('keeps at most `cap` linked hits and cuts to the limit, own first on a tie', () => {
+    const own = [h('o1', 0.03), h('o2', 0.01)]
+    const shared = [h('s1', 0.02)]
+    const linked = [h('l1', 0.033), h('l2', 0.032), h('l3', 0.031), h('l4', 0.03)]
+    expect(mergeCapped(own, shared, linked, 5, 2).map((x) => x.id)).toEqual(['l1', 'l2', 'o1', 's1', 'o2'])
+    expect(mergeCapped(own, shared, linked, 3, 1).map((x) => x.id)).toEqual(['l1', 'o1', 's1'])
+    expect(mergeCapped(own, [], linked, 10, 10).map((x) => x.id)).toEqual([
+      'l1',
+      'l2',
+      'l3',
+      'o1',
+      'l4',
+      'o2',
+    ])
   })
 })

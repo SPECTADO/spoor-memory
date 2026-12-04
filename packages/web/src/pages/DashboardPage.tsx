@@ -13,7 +13,7 @@ import { isReleaseVersion, REVIEW_SECTIONS, type ReviewSection } from '@spoor/sh
 import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef } from 'react'
 import { Link } from 'react-router'
-import { useDashboard, useInstance, useProject } from '../api/hooks'
+import { useDashboard, useInstance, useLinked, useProject } from '../api/hooks'
 import { qk } from '../api/keys'
 import type { DashboardJson, DashboardRequestJson, LastRequestJson, Space } from '../api/types'
 import { useCan } from '../components/RequireRole'
@@ -111,6 +111,7 @@ export function DashboardPage() {
           />
           <Counts slug={slug} counts={dash.data.counts} links={dash.data.links} />
           <Status slug={slug} shared={shared} data={dash.data} />
+          {!shared && <LinkedProjects slug={slug} />}
           <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_22rem]">
             <Recent slug={slug} recent={dash.data.recent} />
             <div className="min-w-0 space-y-8">
@@ -128,6 +129,47 @@ export function DashboardPage() {
           {!shared && <Connect slug={slug} isAdmin={isAdmin} isInstanceAdmin={isInstanceAdmin} />}
         </div>
       )}
+    </section>
+  )
+}
+
+/**
+ * The projects this one reads through an active link (0.11), read-only, for every member: slug, title and what the
+ * link allows beyond reading. A provider the viewer is a member of is a link to it; any other is plain text (the
+ * link exists, the viewer cannot open the project). Nothing is shown without links, or while the list fails.
+ */
+function LinkedProjects({ slug }: { slug: string }) {
+  const linked = useLinked(slug)
+  const rows = linked.data?.linked ?? []
+  if (rows.length === 0) return null
+  return (
+    <section aria-labelledby="linked-h">
+      <h2 id="linked-h" className="mb-2 text-base font-semibold">
+        Linked projects
+      </h2>
+      <p className="mb-2 text-sm text-muted">
+        This project's agents can read these projects (read-only references, search with{' '}
+        <code className="font-mono">project=&lt;slug&gt;</code>). Links are managed in Settings by project
+        admins.
+      </p>
+      <ul className="divide-y divide-border rounded-md border border-border">
+        {rows.map((l) => (
+          <li key={l.slug} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 text-sm">
+            {l.readable ? (
+              <Link to={projectPath(l.slug)} className="font-mono text-accent hover:underline">
+                {l.slug}
+              </Link>
+            ) : (
+              <span className="font-mono">{l.slug}</span>
+            )}
+            <span className="min-w-0 flex-1 truncate">{l.name}</span>
+            <Badge tone={l.write_mode === 'propose' ? 'accent' : 'neutral'}>
+              {l.write_mode === 'propose' ? 'proposals' : 'read only'}
+            </Badge>
+            {!l.readable && <span className="text-muted">(you are not a member)</span>}
+          </li>
+        ))}
+      </ul>
     </section>
   )
 }

@@ -57,7 +57,8 @@ import { PgToolError, type PgTools } from './pgtools.js'
 /**
  * Tables whose rows are never in a dump: secrets that end with a restore anyway, bulky telemetry, and the
  * ephemeral embedding state (health, probe results, pulls: internal error text and host data that describe the
- * environment of the moment, not the backup's; embedding-providers.md section 13).
+ * environment of the moment, not the backup's; embedding-providers.md section 13), and the link scan's derived
+ * suggestions and cursors.
  */
 export const DUMP_EXCLUDED_TABLE_DATA = [
   'sessions',
@@ -68,6 +69,9 @@ export const DUMP_EXCLUDED_TABLE_DATA = [
   'embedding_model_health',
   'embedding_provider_status',
   'ollama_pulls',
+  // derived data (0.11, project-links.md section 10): the link scan finds the pairs again; a dismissed pair may resurface
+  'link_suggestions',
+  'link_scan_cursors',
 ] as const
 
 export const DUMP_ARGS: readonly string[] = [

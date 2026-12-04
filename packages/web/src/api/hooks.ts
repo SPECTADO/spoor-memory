@@ -37,6 +37,11 @@ import type {
   ItemJson,
   ItemListFilters,
   ItemPatchBody,
+  JudgeProviderPutRequest,
+  JudgeSettings,
+  JudgeTestRequest,
+  LinkSuggestionKind,
+  LinkWriteMode,
   MemberJson,
   MeResponse,
   ModelCreateRequest,
@@ -508,6 +513,76 @@ export function useRemoveMember(slug: string) {
   })
 }
 
+// ---- project links (0.11) ----------------------------------------------------------------------------
+
+export const useLinks = (slug: string) =>
+  useQuery({ queryKey: qk.links(slug), queryFn: ({ signal }) => E.listLinks(slug, { signal }) })
+
+/** The active links this project consumes (any member); `enabled` is false for the shared space. */
+export const useLinked = (slug: string, enabled = true) =>
+  useQuery({
+    queryKey: qk.linked(slug),
+    queryFn: ({ signal }) => E.listLinked(slug, { signal }),
+    enabled,
+  })
+
+/** A link change concerns both projects' lists (the other side's settings page shows the same row). */
+function invalidateProjectLinks(qc: QueryClient) {
+  void qc.invalidateQueries({ queryKey: ['links'] })
+}
+
+export function useRequestLink(slug: string) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (body: { provider: string; embedding_egress_ack: boolean }) => E.requestLink(slug, body),
+    onSettled: () => invalidateProjectLinks(qc),
+  })
+}
+
+export function useDecideLink(slug: string) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, how }: { id: string; how: 'approve' | 'reject' }) =>
+      how === 'approve' ? E.approveLink(slug, id) : E.rejectLink(slug, id),
+    onSettled: () => invalidateProjectLinks(qc),
+  })
+}
+
+export function useSetLinkWriteMode(slug: string) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, write_mode }: { id: string; write_mode: LinkWriteMode }) =>
+      E.setLinkWriteMode(slug, id, write_mode),
+    onSettled: () => invalidateProjectLinks(qc),
+  })
+}
+
+export function useRevokeLink(slug: string) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => E.revokeLink(slug, id),
+    onSettled: () => invalidateProjectLinks(qc),
+  })
+}
+
+export const useLinkTokens = (slug: string, id: string, enabled = true) =>
+  useQuery({
+    queryKey: qk.linkTokens(slug, id),
+    queryFn: ({ signal }) => E.listLinkTokens(slug, id, { signal }),
+    enabled,
+  })
+
+export function useSetLinkToken(slug: string, id: string) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: async ({ tokenId, approve }: { tokenId: string; approve: boolean }) => {
+      if (approve) await E.approveLinkToken(slug, id, tokenId)
+      else await E.removeLinkToken(slug, id, tokenId)
+    },
+    onSettled: () => void qc.invalidateQueries({ queryKey: qk.linkTokens(slug, id) }),
+  })
+}
+
 // ---- tokens ------------------------------------------------------------------------------------------
 
 export const useTokens = (slug: string, includeRevoked = false) =>
@@ -784,6 +859,70 @@ export const useUndraftedDecisions = (slug: string) =>
     queryKey: qk.undrafted(slug),
     queryFn: ({ signal }) => E.listUndraftedDecisions(slug, { signal }),
   })
+
+// ---- link suggestions across linked projects (0.11) ---------------------------------------------------
+
+export const useLinkSuggestions = (slug: string) =>
+  useQuery({
+    queryKey: qk.linkSuggestions(slug),
+    queryFn: ({ signal }) => E.listLinkSuggestions(slug, 'open', { signal }),
+  })
+
+/** Link (with a kind) or dismiss; both take the row out of the queue, and a link adds an edge to the item pages. */
+export function useDecideLinkSuggestion(slug: string) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: async ({
+      id,
+      how,
+      kind,
+    }: {
+      id: string
+      how: 'accept' | 'dismiss'
+      kind?: LinkSuggestionKind
+    }) => {
+      if (how === 'accept') return E.acceptLinkSuggestion(slug, id, kind ?? 'refines')
+      return E.dismissLinkSuggestion(slug, id)
+    },
+    onSettled: () => invalidateItemScope(qc, slug, { counts: true }),
+  })
+}
+
+// ---- proposals from linked projects (0.11) ------------------------------------------------------------
+
+export const useProposals = (slug: string) =>
+  useQuery({
+    queryKey: qk.proposals(slug),
+    queryFn: ({ signal }) => E.listProposals(slug, undefined, { signal }),
+  })
+
+export const useProposal = (slug: string, n: number) =>
+  useQuery({
+    queryKey: qk.proposal(slug, n),
+    queryFn: ({ signal }) => E.getProposal(slug, n, { signal }),
+    enabled: n > 0,
+  })
+
+/** Accept or reject; both change the queue, and an accept adds an item. */
+export function useDecideProposal(slug: string) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: async ({
+      n,
+      how,
+      allow_duplicate,
+    }: {
+      n: number
+      how: 'accept' | 'reject'
+      allow_duplicate?: boolean
+    }): Promise<{ item: { handle: string } | null }> => {
+      if (how === 'accept') return E.acceptProposal(slug, n, allow_duplicate === true)
+      await E.rejectProposal(slug, n)
+      return { item: null }
+    },
+    onSettled: () => invalidateItemScope(qc, slug, { counts: true }),
+  })
+}
 
 /** Identity of a review row: the edge id for conflicts, the pair id for duplicates, the handle otherwise. */
 export function reviewRowKey(row: ReviewRowOf[ReviewSection]): string {
@@ -1377,4 +1516,43 @@ export function useRekeyEmbeddingSecrets() {
     mutationFn: () => E.rekeyEmbeddingSecrets(),
     onSuccess: () => void qc.invalidateQueries({ queryKey: qk.embeddingConfig() }),
   })
+}
+
+// ---- the AI judge ----------------------------------------------------------------------------------------------
+
+/** The admin AI judge page's data (IA). */
+export const useJudgeConfig = (enabled = true) =>
+  useQuery({
+    queryKey: qk.judgeConfig(),
+    queryFn: ({ signal }) => E.getJudgeConfig({ signal }),
+    enabled,
+  })
+
+/** Where item text would go and whether a provider is usable: the project settings' judge switch (any user). */
+export const useJudgeStatus = (enabled = true) =>
+  useQuery({
+    queryKey: qk.judgeStatus(),
+    queryFn: ({ signal }) => E.getJudgeStatus({ signal }),
+    enabled,
+    staleTime: 30_000,
+  })
+
+export function usePutJudgeProvider() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (body: JudgeProviderPutRequest) => E.putJudgeProvider(body),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: qk.judge() }),
+  })
+}
+
+export function usePutJudgeSettings() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (body: JudgeSettings) => E.putJudgeSettings(body),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: qk.judge() }),
+  })
+}
+
+export function useTestJudge() {
+  return useMutation({ mutationFn: (body: JudgeTestRequest = {}) => E.testJudge(body) })
 }

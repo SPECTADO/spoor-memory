@@ -109,6 +109,8 @@ export interface ProjectJson {
     skills: { optional: string[] }
     /** Live agent sessions (0.9). Optional: a server before 0.9 leaves it out; read a missing one as on. */
     live?: { enabled: boolean }
+    /** Link scan (0.11): a server before 0.11 leaves it out; read a missing one as on. */
+    links?: { scan: { enabled: boolean; judge: boolean } }
   }
   /**
    * Effective role. Projects: the membership role, `admin` for an instance admin. `_shared`: `admin` for an
@@ -362,6 +364,11 @@ export interface WhoamiResponse {
   }
   user: { label: string }
   server: { version: string }
+  /**
+   * The linked providers this token reads right now (0.11: the user token's user is a member of them, or a service
+   * token was approved), with the link's write mode. Absent when there are none.
+   */
+  linked?: { slug: string; write_mode: 'none' | 'propose' }[]
 }
 
 // ---- audit (api.md 0.6 Actor, 10) ---------------------------------------------------------------------

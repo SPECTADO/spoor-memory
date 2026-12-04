@@ -41,6 +41,11 @@ you turn on an external embedding provider.
   vectors, reciprocal rank fusion), short handles such as `m42` instead of ids, one short text block per tool result.
 - **Links and a map.** Items link through `[[wikilinks]]` and typed relations (`refines`, `supports`, `depends_on`,
   `conflicts_with`). Each project has an interactive graph, and Spoor suggests links between related items.
+- **Linked projects.** An admin of one project can link it to another so that its agents read that project's memory
+  (read-only, ids like `billing:m42`, search and digest included); the other project's admin approves, sets whether agents
+  may file **proposals** that one of its humans accepts, and can revoke at any time. Spoor suggests links between the two
+  projects from embeddings alone, and an optional **AI judge** (off until an instance admin configures a model and both projects
+  switch it on) adds a one-line second opinion to those suggestions. Nothing becomes an edge without a person.
 - **Self-cleaning.** Memories nobody uses or verifies go stale after 30 days and are archived 90 days later. Observations
   expire. Near-duplicates are flagged. People work through a review queue.
 - **ADRs kept in step with the repository.** Decisions an agent records are drafted into `docs/adr/` as proposed ADRs on
@@ -663,7 +668,7 @@ and [docs/design/embedding-providers.md](docs/design/embedding-providers.md).
   and job pages in the web UI.
 - **Rate limiting** belongs in your reverse proxy; the app has none of its own.
 - **Outbound traffic.** With the local embedding provider, the only call the server makes on its own is the update
-  check, which `SPOOR_UPDATE_CHECK=off` stops.
+  check, which `SPOOR_UPDATE_CHECK=off` stops. Providers you configure add their own calls: embedding services get item text to embed, and the optional AI judge (off by default; 0.11) gets the text of candidate link pairs in projects that switched it on.
 
 TLS, proxies, restore, troubleshooting and releasing: [docs/operations.md](docs/operations.md).
 

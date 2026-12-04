@@ -379,8 +379,9 @@ export class ProjectRestoreService {
         })
       }
       await allowPurge(tx)
-      // revisions, chunks, edges (by source) and duplicate pairs cascade; inbound edges only come from the
-      // project itself (the edge scope trigger), so nothing outside the project points at these items
+      // revisions, chunks, edges (by source) and duplicate pairs cascade; inbound edges come from the project
+      // itself and, with an active link, from its consumers (the edge scope trigger): those dangle with the
+      // items and are linked again below, because the items keep their ids
       await tx.delete(items).where(eq(items.projectId, row.id))
       const imported = await importArchive(this.deps, {
         parsed,
@@ -390,6 +391,14 @@ export class ProjectRestoreService {
         tx,
         keepAudit: true,
       })
+      await tx.execute(sql`
+        UPDATE edges e SET dst_id = i.id
+          FROM items i
+         WHERE e.dst_project_id = ${row.id} AND e.dst_id IS NULL AND e.project_id <> ${row.id}
+           AND e.kind IN ('refines', 'supports', 'depends_on')
+           AND i.id::text = e.dst_ref AND i.project_id = ${row.id}
+           AND EXISTS (SELECT 1 FROM project_links l
+                        WHERE l.consumer_id = e.project_id AND l.provider_id = ${row.id} AND l.status = 'active')`)
       await writeAudit(tx, webActor(ctx), {
         projectId: row.id,
         action: 'project.restore',

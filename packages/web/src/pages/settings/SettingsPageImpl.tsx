@@ -1,5 +1,5 @@
 /**
- * Project administration (web-ui.md §8): `/settings` with tabs (General, Members, Tokens, Export and
+ * Project administration (web-ui.md §8): `/settings` with tabs (General, Members, Tokens, Links, Export and
  * import, Audit, Danger zone), plus the standalone `/members`, `/tokens` and `/audit` routes that render the
  * same panels. The shared space has no members, tokens or delete.
  */
@@ -24,11 +24,12 @@ import {
 import { AuditPanel } from './AuditPanel'
 import { EmbeddingPanel } from './EmbeddingPanel'
 import { ExportImportPanel } from './ExportImportPanel'
+import { LinksPanel } from './LinksPanel'
 import { MembersPanel } from './MembersPanel'
 import { SettingsForm } from './SettingsForm'
 import { TokensPanel } from './TokensPanel'
 
-type Tab = 'general' | 'members' | 'tokens' | 'data' | 'audit' | 'danger'
+type Tab = 'general' | 'members' | 'tokens' | 'links' | 'data' | 'audit' | 'danger'
 
 export function SettingsPageImpl() {
   return (
@@ -51,6 +52,7 @@ function SettingsBody() {
       : ([
           { key: 'members', label: 'Members' },
           { key: 'tokens', label: 'Tokens' },
+          { key: 'links', label: 'Links' },
         ] as const)),
     { key: 'data', label: 'Export and import' },
     { key: 'audit', label: 'Audit log' },
@@ -77,6 +79,7 @@ function SettingsBody() {
       )}
       {tab === 'members' && <MembersPanel slug={slug} />}
       {tab === 'tokens' && <TokensPanel slug={slug} />}
+      {tab === 'links' && <LinksPanel slug={slug} />}
       {tab === 'data' && <ExportImportPanel slug={slug} />}
       {tab === 'audit' && <AuditPanel slug={slug} />}
       {tab === 'danger' && <DangerZone project={project.data} />}

@@ -23,6 +23,7 @@ export {
   bearerAuth,
   bearerTokenOf,
   clientNameFromUserAgent,
+  linkedProjectsOf,
   requireBearer,
 } from './bearer.js'
 export { type BootstrapResult, bootstrapAdmin } from './bootstrap.js'

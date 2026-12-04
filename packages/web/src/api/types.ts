@@ -24,6 +24,19 @@ import type {
   InviteCreateRequest,
   ItemSummary,
   LastRequestJson,
+  LinkedProjectJson,
+  LinkedProjectsResponse,
+  LinkJson,
+  LinkRequestResponse,
+  LinkSuggestionAcceptResponse,
+  LinkSuggestionJson,
+  LinkSuggestionKind,
+  LinkSuggestionState,
+  LinkSuggestionsResponse,
+  LinksResponse,
+  LinkTokenJson,
+  LinkTokensResponse,
+  LinkWriteMode,
   LiveAgentJson,
   LiveAllProject,
   LiveAllResponse,
@@ -42,6 +55,10 @@ import type {
   ProjectListItem,
   ProjectPatchRequest,
   ProjectRole,
+  ProposalAcceptResponse,
+  ProposalJson,
+  ProposalStatus,
+  ProposalsResponse,
   ProviderKind,
   ProviderState,
   ProviderStatusJson,
@@ -97,6 +114,19 @@ export type {
   DeviceApproveResponse,
   ItemSummary,
   LastRequestJson,
+  LinkedProjectJson,
+  LinkedProjectsResponse,
+  LinkJson,
+  LinkRequestResponse,
+  LinkSuggestionAcceptResponse,
+  LinkSuggestionJson,
+  LinkSuggestionKind,
+  LinkSuggestionState,
+  LinkSuggestionsResponse,
+  LinksResponse,
+  LinkTokenJson,
+  LinkTokensResponse,
+  LinkWriteMode,
   LiveAgentJson,
   LiveAllProject,
   LiveAllResponse,
@@ -112,6 +142,10 @@ export type {
   ProjectListItem,
   ProjectPatchRequest,
   ProjectRole,
+  ProposalAcceptResponse,
+  ProposalJson,
+  ProposalStatus,
+  ProposalsResponse,
   RequestKind,
   RequestRowJson,
   RequestSurface,
@@ -352,6 +386,10 @@ export interface EdgeJson {
   /** `null` for a dangling wikilink (see `dst_ref`). */
   other: ItemSummary | null
   dst_ref?: string
+  /** A relation into a linked project the viewer cannot read: no slug, no title, no ref (0.11). */
+  no_access?: true
+  /** A backlink written by another project (0.11): a provider admin may remove it. */
+  foreign?: true
 }
 export interface EdgesResponse {
   outgoing: EdgeJson[]
@@ -368,6 +406,8 @@ export interface SearchParams {
   limit?: number
   include_shared?: boolean
   include_inactive?: boolean
+  /** `own`: this project and shared only; a linked slug: only that provider (0.11). */
+  project?: string
 }
 export interface SearchHit {
   item: ItemSummary
@@ -737,3 +777,20 @@ export interface EmbeddingPullFilters {
   status?: PullStatus
   open?: boolean
 }
+
+// ---- the AI judge (0.11, project-links.md section 11) ----------------------------------------------------------
+export type {
+  JudgeConfigResponse,
+  JudgeDestinationJson,
+  JudgeKind,
+  JudgeProviderJson,
+  JudgeProviderPutRequest,
+  JudgeSettings,
+  JudgeStatusResponse,
+  JudgeTestRequest,
+  JudgeTestResponse,
+  JudgeUsageDayJson,
+  JudgeUsageProjectJson,
+  JudgeVerdict,
+} from '@spoor/shared'
+export { JUDGE_KIND_NEEDS_SECRET, JUDGE_KIND_NEEDS_URL, JUDGE_KINDS } from '@spoor/shared'

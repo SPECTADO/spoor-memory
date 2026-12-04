@@ -6,10 +6,10 @@
 
 import { type FormEvent, useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router'
-import { useSearch } from '../api/hooks'
+import { useLinked, useSearch } from '../api/hooks'
 import type { SearchHit, Space } from '../api/types'
 import { ItemBadges } from '../components/browse/ItemBadges'
-import { useProjectSlug } from '../lib/paths'
+import { isShared, useProjectSlug } from '../lib/paths'
 import { ALL_SPACES } from '../lib/spaces'
 import { useSearchParamsState } from '../lib/useSearchParamsState'
 import {
@@ -23,7 +23,7 @@ import {
   Select,
   SkeletonRows,
 } from '../ui'
-import { summaryPath } from './item/common'
+import { isForeignHandle, summaryPath } from './item/common'
 
 export const SEARCH_DEBOUNCE_MS = 250
 
@@ -34,6 +34,10 @@ export function SearchPage() {
   const spaceParam = params.get('space') as Space | null
   const space = spaceParam && ALL_SPACES.includes(spaceParam) ? spaceParam : undefined
   const includeInactive = params.get('inactive') === '1'
+  // `own`: this project and shared only; a linked slug: only that provider (api.md §6, project-links.md §5b)
+  const projectParam = params.get('project') ?? ''
+  const linked = useLinked(slug, !isShared(slug))
+  const readable = (linked.data?.linked ?? []).filter((l) => l.readable)
 
   const [draft, setDraft] = useState(q)
   // follow the URL (the shell's search box navigates here with a new ?q=)
@@ -63,6 +67,7 @@ export function SearchPage() {
     q: q.trim(),
     ...(space ? { space } : {}),
     ...(includeInactive ? { include_inactive: true } : {}),
+    ...(projectParam ? { project: projectParam } : {}),
   })
   const hits = search.data?.items ?? []
 
@@ -75,7 +80,7 @@ export function SearchPage() {
     <section>
       <PageHeader
         title="Search"
-        description="Keyword and meaning search across this project and shared knowledge."
+        description={`Keyword and meaning search across this project, shared knowledge${readable.length > 0 ? ' and the linked projects you can read' : ''}.`}
       />
       <form onSubmit={submit} className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-end">
         <Input
@@ -100,6 +105,18 @@ export function SearchPage() {
             { value: 'skills', label: 'Skills' },
           ]}
         />
+        {readable.length > 0 && (
+          <Select
+            label="Project"
+            value={projectParam}
+            onChange={(e) => update({ project: e.target.value || null })}
+            options={[
+              { value: '', label: 'This project and linked' },
+              { value: 'own', label: 'Only this project' },
+              ...readable.map((l) => ({ value: l.slug, label: `Only ${l.slug}` })),
+            ]}
+          />
+        )}
         <Checkbox
           className="pb-2"
           label="Include inactive"
@@ -131,6 +148,12 @@ export function SearchPage() {
               <p className="mb-2 text-sm text-muted" aria-live="polite">
                 {hits.length} {hits.length === 1 ? 'result' : 'results'}
               </p>
+              {hits.some((h) => isForeignHandle(h.item.handle)) && (
+                <p className="mb-2 text-sm text-muted">
+                  Hits marked <span className="font-mono">linked</span> come from a linked project: read-only
+                  references written by another team, not rules of this project. Only strong matches count.
+                </p>
+              )}
               <ol
                 className="divide-y divide-border rounded-md border border-border"
                 aria-label="Search results"
@@ -160,6 +183,7 @@ function Hit({ hit }: { hit: SearchHit }) {
           {item.title}
         </Link>
         <Badge>{item.space}</Badge>
+        {isForeignHandle(item.handle) && <Badge tone="accent">linked: {item.project}</Badge>}
         <ItemBadges item={item} />
       </div>
       {hit.snippet && <p className="mt-1 text-sm break-words text-muted">{hit.snippet}</p>}

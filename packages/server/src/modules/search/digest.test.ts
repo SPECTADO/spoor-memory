@@ -11,6 +11,8 @@ import {
   formatDigestLine,
   formatSkillNameLine,
   headerLine,
+  type LinkedDigestEntry,
+  linkedSection,
   orderLibrary,
   rollUpLine,
   SKILL_LINE_MAX,
@@ -887,5 +889,94 @@ describe('Skills tier (ADR-0044)', () => {
     expect(tierCap('skills', 1000, 600, has({ skills: true, 3: true }))).toBe(150)
     // skills count as a later tier for the library
     expect(tierCap(0, 1000, 0, has({ 0: true, skills: true }))).toBe(150)
+  })
+})
+
+describe('Linked projects section (project-links.md section 5c)', () => {
+  const link = (slug: string, over: Partial<LinkedDigestEntry> = {}): LinkedDigestEntry => ({
+    slug,
+    title: `${slug} service`,
+    items: 214,
+    writeMode: 'none',
+    ...over,
+  })
+
+  it('prints the header and one line per project before the Library, with the exact wording', () => {
+    const out = buildDigest(
+      input(
+        { 0: [cand({ space: 'library', handle: 'L1', title: 'Rules' })], 1: [cand()] },
+        { linked: [link('billing', { writeMode: 'propose' }), link('design-system', { items: 1 })] },
+      ),
+    )
+    const lines = out.text.split('\n')
+    const at = lines.indexOf('## Linked projects (read-only; ids billing:m42; search with project="billing")')
+    expect(at).toBe(2)
+    expect(lines[at + 1]).toBe(
+      '- billing · billing service · 214 items · writes become proposals a billing human accepts',
+    )
+    expect(lines[at + 2]).toBe('- design-system · design-system service · 1 item · read only')
+    expect(lines.findIndex((l) => l.startsWith('## Library'))).toBeGreaterThan(at + 2)
+  })
+
+  it('is absent without links, and the digest is byte-identical to one without the option', () => {
+    const tiers = { 1: [cand(), cand()], 5: [cand()] }
+    const a = buildDigest(input(tiers))
+    const b = buildDigest(input(tiers, { linked: [] }))
+    expect(b.text).toBe(a.text)
+    expect(a.text).not.toContain('Linked projects')
+  })
+
+  it('keeps est(text) <= budget at every budget, with five links and full tiers', () => {
+    const many = Array.from({ length: 5 }, (_, i) => link(`proj-${i}`, { writeMode: 'propose' }))
+    for (let budget = 200; budget <= 3000; budget += 37) {
+      const tiers = {
+        0: Array.from({ length: 20 }, () => cand({ space: 'library' as const })),
+        1: Array.from({ length: 30 }, () => cand()),
+        2: Array.from({ length: 20 }, () => cand()),
+        3: Array.from({ length: 20 }, () => cand()),
+        4: Array.from({ length: 15 }, () => cand()),
+        5: Array.from({ length: 30 }, () => cand()),
+      }
+      const out = buildDigest(input(tiers, { budget, linked: many, query: 'q' }))
+      expect(estimateTokens(out.text), `budget ${budget}`).toBeLessThanOrEqual(budget)
+      expect(lineSum(out.text), `budget ${budget}`).toBeLessThanOrEqual(budget)
+    }
+  })
+
+  it('never prints a foreign line without the Linked projects section, at any budget', () => {
+    const foreign = cand({ handle: 'billing:m1', title: 'Invoice rounding is half up', foreign: true })
+    const own = cand({ handle: 'm2', title: 'Own fact' })
+    for (let budget = 200; budget <= 400; budget += 10) {
+      const out = buildDigest(
+        input({ 4: [foreign, own] }, { budget, query: 'invoice', linked: [link('billing')] }),
+      )
+      if (!out.text.includes('## Linked projects'))
+        expect(out.text, `budget ${budget}`).not.toContain('billing:m1')
+      else expect(out.text).toContain('billing:m1')
+    }
+    // the section is dropped at the smallest budget while an own line still prints
+    const small = buildDigest(
+      input({ 4: [foreign, own] }, { budget: 200, query: 'invoice', linked: [link('billing')] }),
+    )
+    expect(small.text).not.toContain('billing:m1')
+  })
+
+  it('takes about 8 % of the room: more lines than that become one roll-up line', () => {
+    const many = Array.from({ length: 5 }, (_, i) => link(`proj-${i}`, { writeMode: 'propose' }))
+    const lines = linkedSection(many, 1000)
+    expect(lines.at(-1)).toMatch(/^\+\d+ more linked projects/)
+    expect(lines.length).toBeLessThan(1 + many.length + 1)
+    expect(estimateTokens(`${lines.join('\n')}\n`)).toBeLessThanOrEqual(1000 * 0.08 + 40)
+    // a budget too small for the header and a line drops the section instead of starving the tiers
+    expect(linkedSection(many, 40)).toEqual([])
+  })
+
+  it('does not shrink tiers 0 to 2 below their shares: the section is paid from the reserve', () => {
+    const tiers = { 1: Array.from({ length: 40 }, () => cand()), 5: Array.from({ length: 40 }, () => cand()) }
+    const plain = buildDigest(input(tiers, { budget: 2000 }))
+    const withLinks = buildDigest(input(tiers, { budget: 2000, linked: [link('billing')] }))
+    const pinned = (t: string) => t.split('\n').filter((l) => /^m\d+ \[fact\]/.test(l)).length
+    expect(withLinks.items.length).toBeGreaterThan(0)
+    expect(pinned(withLinks.text)).toBeGreaterThanOrEqual(pinned(plain.text) - 4)
   })
 })

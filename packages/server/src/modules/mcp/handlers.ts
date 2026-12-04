@@ -9,7 +9,7 @@ import type { CallToolResult } from '@modelcontextprotocol/server'
 import { EDGE_KINDS, type RelatedItem, spaces } from '@spoor/shared'
 import type { Logger } from 'pino'
 import type { z } from 'zod'
-import { type AuthContext, actorLabel } from '../../lib/auth-context.js'
+import { type AuthContext, actorLabel, type LinkedProject, linksAsUsable } from '../../lib/auth-context.js'
 import { ApiError, loggableError } from '../../lib/errors.js'
 import type { Space } from '../../ports.js'
 import { assertCan, bearerPrincipal } from '../auth/index.js'
@@ -18,6 +18,7 @@ import {
   type Caller,
   handleOf,
   type ItemService,
+  isForeign,
   itemHandle,
   type LoadedItem,
   markedHandle,
@@ -25,14 +26,21 @@ import {
   type RefusedDuplicate,
   viewOf,
 } from '../items/index.js'
+import type { ProposalInput, ProposalService } from '../proposals/index.js'
 import { common, type RequestLog, type RequestNote } from '../requests/index.js'
-import { type ContextService, formatSearchResults, type SearchService } from '../search/index.js'
+import {
+  type ContextService,
+  formatSearchResults,
+  type SearchService,
+  searchHitHandle,
+} from '../search/index.js'
 import {
   apiErrorText,
   duplicateText,
   errorText,
   FRAMING_LINE,
   fail,
+  foreignLine,
   getItemText,
   graphBlock,
   type LinkView,
@@ -62,6 +70,8 @@ export interface McpServices {
   search: SearchService
   context: ContextService
   logger: Logger
+  /** Files proposals into linked projects; absent in unit tests of a single handler. */
+  proposals?: ProposalService
   /** The request log; absent in unit tests of a single handler. */
   requests?: RequestLog
   /**
@@ -79,6 +89,8 @@ export interface McpAuthExtra {
   sharedProjectId: string | null
   role: AuthContext['role']
   actorLabel: string
+  /** The linked providers this token may read, as computed for this request (ADR-0012). */
+  linked: LinkedProject[]
   /** The request's AuthContext, with `clientName` = the client label (the session's, or the request's own). */
   auth: AuthContext & { project: NonNullable<AuthContext['project']> }
   requestId: string
@@ -108,6 +120,7 @@ export function buildAuthExtra(
     sharedProjectId,
     role: auth.role,
     actorLabel: actorLabel(auth),
+    linked: auth.linked ?? [],
     auth,
     requestId,
   }
@@ -144,12 +157,23 @@ async function relatedOf(
   s: McpServices,
   caller: Caller,
   item: LoadedItem | string,
+  note: RequestNote,
   excludeIds: string[] = [],
 ): Promise<RelatedView[] | null> {
   try {
     const row = typeof item === 'string' ? await s.items.load(caller, item, 'read') : item
     const res = await s.items.relatedByProbe(caller, { item: row, excludeIds }, RELATED_SHOWN)
-    return res.note ? null : res.items.map(relatedView)
+    if (res.note) return null
+    // a linked provider's handle and title shown here is a read of it: its own request-log row, handles only
+    const bySlug = new Map((caller.ctx.linked ?? []).map((l) => [l.slug, l.projectId]))
+    const reads: { projectId: string; handles: string[] }[] = []
+    for (const r of res.items) {
+      const at = r.item.handle.indexOf(':')
+      const projectId = at > 0 ? bySlug.get(r.item.handle.slice(0, at)) : undefined
+      if (projectId) reads.push({ projectId, handles: [r.item.handle.slice(at + 1)] })
+    }
+    addProviderReads(note, reads)
+    return res.items.map(relatedView)
   } catch (err) {
     const id = typeof item === 'string' ? item : item.id
     s.logger.warn({ err: loggableError(err), item: id }, 'related items lookup failed')
@@ -169,7 +193,7 @@ async function relatedHint(
   excludeIds: string[],
   note: RequestNote,
 ): Promise<string[]> {
-  const related = await relatedOf(s, caller, item, excludeIds)
+  const related = await relatedOf(s, caller, item, note, excludeIds)
   if (related === null) return []
   note.data = { ...note.data, related: related.length }
   const line = relatedLine(from, related)
@@ -206,10 +230,51 @@ type Relation = NonNullable<z.output<typeof rememberInput>['relations']>[number]
  * Resolve a create's `relations` up front (the service resolves them again in its transaction): the targets
  * for the `note: linked` echo, each distinct (kind, target) once, as the service writes them.
  */
-async function createRelations(s: McpServices, caller: Caller, relations: Relation[] | undefined) {
+/**
+ * A target in a linked project was read to resolve it: the provider's own request-log row, handles only (the same
+ * row as for spoor_relate). Shared by the create and the update paths of the write tools that take `relations`.
+ */
+function noteProviderReads(caller: Caller, targets: readonly { to: LoadedItem }[], note: RequestNote): void {
+  const view = viewOf(caller.project, true)
+  const byProject = new Map<string, Set<string>>()
+  for (const r of targets) {
+    if (!isForeign(r.to, view)) continue
+    const handles = byProject.get(r.to.projectId) ?? new Set<string>()
+    handles.add(handleOf(r.to, { projectId: r.to.projectId, projectIsShared: false }))
+    byProject.set(r.to.projectId, handles)
+  }
+  addProviderReads(
+    note,
+    [...byProject].map(([projectId, handles]) => ({ projectId, handles: [...handles] })),
+  )
+}
+
+/** Merge provider reads into the request note: one entry per provider, each handle once. */
+function addProviderReads(
+  note: RequestNote,
+  reads: readonly { projectId: string; handles: string[] }[],
+): void {
+  if (reads.length === 0) return
+  const merged = new Map((note.providers ?? []).map((p) => [p.projectId, new Set(p.handles)]))
+  for (const r of reads) {
+    const set = merged.get(r.projectId) ?? new Set<string>()
+    for (const h of r.handles) set.add(h)
+    merged.set(r.projectId, set)
+  }
+  note.providers = [...merged].map(([projectId, handles]) => ({ projectId, handles: [...handles] }))
+}
+
+async function createRelations(
+  s: McpServices,
+  caller: Caller,
+  relations: Relation[] | undefined,
+  note: RequestNote,
+) {
   if (!relations?.length) return []
+  const targets = await s.items.relationTargets(caller, relations)
+  noteProviderReads(caller, targets, note)
   const seen = new Set<string>()
-  return (await s.items.relationTargets(caller, relations)).filter((r) => {
+  return targets.filter((r) => {
     const key = `${r.kind}:${r.to.id}`
     if (seen.has(key)) return false
     seen.add(key)
@@ -218,7 +283,7 @@ async function createRelations(s: McpServices, caller: Caller, relations: Relati
 }
 
 const linkedLines = (caller: Caller, rels: readonly { kind: string; to: LoadedItem }[]) =>
-  rels.map((r) => `note: linked ${r.kind}→${handleOf(r.to, viewOf(caller.project))}`)
+  rels.map((r) => `note: linked ${r.kind}→${handleOf(r.to, viewOf(caller.project, true))}`)
 
 type Handler<S extends z.ZodType> = (
   args: z.output<S>,
@@ -289,8 +354,11 @@ export function contextTool(s: McpServices): Handler<typeof contextInput> {
       query: a.query ?? null,
       files: a.files ?? [],
       includeShared: a.include_shared,
+      // a token below editor cannot propose: the digest says read only
+      linked: linksAsUsable(x.linked, x.role),
     })
     note.handles = res.items
+    if (res.providers.length > 0) note.providers = res.providers
     return res.text.replace(/\n$/, '')
   }
 }
@@ -300,7 +368,7 @@ export function searchTool(s: McpServices): Handler<typeof searchInput> {
     note.query = a.query
     note.space = a.space ?? null
     note.memoryType = a.type ?? null
-    note.data = { tags: a.tags, limit: a.limit }
+    note.data = { tags: a.tags, limit: a.limit, ...(a.project ? { project: a.project } : {}) }
     const res = await s.search.search({
       projectId: x.projectId,
       query: a.query,
@@ -310,19 +378,29 @@ export function searchTool(s: McpServices): Handler<typeof searchInput> {
       limit: a.limit,
       includeShared: a.include_shared,
       includeInactive: a.include_inactive,
+      linked: x.linked,
+      project: a.project,
     })
-    note.handles = res.hits.map((h) => itemHandle(h, h.shared))
-    return formatSearchResults(a.query, res)
+    note.handles = res.hits.map(searchHitHandle)
+    // the provider's own row: the project was searched; the handles of its hits as it writes them
+    if (res.searched.length > 0) {
+      note.providers = res.searched.map((p) => ({
+        projectId: p.projectId,
+        handles: res.hits.filter((h) => h.linkedSlug === p.slug).map((h) => itemHandle(h, false)),
+      }))
+    }
+    return formatSearchResults(a.query, res, foreignLine)
   }
 }
 
 export function getTool(s: McpServices): Handler<typeof getInput> {
   return async (a, x, note) => {
     const caller = callerOf(x)
-    const view = viewOf(caller.project)
+    const view = viewOf(caller.project, x.linked.length > 0)
     const blocks: string[] = []
     const found: string[] = []
     const rows: LoadedItem[] = []
+    const providerHandles = new Map<string, string[]>()
     // read at most once per call, and only when a skill is asked for
     let activeIds: Set<string> | null | undefined
     const skillActive = async (row: LoadedItem): Promise<boolean> => {
@@ -344,8 +422,14 @@ export function getTool(s: McpServices): Handler<typeof getInput> {
         }
         throw err
       }
+      // an item of a linked project: reference only, never active, nothing written to the provider's rows
+      const foreign = isForeign(row, view)
+      if (foreign) {
+        const own = handleOf(row, { projectId: row.projectId, projectIsShared: false })
+        providerHandles.set(row.projectId, [...(providerHandles.get(row.projectId) ?? []), own])
+      }
       // links on a shared item are limited to shared items and the caller's own project (mcp.md section 6)
-      const edges = await s.items.edges(caller, row.id, [caller.project.id])
+      const edges = await s.items.edges(caller, foreign ? ref : row.id, [caller.project.id])
       const links: LinkView[] = [
         ...edges.outgoing.map((e) => ({
           kind: e.kind,
@@ -354,6 +438,7 @@ export function getTool(s: McpServices): Handler<typeof getInput> {
           title: e.other?.title ?? null,
           provenance: e.other?.provenance ?? null,
           ref: 'dst_ref' in e ? (e.dst_ref as string | null) : null,
+          ...('no_access' in e ? { noAccess: true } : {}),
         })),
         ...edges.incoming.map((e) => ({
           kind: e.kind,
@@ -363,9 +448,10 @@ export function getTool(s: McpServices): Handler<typeof getInput> {
           provenance: e.other?.provenance ?? null,
         })),
       ]
-      const seeAlso = (await relatedOf(s, caller, row)) ?? []
+      // related items and the map walk are the caller's own project; a foreign item has neither (later slices)
+      const seeAlso = foreign ? [] : ((await relatedOf(s, caller, row, note)) ?? [])
       let graph: string | null = null
-      if (a.depth > 0) {
+      if (a.depth > 0 && !foreign) {
         // the focus walk with the map's default filters (contract §6 v)
         const g = await s.items.graph(
           caller,
@@ -406,7 +492,8 @@ export function getTool(s: McpServices): Handler<typeof getInput> {
             lastVerifiedAt: row.lastVerifiedAt,
             expiresAt: row.expiresAt,
             sourcePath: row.sourcePath,
-            ...(row.space === 'skills' ? { skillActive: await skillActive(row) } : {}),
+            ...(foreign ? { foreignSlug: row.projectSlug } : {}),
+            ...(row.space === 'skills' ? { skillActive: foreign ? false : await skillActive(row) } : {}),
           },
           links,
           { offset: a.offset, maxChars: a.max_chars },
@@ -417,11 +504,16 @@ export function getTool(s: McpServices): Handler<typeof getInput> {
       rows.push(row)
     }
     note.handles = rows.map((r) => handleOf(r, view))
+    addProviderReads(
+      note,
+      [...providerHandles].map(([projectId, handles]) => ({ projectId, handles })),
+    )
     note.space = common(rows.map((r) => r.space))
     note.memoryType = common(rows.map((r) => r.type))
     if (a.depth > 0) note.data = { depth: a.depth }
     if (found.length === 0) note.outcome = 'not_found'
-    await s.items.touchUsed(found)
+    // a foreign item is never touched: reading it writes nothing to the provider's rows
+    await s.items.touchUsed(rows.filter((r) => !isForeign(r, view)).map((r) => r.id))
     const text = [FRAMING_LINE, ...blocks].join('\n')
     return found.length === 0 ? fail(text) : ok(text)
   }
@@ -429,14 +521,48 @@ export function getTool(s: McpServices): Handler<typeof getInput> {
 
 // ---- write tools ----------------------------------------------------------------------------------------
 
+/**
+ * `project=<slug>` on a write tool (0.11): file a proposal in the linked project instead of writing. The reply says in
+ * plain words that nothing is stored, who must accept, the link to give to the user, and that the user is told.
+ */
+async function proposeInto(
+  s: McpServices,
+  x: McpAuthExtra,
+  note: RequestNote,
+  op: 'remember' | 'decide',
+  slug: string,
+  input: ProposalInput,
+): Promise<string> {
+  assertWriter(x)
+  if (!s.proposals) throw new Error('proposals are not available')
+  note.data = { ...note.data, propose: slug }
+  const filed = await s.proposals.file(x.auth, slug, op, input)
+  // the provider's own request-log row: the proposal handle only, no text
+  note.providers = [{ projectId: filed.projectId, handles: [`P${filed.number}`] }]
+  const where = filed.url
+    ? `open ${filed.url}`
+    : `open ${filed.path} on the Spoor server (no public URL is configured, so only the path is known)`
+  return [
+    `PROPOSED ${slug}#P${filed.number} [${op === 'decide' ? 'dec' : 'mem'}]: NOT stored yet. A human of ${slug} must accept it first.`,
+    `note: review link: ${filed.url ?? filed.path}`,
+    `note: tell the user now: pass on this message and the link (${where}); it waits there for 30 days`,
+    `note: ids in relations were read in ${slug}, not in this project`,
+  ].join('\n')
+}
+
 export function rememberTool(s: McpServices): Handler<typeof rememberInput> {
   return async (a, x, note) => {
+    if (a.project !== undefined) {
+      note.space = 'memories'
+      note.memoryType = a.type ?? 'fact'
+      return proposeInto(s, x, note, 'remember', a.project, a)
+    }
     assertWriter(x)
     const caller = callerOf(x)
     note.space = 'memories'
     if (a.id === undefined) {
       note.memoryType = a.type ?? 'fact'
-      const rels = await createRelations(s, caller, a.relations)
+      const rels = await createRelations(s, caller, a.relations, note)
       const res = await s.items.create(
         caller,
         'memories',
@@ -509,6 +635,7 @@ async function updateTail(
   res: Awaited<ReturnType<ItemService['update']>>,
   note: RequestNote,
 ): Promise<string[]> {
+  noteProviderReads(caller, res.relations, note)
   const added = res.relations.filter((r) => r.changed)
   const lines = linkedLines(caller, added)
   // the related lookup reloads the item inside its best-effort path: the update is committed already
@@ -526,6 +653,11 @@ export const REMEMBER_HINTS = {
 
 export function decideTool(s: McpServices): Handler<typeof decideInput> {
   return async (a, x, note) => {
+    if (a.project !== undefined) {
+      note.space = 'memories'
+      note.memoryType = 'decision'
+      return proposeInto(s, x, note, 'decide', a.project, a)
+    }
     assertWriter(x)
     note.space = 'memories'
     note.memoryType = 'decision'
@@ -548,7 +680,7 @@ export function decideTool(s: McpServices): Handler<typeof decideInput> {
         })
       }
     }
-    const rels = await createRelations(s, caller, a.relations)
+    const rels = await createRelations(s, caller, a.relations, note)
     const res = await s.items.create(
       caller,
       'memories',
@@ -601,7 +733,7 @@ export function docWriteTool(s: McpServices): Handler<typeof docWriteInput> {
     const caller = callerOf(x)
     note.space = 'docs'
     if (a.id === undefined) {
-      const rels = await createRelations(s, caller, a.relations)
+      const rels = await createRelations(s, caller, a.relations, note)
       const res = await s.items.create(
         caller,
         'docs',
@@ -689,10 +821,19 @@ export function relateTool(s: McpServices): Handler<typeof relateInput> {
   return async (a, x, note) => {
     assertWriter(x)
     const caller = callerOf(x)
-    const view = viewOf(caller.project)
+    const view = viewOf(caller.project, true)
     const res = await s.items.relate(caller, a.from, a.kind, a.to, a.remove)
     const edge = `${handleOf(res.from, view)} ${a.kind} ${handleOf(res.to, view)}`
     note.handles = [handleOf(res.from, view), handleOf(res.to, view)]
+    // a target in a linked project was read to resolve it: the provider's own request-log row, handles only
+    if (isForeign(res.to, view)) {
+      note.providers = [
+        {
+          projectId: res.to.projectId,
+          handles: [handleOf(res.to, { projectId: res.to.projectId, projectIsShared: false })],
+        },
+      ]
+    }
     note.data = { kind: a.kind, remove: a.remove || undefined }
     if (!res.changed) return `OK unchanged ${edge}`
     return a.remove ? `OK removed ${edge}` : `OK ${edge}`

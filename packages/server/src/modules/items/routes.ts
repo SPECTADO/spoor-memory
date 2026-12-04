@@ -12,7 +12,7 @@ import type { ServerDeps } from '../../lib/deps.js'
 import { ApiError } from '../../lib/errors.js'
 import { readJson, readQuery, uuidOr404 } from '../../lib/validate.js'
 import type { AppEnv } from '../../types.js'
-import { assertCan, bearerPrincipal, requireBearer, requireUser } from '../auth/index.js'
+import { assertCan, bearerPrincipal, linkedProjectsOf, requireBearer, requireUser } from '../auth/index.js'
 import { loadProjectAccess, type ProjectAccess } from '../projects/index.js'
 import { admitted, pushFlags } from './admission.js'
 import type { PushService } from './push.js'
@@ -41,7 +41,11 @@ const webCaller = (a: ProjectAccess): Caller => ({
   ctx: a.ctx,
   via: 'web',
   project: { id: a.project.id, slug: a.project.slug, kind: a.project.kind },
-  rights: { item: a.can('item.write'), library: a.can('library.write') },
+  rights: {
+    item: a.can('item.write'),
+    library: a.can('library.write'),
+    incoming: a.can('edge.remove_incoming'),
+  },
 })
 
 function spaceOf(c: Context<AppEnv>) {
@@ -70,6 +74,22 @@ export function itemRoutes(deps: ServerDeps, items: ItemService) {
     return webCaller(a)
   }
   const ref = (c: Context<AppEnv>) => c.req.param('ref') ?? ''
+  // a cookie caller reads a linked project like a user token does: through an active link, while the user is a
+  // member of the provider (an instance admin counts as one), computed per request (0.11)
+  const withLinked = async (a: ProjectAccess, caller: Caller): Promise<Caller> => ({
+    ...caller,
+    ctx: {
+      ...caller.ctx,
+      linked:
+        a.project.kind === 'shared'
+          ? []
+          : await linkedProjectsOf(deps.db, a.project.id, {
+              kind: 'user',
+              userId: a.ctx.user.id,
+              isAdmin: a.ctx.user.isAdmin,
+            }),
+    },
+  })
 
   return (
     new Hono<AppEnv>()
@@ -159,22 +179,26 @@ export function itemRoutes(deps: ServerDeps, items: ItemService) {
         const a = await access(c)
         a.assert('project.read')
         const members = await items.memberProjectIds(a.ctx.user.id, a.ctx.user.isAdmin)
-        return c.json(await items.edges(webCaller(a), ref(c), members))
+        return c.json(await items.edges(await withLinked(a, webCaller(a)), ref(c), members))
       })
       .get('/projects/:slug/graph', async (c) => {
         const a = await access(c)
         a.assert('project.read')
         const q = readQuery(c, graphQuery)
         const members = await items.memberProjectIds(a.ctx.user.id, a.ctx.user.isAdmin)
-        return c.json(await items.graph(webCaller(a), q, members))
+        return c.json(await items.graph(await withLinked(a, webCaller(a)), q, members))
       })
       .get('/projects/:slug/items/:ref/related', async (c) => {
-        const caller = await reader(c)
+        const a = await access(c)
+        a.assert('project.read')
+        const caller = await withLinked(a, webCaller(a))
         const q = readQuery(c, relatedQuery)
         return c.json(await items.related(caller, ref(c), q.limit))
       })
       .post('/projects/:slug/items/:ref/edges', async (c) => {
-        const caller = await writer(c)
+        const a = await access(c)
+        if (!a.can('library.write')) a.assert('item.write')
+        const caller = await withLinked(a, webCaller(a))
         const b = await readJson(c, edgeCreateRequest)
         const r = await items.relate(caller, ref(c), b.kind, b.to)
         return c.json({ edge: r.edge }, r.changed ? 201 : 200)

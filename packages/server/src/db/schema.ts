@@ -16,6 +16,12 @@
  *   0014_embedding_queue.sql    per-chunk embedding state, pending indexes, dims repair, model health (0.10)
  *   0015_embedding_providers.sql  provider and model tables, the circular deferrable default-model FK, the
  *                               built-in `local` rows (0.10)
+ *   0017_project_links.sql      generated tables `project_links` and `project_link_tokens`, then by hand: the
+ *                               reserved-slug clash check and CHECK, the no-`_shared` link trigger, the service
+ *                               token scope trigger (0.11)
+ *   0019_proposals.sql          generated: `proposals` and `item_revisions.origin` (0.11)
+ *   0021_link_suggestions.sql   generated: `link_suggestions` and `link_scan_cursors` (0.11)
+ *   0022_judge.sql              generated: `judge_providers` and `judge_usage` (the AI judge, 0.11)
  * Enum-like columns are `text` + CHECK (as in the design), not Postgres enum types, so adding a value
  * is a one-line migration. The value lists are exported for the services and for zod schemas.
  */
@@ -43,6 +49,7 @@ import {
 
 // ---- value lists ---------------------------------------------------------------------------------
 
+export const LINK_SUGGESTION_STATES = ['open', 'accepted', 'dismissed'] as const
 export const PROJECT_KINDS = ['project', 'shared'] as const
 export const ROLES = ['admin', 'editor', 'viewer'] as const
 export const TOKEN_ROLES = ['editor', 'viewer'] as const
@@ -67,6 +74,10 @@ export const EDGE_KINDS = [
   'drafted_from',
   'wikilink',
 ] as const
+export const LINK_STATUSES = ['pending', 'active', 'revoked'] as const
+export const LINK_WRITE_MODES = ['none', 'propose'] as const
+export const PROPOSAL_STATUSES = ['pending', 'accepted', 'rejected', 'expired'] as const
+export const PROPOSAL_OPS = ['remember', 'decide'] as const
 export const JOB_STATUSES = ['running', 'ok', 'error'] as const
 export const REQUEST_KINDS = ['read', 'write'] as const
 export const REQUEST_SURFACES = ['mcp', 'cli'] as const
@@ -198,7 +209,7 @@ export const projects = pgTable(
     check(
       'projects_slug_check',
       raw(
-        "(kind = 'shared' AND slug = '_shared') OR (kind = 'project' AND slug ~ '^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$')",
+        "(kind = 'shared' AND slug = '_shared') OR (kind = 'project' AND slug ~ '^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$' AND slug NOT IN ('shared','s','adr'))",
       ),
     ),
   ],
@@ -259,6 +270,173 @@ export const tokens = pgTable(
       ),
     ),
   ],
+)
+
+/**
+ * Project links (0.11, docs/design/project-links.md): a one-way grant, the provider lets the consumer read it.
+ * Revoking (or rejecting a request) is a status change, never a delete; a re-request is a new row. At most one
+ * non-revoked row per pair. `_shared` is never a side (trigger `project_links_scope`, migration 0017). This
+ * table grants no read access by itself in this slice.
+ */
+export const projectLinks = pgTable(
+  'project_links',
+  {
+    id: id(),
+    consumerId: uuid()
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    providerId: uuid()
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    status: text({ enum: LINK_STATUSES }).notNull().default('pending'),
+    writeMode: text({ enum: LINK_WRITE_MODES }).notNull().default('none'),
+    /** The consumer's admin accepted that queries go to the provider's embedding provider when it differs. */
+    embeddingEgressAck: boolean().notNull().default(false),
+    /**
+     * The embedding provider (the tag's provider part) the consumer's admin acknowledged. An acknowledgement counts
+     * only while the provider's model is still served by this provider (null with an ack from before 0020 = none).
+     */
+    embeddingEgressProvider: text(),
+    requestedBy: uuid().references(() => users.id, { onDelete: 'set null' }),
+    approvedBy: uuid().references(() => users.id, { onDelete: 'set null' }),
+    createdAt: tstz().notNull().defaultNow(),
+    approvedAt: tstz(),
+    revokedAt: tstz(),
+  },
+  (t) => [
+    uniqueIndex('project_links_open_uq').on(t.consumerId, t.providerId).where(sql`status <> 'revoked'`),
+    index('project_links_provider_idx').on(t.providerId),
+    check('project_links_status_check', inList('status', LINK_STATUSES)),
+    check('project_links_write_mode_check', inList('write_mode', LINK_WRITE_MODES)),
+    check('project_links_sides_check', raw('consumer_id <> provider_id')),
+  ],
+)
+
+/**
+ * Service tokens of the consumer that the provider's admin approved for one link. Inert unless the link is
+ * active; a token revoked or deleted on the consumer side cascades away. Trigger `project_link_tokens_scope`
+ * requires a service token of the link's consumer.
+ */
+export const projectLinkTokens = pgTable(
+  'project_link_tokens',
+  {
+    linkId: uuid()
+      .notNull()
+      .references(() => projectLinks.id, { onDelete: 'cascade' }),
+    tokenId: uuid()
+      .notNull()
+      .references(() => tokens.id, { onDelete: 'cascade' }),
+    approvedBy: uuid().references(() => users.id, { onDelete: 'set null' }),
+    approvedAt: tstz().notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.linkId, t.tokenId] }),
+    index('project_link_tokens_token_idx').on(t.tokenId),
+  ],
+)
+
+/**
+ * Proposals (0.11, docs/design/project-links.md section 8): a write an agent of a consumer project filed into a
+ * provider project through a link with `write_mode = 'propose'`. Nothing is in `items` until a human of the target
+ * accepts. `payload` is the validated tool input with every reference resolved to a uuid inside the target. History
+ * outlives a revoked link and a deleted consumer, token or user (set null; the slug and token name are snapshots).
+ */
+export const proposals = pgTable(
+  'proposals',
+  {
+    id: id(),
+    /** The target project (the provider, B). */
+    projectId: uuid()
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    /** Per target project, from 1 (`billing#P7`). */
+    number: integer().notNull(),
+    linkId: uuid().references(() => projectLinks.id, { onDelete: 'set null' }),
+    consumerId: uuid().references(() => projects.id, { onDelete: 'set null' }),
+    consumerSlug: text().notNull(),
+    tokenId: uuid(), // no FK: the token may be deleted, the name below stays
+    tokenName: text().notNull(),
+    userId: uuid().references(() => users.id, { onDelete: 'set null' }),
+    op: text({ enum: PROPOSAL_OPS }).notNull(),
+    payload: jsonb().$type<Record<string, unknown>>().notNull(),
+    status: text({ enum: PROPOSAL_STATUSES }).notNull().default('pending'),
+    /** Set on accept. */
+    itemId: uuid().references(() => items.id, { onDelete: 'set null' }),
+    decidedBy: uuid().references(() => users.id, { onDelete: 'set null' }),
+    decidedAt: tstz(),
+    createdAt: tstz().notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex('proposals_project_number_uq').on(t.projectId, t.number),
+    index('proposals_project_status_idx').on(t.projectId, t.status, t.createdAt.desc()),
+    index('proposals_link_pending_idx').on(t.linkId).where(sql`status = 'pending'`),
+    index('proposals_pending_age_idx').on(t.createdAt).where(sql`status = 'pending'`),
+    check('proposals_status_check', inList('status', PROPOSAL_STATUSES)),
+    check('proposals_op_check', inList('op', PROPOSAL_OPS)),
+    check('proposals_payload_check', raw('octet_length(payload::text) <= 65536')),
+    check('proposals_decided_check', raw(`(status = 'pending') = (decided_at IS NULL)`)),
+  ],
+)
+
+/**
+ * Link suggestions (0.11, docs/design/project-links.md section 10): cross-project pairs the `link-scan` job found by
+ * embedding similarity, in the direction of an active link (`src` in the consumer, `dst` in the provider). Derived data:
+ * the rows are not in backups (data excluded), exports or transfers, and a restore may let a dismissed pair come back.
+ * One row per unordered pair whatever its state, so a dismissed or accepted pair is never suggested again. Open rows
+ * go when the link is revoked; accepted and dismissed rows stay. `judge` is reserved for the later AI judge.
+ */
+export const linkSuggestions = pgTable(
+  'link_suggestions',
+  {
+    id: id(),
+    srcId: uuid()
+      .notNull()
+      .references(() => items.id, { onDelete: 'cascade' }),
+    dstId: uuid()
+      .notNull()
+      .references(() => items.id, { onDelete: 'cascade' }),
+    srcProjectId: uuid()
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    dstProjectId: uuid()
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    cos: real().notNull(),
+    /** The embedding model tag both projects used when the pair was found. */
+    model: text().notNull(),
+    state: text({ enum: LINK_SUGGESTION_STATES }).notNull().default('open'),
+    judge: jsonb().$type<Record<string, unknown>>(),
+    decidedBy: uuid().references(() => users.id, { onDelete: 'set null' }),
+    decidedAt: tstz(),
+    createdAt: tstz().notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex('link_suggestions_pair_uq').on(
+      sql`least(${t.srcId}, ${t.dstId})`,
+      sql`greatest(${t.srcId}, ${t.dstId})`,
+    ),
+    index('link_suggestions_src_idx').on(t.srcProjectId, t.state, t.cos.desc()),
+    index('link_suggestions_dst_idx').on(t.dstProjectId, t.state),
+    index('link_suggestions_dst_item_idx').on(t.dstId),
+    check('link_suggestions_state_check', inList('state', LINK_SUGGESTION_STATES)),
+    check('link_suggestions_projects_check', raw('src_project_id <> dst_project_id')),
+    check('link_suggestions_decided_check', raw(`(state = 'open') = (decided_at IS NULL)`)),
+  ],
+)
+
+/** How far `link-scan` has looked, per directed project pair: items of `project_id` changed after `scanned_until`. */
+export const linkScanCursors = pgTable(
+  'link_scan_cursors',
+  {
+    projectId: uuid()
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    peerProjectId: uuid()
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    scannedUntil: tstz().notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.projectId, t.peerProjectId] })],
 )
 
 export const deviceCodes = pgTable(
@@ -420,6 +598,8 @@ export const itemRevisions = pgTable(
     via: text({ enum: VIAS }).notNull(),
     clientName: text(),
     importedFrom: jsonb().$type<Record<string, unknown>>(), // zip import only; untrusted text
+    /** Where an accepted proposal came from (0.11): `{ proposal, project, token }`; null for every other revision. */
+    origin: jsonb().$type<Record<string, unknown>>(),
     createdAt: tstz().notNull().defaultNow(),
   },
   (t) => [
@@ -478,6 +658,12 @@ export const edges = pgTable(
     kind: text({ enum: EDGE_KINDS }).notNull(),
     dstRef: text().notNull(),
     dstId: uuid().references(() => items.id, { onDelete: 'set null' }), // NULL = dangling
+    /**
+     * The project of `dst_id`, filled by the scope trigger (0018) and kept when the item goes (a dangling edge
+     * still names the provider it pointed into); NULL once that project is deleted. Only a cross-project edge
+     * (`dst_project_id <> project_id`) is indexed.
+     */
+    dstProjectId: uuid().references(() => projects.id, { onDelete: 'set null' }),
     createdAt: tstz().notNull().defaultNow(),
     createdBy: uuid().references(() => users.id, { onDelete: 'set null' }),
     createdByLabel: text(),
@@ -490,6 +676,8 @@ export const edges = pgTable(
     uniqueIndex('edges_one_superseder_uq').on(t.dstId).where(sql`kind = 'supersedes'`),
     index('edges_project_idx').on(t.projectId), // the project graph (0006)
     index('edges_dangling_idx').on(t.projectId, t.dstRef).where(sql`dst_id IS NULL`),
+    // the incoming foreign edges of a provider (0018)
+    index('edges_dst_project_idx').on(t.dstProjectId).where(sql`dst_project_id <> project_id`),
     check('edges_kind_check', inList('kind', EDGE_KINDS)),
     check('edges_no_self_loop_check', raw('src_id <> dst_id')),
     // scope trigger spoor_edge_scope: 0002_triggers_and_hnsw.sql
@@ -986,6 +1174,68 @@ export const ollamaPulls = pgTable(
   ],
 )
 
+// ---- 0.11 AI judge (docs/design/project-links.md section 11, ADR-0008 amended) -------------------------------
+
+export const JUDGE_PROVIDER_KINDS = ['openai_compatible', 'anthropic', 'ollama'] as const
+
+/**
+ * The AI judge's provider (0.11): one row, id `default`, set by an instance admin in the web UI only. `secret_enc` is
+ * sealed exactly like an embedding provider's (lib/secrets.ts, ADR-0067) and bound to this row, its kind and the origin
+ * it is sent to; it is never returned by the API. Database only: no env override (the judge is optional and has no
+ * 0.9.1 predecessor to stay compatible with). `last_error` is the sanitised excerpt of the last failed call.
+ */
+export const judgeProviders = pgTable(
+  'judge_providers',
+  {
+    id: text().primaryKey(),
+    kind: text({ enum: JUDGE_PROVIDER_KINDS }).notNull(),
+    baseUrl: text(),
+    model: text().notNull(),
+    secretEnc: text(),
+    secretUpdatedAt: tstz(),
+    enabled: boolean().notNull().default(false),
+    lastError: text(),
+    lastErrorAt: tstz(),
+    lastOkAt: tstz(),
+    updatedAt: tstz().notNull().defaultNow(),
+    updatedBy: uuid().references(() => users.id, { onDelete: 'set null' }),
+  },
+  () => [
+    check('judge_providers_id_check', raw("id = 'default'")),
+    check('judge_providers_kind_check', inList('kind', JUDGE_PROVIDER_KINDS)),
+    check('judge_providers_model_check', raw('length(model) BETWEEN 1 AND 200')),
+    check('judge_providers_base_url_check', raw('base_url IS NULL OR length(base_url) <= 500')),
+    check('judge_providers_last_error_check', raw('last_error IS NULL OR length(last_error) <= 300')),
+    check(
+      'judge_providers_secret_enc_check',
+      raw(
+        "secret_enc IS NULL OR secret_enc ~ '^v1\\.[A-Za-z0-9_-]{11}\\.[A-Za-z0-9_-]{16}\\.[A-Za-z0-9_-]+$'",
+      ),
+    ),
+  ],
+)
+
+/** What the judge used per UTC day, provider and project: calls and the tokens the API reported. Counters only. */
+export const judgeUsage = pgTable(
+  'judge_usage',
+  {
+    day: date({ mode: 'string' }).notNull(),
+    providerId: text()
+      .notNull()
+      .references(() => judgeProviders.id, { onDelete: 'cascade' }),
+    projectId: uuid()
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    calls: integer().notNull().default(0),
+    inputTokens: bigint({ mode: 'number' }).notNull().default(0),
+    outputTokens: bigint({ mode: 'number' }).notNull().default(0),
+  },
+  (t) => [
+    primaryKey({ columns: [t.day, t.providerId, t.projectId] }),
+    check('judge_usage_counts_check', raw('calls >= 0 AND input_tokens >= 0 AND output_tokens >= 0')),
+  ],
+)
+
 export const TABLES = {
   users,
   sessions,
@@ -1012,4 +1262,6 @@ export const TABLES = {
   embeddingModels,
   embeddingProviderStatus,
   ollamaPulls,
+  judgeProviders,
+  judgeUsage,
 } as const

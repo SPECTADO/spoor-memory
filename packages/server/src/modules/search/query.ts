@@ -83,6 +83,36 @@ export function mergeScopes<T extends { score: number }>(project: T[], shared: T
   return tagged.slice(0, limit).map((t) => t.h)
 }
 
+/**
+ * Own and shared hits merged as `mergeScopes` does, then the hits of linked scopes by the same scores; on a tie
+ * own, then shared, then linked. At most `cap` linked hits are kept and the list is cut to `limit`.
+ */
+export function mergeCapped<T extends { score: number }>(
+  project: T[],
+  shared: T[],
+  linked: T[],
+  limit: number,
+  cap: number,
+): T[] {
+  const tagged = [
+    ...project.map((h, i) => ({ h, scope: 0, i })),
+    ...shared.map((h, i) => ({ h, scope: 1, i })),
+    ...linked.map((h, i) => ({ h, scope: 2, i })),
+  ]
+  tagged.sort((a, b) => b.h.score - a.h.score || a.scope - b.scope || a.i - b.i)
+  const out: T[] = []
+  let foreign = 0
+  for (const t of tagged) {
+    if (out.length >= limit) break
+    if (t.scope === 2) {
+      if (foreign >= cap) continue
+      foreign++
+    }
+    out.push(t.h)
+  }
+  return out
+}
+
 function fold(s: string): string {
   return s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
 }

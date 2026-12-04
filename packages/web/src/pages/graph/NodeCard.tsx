@@ -36,7 +36,8 @@ export function NodeCard({
 }) {
   const n = v.node
   const local = !!n && n.project === slug
-  const plain = n ? n.handle.replace(/^S:/, '') : undefined
+  // the handle inside its own project: `S:` of a shared item and `<slug>:` of a linked provider's are the prefixes
+  const plain = n ? n.handle.replace(/^(S|[a-z0-9][a-z0-9-]*):/, '') : undefined
   const full = useItem(n ? n.project : slug, plain)
   const canEdit = useCan('editor').allowed
   const canLibrary = useCan('library').allowed

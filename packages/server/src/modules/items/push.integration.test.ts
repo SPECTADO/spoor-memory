@@ -20,7 +20,7 @@ import {
   stubPorts,
 } from '../../../test/ports.js'
 import { createDb } from '../../db/client.js'
-import { auditLog, edges, itemRevisions, items, projects } from '../../db/schema.js'
+import { auditLog, edges, itemRevisions, items, projectLinks, projects } from '../../db/schema.js'
 import type { Tx } from '../../lib/db.js'
 import { type ChunkSource, type IndexedItem, NoopSearchPort, type PreparedChunks } from '../../ports.js'
 
@@ -1211,5 +1211,41 @@ describe('old CLI compatibility', () => {
     expect(results).toHaveLength(100)
     expect(results.every((r) => r.status === 'created')).toBe(true)
     expect((await s.call('POST', '/adr/import', { files: files(101) })).status).toBe(400)
+  })
+})
+
+describe('a relation to a handle of a linked project', () => {
+  it('is an unresolved_relation warning, not a refused push', async () => {
+    const billing = await createProject(db(), { slug: 'billing' })
+    await addMember(db(), billing.id, s.dev.id, 'viewer')
+    await db()
+      .insert(projectLinks)
+      .values({ consumerId: s.acme.id, providerId: billing.id, status: 'active', approvedAt: new Date() })
+    const m1 = await createItem(db(), { projectId: billing.id, title: 'Provider memory' })
+    const { status, body } = await push(
+      'docs/adr/0001-a.md',
+      `---\nrelations: [{kind: supports, to: "billing:m${m1.number}"}]\n---\n# A\n`,
+    )
+    expect(status).toBe(200)
+    expect(body.status).toBe('created')
+    expect(body.warnings.map((w) => w.code)).toContain('unresolved_relation')
+  })
+})
+
+describe('a `<slug>:<handle>` in a write position of a pushed file', () => {
+  it('supersedes: an unresolved_supersedes warning, no refused push, linked or not', async () => {
+    const { status, body } = await push('docs/adr/0003-z.md', '---\nsupersedes: billing:ADR-0001\n---\n# Z\n')
+    expect(status).toBe(200)
+    expect(body.status).toBe('created')
+    expect(body.warnings).toContainEqual({ code: 'unresolved_supersedes', ref: 'billing:ADR-0001' })
+    const rows = await db().select().from(edges).where(eq(edges.srcId, body.spoor_id))
+    expect(rows).toEqual([])
+  })
+
+  it('drafted_from: an unresolved_drafted_from warning, the ADR is created', async () => {
+    const { status, body } = await push('docs/adr/0004-y.md', '---\ndrafted_from: [billing:m1]\n---\n# Y\n')
+    expect(status).toBe(200)
+    expect(body.status).toBe('created')
+    expect(body.warnings).toContainEqual({ code: 'unresolved_drafted_from', ref: 'billing:m1' })
   })
 })

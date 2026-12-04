@@ -35,6 +35,11 @@ export const qk = {
   context: (slug: string, params?: ContextParams) =>
     params ? (['context', slug, params] as const) : (['context', slug] as const),
   members: (slug: string) => ['members', slug] as const,
+  /** Project links of a project, both directions (0.11). */
+  links: (slug: string) => ['links', slug] as const,
+  /** The read-only list of linked providers (0.11); under the links prefix, so a link change refreshes it. */
+  linked: (slug: string) => ['links', slug, 'linked'] as const,
+  linkTokens: (slug: string, id: string) => ['links', slug, id, 'tokens'] as const,
   tokens: (slug: string, includeRevoked?: boolean) =>
     includeRevoked === undefined
       ? (['tokens', slug] as const)
@@ -67,6 +72,11 @@ export const qk = {
   reviewCounts: (slug: string) => ['review', slug, 'counts'] as const,
   /** Under the review prefix too: any item write that refreshes the queue refreshes it. */
   undrafted: (slug: string) => ['review', slug, 'undrafted'] as const,
+  /** Proposals of linked projects (0.11): under the review prefix, so a review refresh covers them. */
+  /** Link suggestions (0.11): under the review prefix, so a review refresh covers them. */
+  linkSuggestions: (slug: string) => ['review', slug, 'link-suggestions'] as const,
+  proposals: (slug: string) => ['review', slug, 'proposals'] as const,
+  proposal: (slug: string, n: number) => ['review', slug, 'proposal', n] as const,
   audit: (slug: string, filters?: Omit<AuditFilters, 'cursor'>) =>
     filters ? (['audit', slug, filters] as const) : (['audit', slug] as const),
   requests: (slug: string, filters?: Omit<RequestFilters, 'cursor'>) =>
@@ -98,6 +108,10 @@ export const qk = {
     filters ? (['embedding', 'pulls', filters] as const) : (['embedding', 'pulls'] as const),
   embeddingFailures: (filters?: Omit<EmbeddingFailureFilters, 'cursor'>) =>
     filters ? (['embedding', 'failures', filters] as const) : (['embedding', 'failures'] as const),
+  /** The AI judge: the admin page's config and the settings switch's status (any signed-in user). */
+  judge: () => ['judge'] as const,
+  judgeConfig: () => ['judge', 'config'] as const,
+  judgeStatus: () => ['judge', 'status'] as const,
   /** The assignable models of the project settings picker (any signed-in user; not under the IA prefix). */
   instanceModels: () => ['instance-models'] as const,
   /** Every project's `GET /projects/:slug` answer (a default-model change re-targets many). */

@@ -8,6 +8,7 @@ import { type Config, loadConfig } from '../src/config.js'
 import type { Db } from '../src/lib/db.js'
 import type { BackupServiceOptions } from '../src/modules/backup/index.js'
 import type { DeviceServiceOptions } from '../src/modules/device/index.js'
+import type { JudgeModuleOptions } from '../src/modules/judge/index.js'
 import type { LiveServiceOptions } from '../src/modules/live/index.js'
 import type { EmbeddingModuleOptions } from '../src/modules/search/index.js'
 import type { ExportTaskOptions } from '../src/modules/transfer/index.js'
@@ -50,6 +51,8 @@ export interface TestAppOptions {
   update?: UpdateServiceOptions
   /** Embedding admin overrides (the secrets box, a fake fetch and lookup, a limiter, the Ollama manager). */
   embedding?: EmbeddingModuleOptions
+  /** AI judge overrides (a fake fetch and lookup, a clock, a client factory). */
+  judge?: JudgeModuleOptions
 }
 
 export function testApp(opts: TestAppOptions = {}) {
@@ -68,6 +71,7 @@ export function testApp(opts: TestAppOptions = {}) {
       live: opts.live,
       update: opts.update,
       embedding: opts.embedding,
+      judge: opts.judge,
     },
   )
   const app = createApp({ config, logger, state, ports, modules })

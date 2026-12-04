@@ -464,4 +464,36 @@ describe('digest preview', () => {
     expect(url?.searchParams.getAll('file')).toEqual(['src/a.ts', 'src/b.ts'])
     expect(url?.searchParams.get('format')).toBe('json')
   })
+
+  it('lists the linked projects read-only, linking only to a provider the viewer can open', async () => {
+    setup('viewer', undefined, {
+      'GET /api/v1/projects/acme/linked': [
+        200,
+        {
+          linked: [
+            { slug: 'billing', name: 'Billing service', write_mode: 'propose', readable: true },
+            { slug: 'secret', name: 'Hidden one', write_mode: 'none', readable: false },
+          ],
+        },
+      ],
+    })
+    renderApp('/projects/acme')
+    const section = await screen.findByRole('region', { name: 'Linked projects' })
+    expect(within(section).getByRole('link', { name: 'billing' })).toHaveAttribute(
+      'href',
+      '/projects/billing',
+    )
+    expect(within(section).getByText('Billing service')).toBeInTheDocument()
+    expect(within(section).getByText('proposals')).toBeInTheDocument()
+    expect(within(section).queryByRole('link', { name: 'secret' })).not.toBeInTheDocument()
+    expect(within(section).getByText('read only')).toBeInTheDocument()
+    expect(within(section).getByText('(you are not a member)')).toBeInTheDocument()
+  })
+
+  it('shows no Linked projects section for a project without links', async () => {
+    setup('viewer', undefined, { 'GET /api/v1/projects/acme/linked': [200, { linked: [] }] })
+    renderApp('/projects/acme')
+    await screen.findByText('Retry with jitter')
+    expect(screen.queryByRole('region', { name: 'Linked projects' })).not.toBeInTheDocument()
+  })
 })

@@ -14,6 +14,7 @@
  */
 import type { ServerDeps } from '../../lib/deps.js'
 import { activeSkills, type ItemService } from '../items/index.js'
+import { ProposalService } from '../proposals/index.js'
 import { RequestLog } from '../requests/index.js'
 import type { ContextService, SearchService } from '../search/index.js'
 import { type McpRouteOptions, mcpRoutes } from './routes.js'
@@ -54,6 +55,8 @@ export interface McpModuleServices {
   items: ItemService
   search: SearchService
   context: ContextService
+  /** Files proposals into linked projects (0.11); built on `items` when not given. */
+  proposals?: ProposalService
   /** The request log every tool call is recorded in; built on `deps` when not given. */
   requests?: RequestLog
 }
@@ -82,6 +85,7 @@ export function createMcpModule(
     requests: new RequestLog(deps.db, deps.logger),
     activeSkills: (projectId: string) => activeSkills(deps.db, projectId),
     ...services,
+    proposals: services.proposals ?? new ProposalService(deps, services.items),
     logger: deps.logger,
   }
   const skills = createSkillsExtension(mcpServices)

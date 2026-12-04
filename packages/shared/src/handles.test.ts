@@ -3,8 +3,10 @@ import { spaces } from './frontmatter.js'
 import {
   canonicalRef,
   formatHandle,
+  formatLinkedHandle,
   HANDLE_KIND_SPACE,
   parseHandle,
+  parseLinkedHandle,
   refHandle,
   SPACE_HANDLE_KIND,
 } from './handles.js'
@@ -115,5 +117,47 @@ describe('space and handle tables', () => {
         refHandle(s, 5, s === 'decisions' ? 5 : null),
       )
     }
+  })
+})
+
+describe('parseLinkedHandle', () => {
+  it('splits a slug prefix and a plain handle', () => {
+    expect(parseLinkedHandle('billing:m42')).toEqual({
+      slug: 'billing',
+      handle: 'm42',
+      parsed: { kind: 'memory', number: 42, shared: false },
+    })
+    expect(parseLinkedHandle('billing:ADR-0007')?.parsed).toEqual({
+      kind: 'decision',
+      number: 7,
+      shared: false,
+    })
+    expect(parseLinkedHandle(' design-system:L3 ')?.parsed.kind).toBe('library')
+    expect(parseLinkedHandle('a1:K5')?.parsed.kind).toBe('skill')
+    expect(parseLinkedHandle('billing:d9')?.parsed.kind).toBe('doc')
+  })
+
+  it('refuses bare handles, shared forms, reserved prefixes and junk', () => {
+    for (const bad of [
+      'm42',
+      'S:m42',
+      'billing:S:m42',
+      'billing:',
+      ':m42',
+      'billing:foo',
+      'Billing:m42',
+      'billing:m42:m1',
+      'shared:m42',
+      's:m42',
+      'adr:m42',
+      'bill_ing:m42',
+      'billing: m42',
+    ]) {
+      expect(parseLinkedHandle(bad), bad).toBeNull()
+    }
+  })
+
+  it('formats the prefixed id', () => {
+    expect(formatLinkedHandle('billing', 'm42')).toBe('billing:m42')
   })
 })

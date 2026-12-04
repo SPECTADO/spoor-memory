@@ -25,6 +25,7 @@ import {
   Scale,
   Search,
   Settings,
+  Sparkles,
   StickyNote,
   Timer,
   Users,
@@ -119,6 +120,7 @@ export function AdminNav() {
       entries={[
         { to: '/admin/status', label: 'Status', icon: Gauge },
         { to: '/admin/embedding', label: 'Embedding', icon: Cpu },
+        { to: '/admin/judge', label: 'AI judge', icon: Sparkles },
         { to: '/admin/usage', label: 'Usage', icon: ChartColumn },
         { to: '/admin/projects', label: 'Projects', icon: Briefcase },
         { to: '/admin/users', label: 'Users', icon: Users },

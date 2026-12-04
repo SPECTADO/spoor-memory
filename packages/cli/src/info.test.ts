@@ -105,6 +105,24 @@ describe('spoor status', () => {
     expect(r.out).toContain('· no expiry')
   })
 
+  it('--remote lists the linked projects the token reads, with read-only or proposals', async () => {
+    const repo = makeRepo({ local: localEnv(srv.url) })
+    srv.on('GET /p/acme/api/whoami', {
+      body: whoami({
+        linked: [
+          { slug: 'billing', write_mode: 'propose' },
+          { slug: 'design-system', write_mode: 'none' },
+        ],
+      }),
+    })
+    const r = await run(['status', '--remote'], { cwd: repo })
+    expect(r.out).toContain('linked   billing (proposals), design-system (read-only)')
+    // without links there is no line, and the plain status asks no server
+    srv.on('GET /p/acme/api/whoami', { body: whoami() })
+    expect((await run(['status', '--remote'], { cwd: repo })).out).not.toContain('linked ')
+    expect((await run(['status'], { cwd: repo })).out).not.toContain('linked ')
+  })
+
   it('shows the role and "no expiry" recorded at login (review-log-phase5 D8, A7)', async () => {
     const repo = makeRepo({ local: localEnv(srv.url) })
     await updateState(repo, (s) => {

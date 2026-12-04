@@ -166,7 +166,7 @@ services:
       SPOOR_BACKUP_DIR: ${SPOOR_BACKUP_DIR:-/var/lib/spoor/backups}   # backups (ADR-0038)
       SPOOR_PG_BIN_DIR: ${SPOOR_PG_BIN_DIR:-/usr/lib/postgresql/17/bin}
       SPOOR_UPDATER_SECRET: ${SPOOR_UPDATER_SECRET:-}   # one-click update: empty = off; the same value reaches the updater
-      SPOOR_SECRETS_KEY: ${SPOOR_SECRETS_KEY:-}         # encrypts provider keys stored in the DB (ADR-0067); empty = env keys only
+      SPOOR_SECRETS_KEY: ${SPOOR_SECRETS_KEY:-}         # encrypts provider keys (embedding, and the 0.11 AI judge) stored in the DB (ADR-0067); empty = env keys only
       SPOOR_SECRETS_KEY_FILE: ${SPOOR_SECRETS_KEY_FILE:-}
       SPOOR_SECRETS_KEY_PREVIOUS: ${SPOOR_SECRETS_KEY_PREVIOUS:-}   # the key before a rotation (§5)
       SPOOR_SECRETS_KEY_PREVIOUS_FILE: ${SPOOR_SECRETS_KEY_PREVIOUS_FILE:-}

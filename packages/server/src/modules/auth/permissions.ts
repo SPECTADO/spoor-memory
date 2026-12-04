@@ -5,7 +5,7 @@
  *
  * Visibility is separate: a project the caller cannot see is 404 before any `can` (api.md section 1).
  */
-import type { ProjectRole } from '@spoor/shared'
+import type { LinkWriteMode, ProjectRole } from '@spoor/shared'
 import type { AuthContext } from '../../lib/auth-context.js'
 import { roleAtLeast } from '../../lib/auth-context.js'
 import { ApiError } from '../../lib/errors.js'
@@ -70,6 +70,40 @@ export const ACTIONS = [
    * dims and host classes only; no URLs, config or health.
    */
   'embedding.models.read',
+  /**
+   * Request a link to a provider project (0.11): an admin of the consumer, or an instance admin. Never `_shared`,
+   * never a token. Revoking from the consumer's side uses this right too.
+   */
+  'link.request',
+  /**
+   * Decide on a link request into this project as the provider (0.11): approve, reject, set the write mode, approve
+   * or remove consumer service tokens, and revoke from the provider's side. An admin of the provider, or an
+   * instance admin. Never `_shared`, never a token.
+   */
+  'link.approve',
+  /**
+   * Remove a foreign relation that points into this project (0.11): the provider's veto over an edge another
+   * project wrote (`DELETE …/edges/:id`). An admin of the provider, or an instance admin. Never `_shared`, never a
+   * token.
+   */
+  'edge.remove_incoming',
+  /**
+   * File a proposal into a linked provider project (0.11): a token whose effective role is at least editor, through a
+   * link whose write mode is `propose` (`target.linkWriteMode`). Never a cookie user (they write directly), never the
+   * shared space.
+   */
+  'item.propose',
+  /**
+   * Accept or reject a proposal filed into this project (0.11): an editor or higher of the target, re-checked at use.
+   * Web only, never a token, never `_shared`.
+   */
+  'proposal.decide',
+  /**
+   * The AI judge's provider, its key, its daily budget, the test call and the usage table (0.11, project-links.md
+   * section 11). Instance admins in the web UI only, never a token or MCP. A project admin switches the judge on for
+   * their project with `settings.manage` (`links.scan.judge`).
+   */
+  'judge.manage',
 ] as const
 export type Action = (typeof ACTIONS)[number]
 
@@ -98,6 +132,8 @@ export interface Target {
   shared?: boolean
   /** `token.revoke`: the token belongs to the caller. */
   ownsToken?: boolean
+  /** `item.propose`: the write mode of the link the proposal goes through. */
+  linkWriteMode?: LinkWriteMode
 }
 
 function canWeb(p: WebPrincipal, action: Action, t: Target): boolean {
@@ -114,6 +150,10 @@ function canWeb(p: WebPrincipal, action: Action, t: Target): boolean {
     case 'item.write':
     case 'review.act':
       return shared ? sharedWriter : roleAtLeast(role, 'editor')
+    case 'proposal.decide':
+      return !shared && roleAtLeast(role, 'editor')
+    case 'item.propose':
+      return false
     case 'library.write':
       return shared ? sharedWriter : pa || (member && p.libraryEditor)
     case 'item.delete':
@@ -125,6 +165,9 @@ function canWeb(p: WebPrincipal, action: Action, t: Target): boolean {
     case 'token.revoke':
       return !shared && (pa || (member && t.ownsToken === true))
     case 'service_token.manage':
+    case 'link.request':
+    case 'link.approve':
+    case 'edge.remove_incoming':
     case 'members.manage':
     case 'invite.project':
     case 'requests.read':
@@ -140,6 +183,7 @@ function canWeb(p: WebPrincipal, action: Action, t: Target): boolean {
     case 'invite.instance':
     case 'backups.manage':
     case 'embedding.manage':
+    case 'judge.manage':
       return ia
     case 'embedding.models.read':
       return true
@@ -154,6 +198,9 @@ function canBearer(p: BearerPrincipal, action: Action, t: Target): boolean {
     case 'item.write':
       // UT >= editor, ST[editor]; never the shared space
       return t.shared !== true && roleAtLeast(p.role, 'editor')
+    case 'item.propose':
+      // the link must be readable (the caller checked) and open to proposals; the role is the token's effective one
+      return t.shared !== true && t.linkWriteMode === 'propose' && roleAtLeast(p.role, 'editor')
     default:
       return false
   }

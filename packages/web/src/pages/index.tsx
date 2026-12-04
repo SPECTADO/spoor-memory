@@ -10,12 +10,13 @@ export {
   AdminEmbeddingPage,
   AdminInvitesPage,
   AdminJobsPage,
+  AdminJudgePage,
   AdminProjectsPage,
   AdminStatusPage,
   AdminUsagePage,
   AdminUsersPage,
 } from './admin'
 export { EditorNewPage, HistoryPage, ItemEditPage, ItemPage } from './item'
-export { ReviewPage } from './review'
+export { ProposalPage, ReviewPage } from './review'
 export { AuditPage, MembersPage, SettingsPage, TokensPage } from './settings'
 export const NotFoundPage = () => <NotFound />

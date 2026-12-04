@@ -113,7 +113,10 @@ export class AuditService {
       )
       return eq(auditLog.itemId, item.id)
     } catch (err) {
-      if (!(err instanceof ApiError) || err.code !== 'not_found') throw err
+      if (!(err instanceof ApiError)) throw err
+      // a `<slug>:<handle>` of a linked project is never in this project's log: no row
+      if (err.code === 'linked_read_only') return null
+      if (err.code !== 'not_found') throw err
       const h = parseHandle(ref)
       if (!h || h.shared) return null
       return eq(auditLog.itemHandle, formatHandle(h.kind, h.number))

@@ -1,6 +1,6 @@
 /** Handles and canonical refs (docs/design/data-model.md section 0). */
 import type { Space } from './frontmatter.js'
-import { slugify } from './slug.js'
+import { HANDLE_PREFIX_SLUGS, PROJECT_SLUG_RE, slugify } from './slug.js'
 
 export type HandleKind = 'memory' | 'doc' | 'decision' | 'library' | 'skill'
 
@@ -103,4 +103,35 @@ export function canonicalRef(text: string): string {
   if (/^[md]\d+$/.test(t)) return t
   if (/^[lk]\d+$/i.test(t)) return t.toLowerCase()
   return slugify(t)
+}
+
+/** `billing:m42` split into the provider slug and the plain handle. */
+export interface ParsedLinkedHandle {
+  slug: string
+  /** The handle after the colon, as the provider writes it (`m42`, `ADR-0007`). */
+  handle: string
+  parsed: ParsedHandle
+}
+
+/**
+ * Parse `<slug>:<handle>` (`billing:m42`, `billing:ADR-0007`, `billing:L3`): the id of an item of a linked project
+ * (docs/design/project-links.md). The slug is a project slug in lower case; `S:` (the shared space) is not a project
+ * prefix, and the handle part takes no prefix of its own. Returns null for anything else, including bare handles.
+ */
+export function parseLinkedHandle(input: string): ParsedLinkedHandle | null {
+  const t = input.trim()
+  const i = t.indexOf(':')
+  if (i <= 0) return null
+  const slug = t.slice(0, i)
+  if (!PROJECT_SLUG_RE.test(slug) || (HANDLE_PREFIX_SLUGS as readonly string[]).includes(slug)) return null
+  const handle = t.slice(i + 1)
+  if (/\s/.test(handle)) return null
+  const parsed = parseHandle(handle)
+  if (parsed === null || parsed.shared) return null
+  return { slug, handle, parsed }
+}
+
+/** `billing:m42` for a handle of the provider `slug`. */
+export function formatLinkedHandle(slug: string, handle: string): string {
+  return `${slug}:${handle}`
 }

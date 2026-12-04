@@ -586,6 +586,47 @@ describe('GraphPage', () => {
     expect(within(ghost).queryByRole('region', { name: 'Suggested links' })).not.toBeInTheDocument()
   })
 
+  it('draws a ghost of a linked project with its slug prefix and opens it in its own project', async () => {
+    mockApi({
+      ...base('viewer'),
+      'GET /api/v1/projects/acme/graph': [
+        200,
+        {
+          nodes: [
+            node('n12', 'm12', { title: 'Tokens are hashed', degree_out: 1 }),
+            node('nb9', 'billing:m9', {
+              project: 'billing',
+              title: 'Invoice rounding',
+              ghost: true,
+              degree_in: 1,
+            }),
+          ],
+          edges: [{ id: 'e1', kind: 'refines', src: 'n12', dst: 'nb9', editable: true }],
+          meta: { truncated: false, node_cap: 1500, total_nodes: 2, unlinked_count: 0, dangling_count: 0 },
+        } satisfies GraphResponse,
+      ],
+      'GET /api/v1/projects/billing/items/m9': [
+        200,
+        itemFixture({ id: 'nb9', handle: 'billing:m9', project: 'billing', title: 'Invoice rounding' }),
+      ],
+    })
+    const user = userEvent.setup()
+    renderApp('/projects/acme/graph')
+    // the label carries the provider's slug, and the card says where the node lives
+    await user.click(await screen.findByRole('button', { name: /^billing:m9 Invoice rounding/ }))
+    const ghost = await screen.findByRole('complementary', { name: /Invoice rounding/ })
+    expect(await within(ghost).findByText('in project billing')).toBeInTheDocument()
+    expect(within(ghost).getByRole('link', { name: 'Open item' })).toHaveAttribute(
+      'href',
+      '/projects/billing/i/m9',
+    )
+    // focusing opens the provider's own map on the plain handle, not on `billing:m9`
+    expect(within(ghost).getByRole('link', { name: 'Focus here' })).toHaveAttribute(
+      'href',
+      '/projects/billing/graph?focus=m9&depth=2',
+    )
+  })
+
   it('focus mode sends focus and depth, opens the focused card and goes back to the whole project', async () => {
     const api = mockApi({
       ...base('viewer'),

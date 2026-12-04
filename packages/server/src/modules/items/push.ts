@@ -745,9 +745,13 @@ export class PushService {
 
   private async tryResolve(caller: Caller, ref: string, mode: 'read' | 'write'): Promise<LoadedItem | null> {
     try {
-      return await this.items.load(caller, ref, mode)
+      return await this.items.load(caller, ref, mode, this.db, false)
     } catch (err) {
-      if (err instanceof ApiError && ['not_found', 'ambiguous_id', 'read_only_space'].includes(err.code))
+      // `linked_read_only`: a `<slug>:<handle>` ref is never a write target; it stays unresolved (a warning)
+      if (
+        err instanceof ApiError &&
+        ['not_found', 'ambiguous_id', 'read_only_space', 'linked_read_only'].includes(err.code)
+      )
         return null
       throw err
     }

@@ -34,7 +34,7 @@ import {
 import { and, asc, desc, eq, inArray, ne, or, type SQL, sql } from 'drizzle-orm'
 import { alias } from 'drizzle-orm/pg-core'
 import { duplicatePairs, edges, itemRevisions, items, memberships, projects } from '../../db/schema.js'
-import { writeAudit } from '../../lib/audit.js'
+import { systemActor, writeAudit } from '../../lib/audit.js'
 import {
   allowPurge,
   type DbOrTx,
@@ -66,11 +66,13 @@ import { type ResolveMode, resolveItemRef } from './resolve.js'
 import {
   handleOf,
   type ItemJson,
+  isForeign,
   itemJson,
   type LoadedItem,
   loadItem,
   loadItems,
   summaryJson,
+  type View,
   viewOf,
 } from './rows.js'
 import type { ItemCreateRequest, ItemPatchRequest, ListQuery, SupersedeRequest } from './schemas.js'
@@ -93,6 +95,7 @@ import {
   cleanTags,
   cleanTitle,
   contentOf,
+  crossProjectKind,
   deriveSlug,
   ITEM_SLUG_CONSTRAINT,
   invalid,
@@ -181,12 +184,14 @@ export interface NewItemSpec {
   /** ISO date or date-time from a file's `last_verified` (applied on create only). */
   lastVerified?: string | null
   change?: 'create' | 'push'
+  /** Where the item came from when a human accepted a proposal (0.11): stored on its first revision. */
+  origin?: Record<string, unknown>
 }
 
 type Cursor = (string | number | null)[]
 
 /** Resolver refusals that skip one ref of a bulk action (`verifyMany`, `reviewBulk`) instead of failing. */
-const BULK_SKIPPED = ['not_found', 'read_only_space', 'ambiguous_id']
+const BULK_SKIPPED = ['not_found', 'read_only_space', 'ambiguous_id', 'linked_read_only']
 
 /** Pin and verify on a library page (ADR-0014) or a skill (ADR-0044). */
 const libraryNotPinned = (space: Space) =>
@@ -205,6 +210,35 @@ const TODAY = sql<string>`(now() AT TIME ZONE 'UTC')::date`
 const MEMORY_STATUSES = ['active', 'superseded']
 const DECISION_STATUSES = ['proposed', 'accepted', 'superseded', 'deprecated']
 
+/** The caller's view for handles: with linked projects, a foreign item's handle carries its `<slug>:` prefix. */
+export const callerView = (caller: Caller): View =>
+  viewOf(caller.project, (caller.ctx.linked?.length ?? 0) > 0)
+
+/**
+ * The view for the edges a caller writes or lists: a foreign item always carries its `<slug>:` prefix, so an edge
+ * to a linked project never reads as an own item (the caller may hold no linked projects in a race with a revoke).
+ */
+export const edgeView = (caller: Caller): View => viewOf(caller.project, true)
+
+/** Matches no project: a condition that selects nothing. */
+const NO_PROJECT = '00000000-0000-0000-0000-000000000000'
+
+/**
+ * A relation target as the source project's audit rows name it: an own or shared item by handle, a foreign item
+ * as "a linked item" with the handle only. The provider's slug and title never reach the consumer's log, so
+ * an export of the consumer's history reveals neither.
+ */
+const auditTarget = (to: LoadedItem, view: View) =>
+  isForeign(to, view) ? 'a linked item' : handleOf(to, view)
+const auditTargetData = (to: LoadedItem, view: View) =>
+  isForeign(to, view)
+    ? { to: handleOf(to, { projectId: to.projectId, projectIsShared: false }), to_project_id: to.projectId }
+    : { to: handleOf(to, view) }
+
+/** The caller's readable linked providers as the resolver wants them (slug to project id). */
+export const linkedIdsOf = (caller: Caller): Record<string, string> =>
+  Object.fromEntries((caller.ctx.linked ?? []).map((l) => [l.slug, l.projectId]))
+
 export const observationDays = (settings: unknown) => resolveSettings(settings).cleanup.observation_days
 
 export class ItemService {
@@ -221,10 +255,15 @@ export class ItemService {
    * resolved item (`read_only_space` for a library page without the library right, `forbidden` for a
    * flagged viewer on any other item), before any space or kind check of the caller.
    */
-  async resolve(caller: Caller, ref: string, mode: ResolveMode) {
+  async resolve(caller: Caller, ref: string, mode: ResolveMode, linked = true) {
     const r = await resolveItemRef(
       this.db,
-      { projectId: caller.project.id, projectIsShared: caller.project.kind === 'shared', mode },
+      {
+        projectId: caller.project.id,
+        projectIsShared: caller.project.kind === 'shared',
+        mode,
+        ...(linked ? { linkedIds: linkedIdsOf(caller) } : {}),
+      },
       ref,
     )
     if (mode === 'write') assertWritable(caller, r.space)
@@ -232,15 +271,21 @@ export class ItemService {
   }
 
   /** Resolve and load; `not_found` when the row vanished meanwhile. */
-  async load(caller: Caller, ref: string, mode: ResolveMode, db: DbOrTx = this.db): Promise<LoadedItem> {
-    const r = await this.resolve(caller, ref, mode)
+  async load(
+    caller: Caller,
+    ref: string,
+    mode: ResolveMode,
+    db: DbOrTx = this.db,
+    linked = true,
+  ): Promise<LoadedItem> {
+    const r = await this.resolve(caller, ref, mode, linked)
     const row = await loadItem(db, r.id)
     if (!row) throw new ApiError('not_found')
     return row
   }
 
   async json(caller: Caller, row: LoadedItem, db: DbOrTx = this.db): Promise<ItemJson> {
-    return itemJson(db, row, viewOf(caller.project))
+    return itemJson(db, row, callerView(caller))
   }
 
   /**
@@ -437,6 +482,7 @@ export class ItemService {
         status: row.status,
         frontmatter: snapshotOf(row, contentOf(row)),
         change: spec.change ?? 'create',
+        ...(spec.origin ? { origin: spec.origin } : {}),
         actorUserId: actor.userId,
         actorLabel: actor.label,
         tokenId: actor.tokenId,
@@ -575,7 +621,12 @@ export class ItemService {
     caller: Caller,
     space: Space,
     input: ItemCreateRequest,
-    opts: { dedupe?: 'warn' | 'block' | 'off' } = {},
+    opts: {
+      dedupe?: 'warn' | 'block' | 'off'
+      origin?: Record<string, unknown>
+      /** Runs in the create's own transaction after the item exists; a throw rolls the item back (proposal accept). */
+      inTx?: (tx: Tx, created: LoadedItem) => Promise<void>
+    } = {},
   ): Promise<CreateResult> {
     assertWritable(caller, space)
     const fields = this.cleanCreate(space, input, caller.project.kind)
@@ -653,6 +704,7 @@ export class ItemService {
         slug: { value: slugValue, explicit: explicitSlug },
         adr: { number: input.adr_number ?? null, onTaken: 'error' },
         decidedToday: space === 'decisions' && !input.decided_on,
+        origin: opts.origin,
       })
       for (const r of relTargets) await addEdge(tx, created, r.kind, r.to, actor)
       if (old) await this.applySupersede(tx, caller, created, old, { obsDays, prepared: oldPrepared })
@@ -678,6 +730,7 @@ export class ItemService {
           revision: 1,
         },
       )
+      if (opts.inTx) await opts.inTx(tx, created as unknown as LoadedItem)
       return created
     }).catch(async (err) => {
       if (explicitSlug && isUniqueViolation(err, ITEM_SLUG_CONSTRAINT)) {
@@ -980,7 +1033,10 @@ export class ItemService {
     return { item: await this.json(caller, updated), warnings, changed: true, relations: added }
   }
 
-  /** Resolve typed-relation targets (own project or `_shared`); `not_found` names `relations.<i>.to`. */
+  /**
+   * Resolve typed-relation targets (own project, `_shared` or a linked project the caller reads, `<slug>:<handle>`);
+   * `not_found` names `relations.<i>.to`.
+   */
   async relationTargets(
     caller: Caller,
     relations: { kind: TypedKind; to: string }[],
@@ -988,7 +1044,13 @@ export class ItemService {
     const out: { kind: TypedKind; to: LoadedItem }[] = []
     for (const [i, r] of relations.entries()) {
       try {
-        out.push({ kind: r.kind, to: await this.load(caller, r.to, 'read') })
+        const to = await this.load(caller, r.to, 'read')
+        // only refines, supports and depends_on cross into a linked project (migration 0018, review defect 5)
+        if (r.kind === 'conflicts_with' && isForeign(to, edgeView(caller)))
+          throw invalid(`relations.${i}.kind`, 'stays inside one project', {
+            message: crossProjectKind(r.kind).message,
+          })
+        out.push({ kind: r.kind, to })
       } catch (err) {
         if (err instanceof ApiError && err.code === 'not_found')
           throw new ApiError('not_found', { message: `relations.${i}.to: no item ${JSON.stringify(r.to)}.` })
@@ -998,27 +1060,33 @@ export class ItemService {
     return out
   }
 
-  /** One typed edge inside the caller's transaction: insert (idempotent), bump the target's use, audit. */
+  /**
+   * One typed edge inside the caller's transaction: insert (idempotent), bump the target's use, audit. The edge
+   * belongs to the source project; a target in a linked project is never touched (no `last_used_at`, no audit
+   * row there): reading through a link writes nothing to the provider's rows.
+   */
   private async addRelation(
     tx: Tx,
     caller: Caller,
     from: LoadedItem,
     kind: TypedKind,
     to: LoadedItem,
+    meta?: Record<string, unknown>,
   ): Promise<AddedRelation> {
-    const view = viewOf(caller.project)
+    const view = edgeView(caller)
     const r = await addEdge(tx, from, kind, to, actorOf(caller))
-    await touchUsed(tx, [to.id])
+    if (!isForeign(to, view)) await touchUsed(tx, [to.id])
     if (r.created) {
       await this.audit(
         tx,
         caller,
         'edge.add',
         from,
-        `${handleOf(from, view)} ${kind} ${handleOf(to, view)}`,
+        `${handleOf(from, view)} ${kind} ${auditTarget(to, view)}`,
         {
           kind,
-          to: handleOf(to, view),
+          ...auditTargetData(to, view),
+          ...meta,
         },
       )
     }
@@ -1386,7 +1454,41 @@ export class ItemService {
       const locked = await loadItem(tx, item.id, true)
       if (!locked) throw new ApiError('not_found')
       const revert = await orphans(tx)
+      // relations other projects wrote into this item go with it: each source project gets an audit row
+      // (0.11, docs/design/project-links.md section 6), because its data changed
+      const foreignIn = await tx
+        .select({ edge: edges, src: items.id, srcProject: items.projectId })
+        .from(edges)
+        .innerJoin(items, eq(items.id, edges.srcId))
+        .where(
+          and(
+            eq(edges.dstId, item.id),
+            ne(edges.kind, 'wikilink'),
+            ne(edges.projectId, item.projectId),
+            // `_shared` items are reachable from every project by design: only a regular project's items are a
+            // provider's data that another project's relations cross into (no rows for `_shared`)
+            eq(edges.dstProjectId, item.projectKind === 'project' ? item.projectId : NO_PROJECT),
+          ),
+        )
       await tx.delete(edges).where(and(eq(edges.dstId, item.id), ne(edges.kind, 'wikilink')))
+      for (const f of foreignIn) {
+        const srcItem = await loadItem(tx, f.src)
+        if (!srcItem) continue
+        // the consumer's row names neither the provider's slug nor its user: a system actor, the provider by uuid
+        await writeAudit(tx, systemActor, {
+          action: 'edge.remove',
+          summary: `${handleOf(srcItem, { projectId: srcItem.projectId, projectIsShared: false })} ${f.edge.kind} a linked item removed: the target was deleted`,
+          projectId: f.srcProject,
+          itemId: f.src,
+          itemHandle: handleOf(srcItem, { projectId: srcItem.projectId, projectIsShared: false }),
+          data: {
+            kind: f.edge.kind,
+            edge_id: f.edge.id,
+            reason: 'target_deleted',
+            provider_id: item.projectId,
+          },
+        })
+      }
       await tx.delete(items).where(eq(items.id, item.id))
       const settings = await this.projectSettings(item.projectId)
       for (const id of revert) {
@@ -1512,22 +1614,36 @@ export class ItemService {
 
   /**
    * Add or remove a typed edge (`POST …/items/:ref/edges`, `spoor_relate`). `from` must be in the caller's
-   * project; `to` may be shared (never the reverse, read_only_space). Adding bumps the target's
-   * `last_used_at`. Idempotent: `changed=false` when nothing changed.
+   * project; `to` may be shared or an item of a linked project the caller reads (`<slug>:<handle>`), never the
+   * reverse (read_only_space). The edge belongs to the source project: only its row is locked, and nothing is
+   * written to the target's project (no `last_used_at` on a foreign target). `conflicts_with` never crosses into a
+   * linked project. Adding bumps an own or shared target's `last_used_at`. Idempotent: `changed=false` when
+   * nothing changed.
    */
-  async relate(caller: Caller, fromRef: string, kind: TypedKind, toRef: string, remove = false) {
+  async relate(
+    caller: Caller,
+    fromRef: string,
+    kind: TypedKind,
+    toRef: string,
+    remove = false,
+    /** Extra audit data of an added edge (an accepted link suggestion: `suggestion_id`, `source`). */
+    meta?: Record<string, unknown>,
+  ) {
     assertWritable(caller)
     const from = await this.load(caller, fromRef, 'write')
     const to = await this.load(caller, toRef, 'read')
     if (from.id === to.id) throw invalid('to', 'an item cannot link to itself')
-    const view = viewOf(caller.project)
+    const view = edgeView(caller)
+    if (!remove && kind === 'conflicts_with' && isForeign(to, view)) throw crossProjectKind(kind)
     return withTx(this.db, async (tx) => {
+      await lockProjectForWrite(tx, from.projectId)
       if (remove) {
         const deleted = await tx
           .delete(edges)
           .where(
             and(
               eq(edges.kind, kind),
+              eq(edges.projectId, from.projectId),
               kind === 'conflicts_with'
                 ? or(
                     and(eq(edges.srcId, from.id), eq(edges.dstId, to.id)),
@@ -1543,33 +1659,38 @@ export class ItemService {
             caller,
             'edge.remove',
             from,
-            `${handleOf(from, view)} ${kind} ${handleOf(to, view)} removed`,
+            `${handleOf(from, view)} ${kind} ${auditTarget(to, view)} removed`,
             {
               kind,
-              to: handleOf(to, view),
+              ...auditTargetData(to, view),
             },
           )
         }
         return { changed: deleted.length > 0, edge: null, from, to }
       }
-      const r = await this.addRelation(tx, caller, from, kind, to)
+      const r = await this.addRelation(tx, caller, from, kind, to, meta)
       return { changed: r.changed, edge: await this.edgeJson(tx, caller, r.edgeId, from.id), from, to }
     })
   }
 
-  /** `DELETE …/edges/:id`: typed kinds only (409 `edge_not_editable`); the edge must belong to the project. */
+  /**
+   * `DELETE …/edges/:id`: typed kinds only (409 `edge_not_editable`). The edge belongs to the project of its
+   * source: a writer of that project removes it. An edge from ANOTHER project into this one (a foreign relation
+   * pointing at one of this project's items) is removed only by an admin of this project (`rights.incoming`,
+   * the provider's veto); it is audited in both projects. Anyone else gets `not_found`.
+   */
   async removeEdge(caller: Caller, edgeId: string): Promise<void> {
     assertWritable(caller)
-    const [e] = await this.db
-      .select()
-      .from(edges)
-      .where(and(eq(edges.id, edgeId), eq(edges.projectId, caller.project.id)))
-      .limit(1)
+    const [e] = await this.db.select().from(edges).where(eq(edges.id, edgeId)).limit(1)
     if (!e) throw new ApiError('not_found')
+    const incoming = e.projectId !== caller.project.id
+    if (incoming && !(e.dstProjectId === caller.project.id && caller.rights?.incoming === true)) {
+      throw new ApiError('not_found')
+    }
     // the edge belongs to its source: removing it is a write on the source (library right, item right)
     const source = await loadItem(this.db, e.srcId)
     if (!source) throw new ApiError('not_found')
-    assertWritable(caller, source.space)
+    if (!incoming) assertWritable(caller, source.space)
     if (!(TYPED_KINDS as readonly string[]).includes(e.kind)) {
       throw new ApiError('edge_not_editable', {
         message: `${e.kind} edges are maintained by the system.`,
@@ -1579,17 +1700,46 @@ export class ItemService {
     await withTx(this.db, async (tx) => {
       await tx.delete(edges).where(eq(edges.id, e.id))
       const src = (await loadItem(tx, e.srcId)) as LoadedItem
-      await this.audit(
+      if (!incoming) {
+        await this.audit(
+          tx,
+          caller,
+          'edge.remove',
+          src,
+          `${handleOf(src, edgeView(caller))} ${e.kind} removed`,
+          {
+            kind: e.kind,
+            edge_id: e.id,
+          },
+        )
+        return
+      }
+      // the provider's admin vetoes a foreign relation: one row in each project, the source's with the source's
+      // own handle and the provider's slug, the provider's with the foreign project's slug
+      const dst = e.dstId ? await loadItem(tx, e.dstId) : undefined
+      const dstHandle = dst ? handleOf(dst, viewOf(caller.project)) : null
+      await writeAudit(
         tx,
-        caller,
-        'edge.remove',
-        src,
-        `${handleOf(src, viewOf(caller.project))} ${e.kind} removed`,
+        { ctx: caller.ctx, via: caller.via },
         {
-          kind: e.kind,
-          edge_id: e.id,
+          action: 'edge.remove_incoming',
+          summary: `removed a ${e.kind} relation from ${src.projectSlug}:${handleOf(src, { projectId: src.projectId, projectIsShared: false })}${dstHandle ? ` to ${dstHandle}` : ''}`, // the provider's own log: the consumer's slug is fine here
+          projectId: caller.project.id,
+          itemId: dst?.id ?? null,
+          itemHandle: dstHandle,
+          data: { kind: e.kind, edge_id: e.id, from_project: src.projectSlug },
         },
       )
+      // the consumer's row: a system actor and no provider slug (the veto's author stays in the provider's log)
+      const srcHandle = handleOf(src, { projectId: src.projectId, projectIsShared: false })
+      await writeAudit(tx, systemActor, {
+        action: 'edge.remove',
+        summary: `an admin of the provider removed ${srcHandle} ${e.kind} a linked item`,
+        projectId: src.projectId,
+        itemId: src.id,
+        itemHandle: srcHandle,
+        data: { kind: e.kind, edge_id: e.id, reason: 'provider_veto', provider_id: caller.project.id },
+      })
     })
   }
 
@@ -1602,7 +1752,7 @@ export class ItemService {
       id: e.id,
       kind: e.kind,
       editable: (TYPED_KINDS as readonly string[]).includes(e.kind),
-      other: other ? summaryJson(other, viewOf(caller.project)) : null,
+      other: other ? summaryJson(other, edgeView(caller)) : null,
       ...(other ? {} : { dst_ref: e.dstRef }),
     }
   }
@@ -1610,10 +1760,18 @@ export class ItemService {
   /**
    * `GET …/items/:ref/edges`. On a shared item both directions are filtered to edges whose other end is in
    * `_shared` or in a project the caller belongs to (`memberProjects`; `null` = all, for IA).
+   *
+   * Cross-project relations (0.11): an outgoing edge of an own item into a linked project shows its target as
+   * `<slug>:<handle>` plus title while the caller reads that project (`caller.ctx.linked`), otherwise as
+   * `no_access: true` (no slug, no title, no ref), also after a revoke; a deleted target is dangling. An incoming
+   * edge from another regular project (a backlink on a provider's item) is listed only to callers who can read
+   * that project: a member of it, an instance admin (`memberProjects`) or a token that reads it through a link.
    */
   async edges(caller: Caller, ref: string, memberProjects: string[] | null) {
     const item = await this.load(caller, ref, 'read')
-    const view = viewOf(caller.project)
+    const view = callerView(caller)
+    const foreignItem = isForeign(item, view)
+    const readable = new Set([caller.project.id, ...(caller.ctx.linked ?? []).map((l) => l.projectId)])
     const otherItems = alias(items, 'other_item')
     const otherProjects = alias(projects, 'other_project')
     const select = (otherCol: typeof edges.dstId | typeof edges.srcId) =>
@@ -1634,28 +1792,68 @@ export class ItemService {
       .where(eq(edges.dstId, item.id))
       .orderBy(asc(edges.createdAt), asc(edges.id))
     const shared = item.projectKind === 'shared'
-    const visible = (r: (typeof outRows)[number]) => {
+    type Row = (typeof outRows)[number]
+    /** The other end is an item of another regular project than this item's. */
+    const crossing = (r: Row) =>
+      !shared && r.other !== null && r.otherKind === 'project' && r.other.projectId !== item.projectId
+    const readsSource = (r: Row) => {
+      const from = (r.other as { projectId: string }).projectId
+      return memberProjects === null || memberProjects.includes(from) || readable.has(from)
+    }
+    // an admin of the item's own project (`edge.remove_incoming`) learns that a foreign relation points here
+    const canVeto = caller.rights?.incoming === true && !foreignItem && item.projectId === caller.project.id
+    const visible = (r: Row, outgoing: boolean) => {
+      // a foreign item: edges from or to a project the caller cannot read stay hidden
+      if (foreignItem && r.other) return r.otherKind === 'shared' || readable.has(r.other.projectId)
+      if (crossing(r)) {
+        if (outgoing) return true // shown, or "no access" in `toJson`
+        // listed to a reader of the source project, and (opaque, `toJson`) to the provider's admin who may veto it
+        return readsSource(r) || canVeto
+      }
       if (!shared || memberProjects === null) return true
       if (!r.other) return true // dangling wikilink of a shared item: its source is shared
       return r.otherKind === 'shared' || memberProjects.includes(r.other.projectId)
     }
-    const toJson = (r: (typeof outRows)[number]) => ({
-      id: r.edge.id,
-      kind: r.edge.kind,
-      editable: (TYPED_KINDS as readonly string[]).includes(r.edge.kind),
-      other: r.other
+    const toJson = (r: Row, outgoing: boolean) => {
+      const base = {
+        id: r.edge.id,
+        kind: r.edge.kind,
+        editable: (TYPED_KINDS as readonly string[]).includes(r.edge.kind),
+      }
+      // an own item's relation into a project the caller can no longer (or never could) read
+      if (
+        outgoing &&
+        !foreignItem &&
+        crossing(r) &&
+        !readable.has((r.other as { projectId: string }).projectId)
+      )
+        return { ...base, other: null, no_access: true as const }
+      // an incoming foreign edge the caller may only veto: the id and kind, no slug, handle or title of the source
+      if (!outgoing && !foreignItem && crossing(r) && !readsSource(r)) {
+        return { ...base, other: null, foreign: true as const, no_access: true as const }
+      }
+      const other = r.other
         ? summaryJson(
             {
               ...r.other,
               projectSlug: r.otherSlug as string,
               projectKind: r.otherKind as 'project' | 'shared',
             },
-            view,
+            view.linked === true || crossing(r) ? { ...view, linked: true } : view,
           )
-        : null,
-      ...(r.other ? {} : { dst_ref: r.edge.dstRef }),
-    })
-    return { outgoing: outRows.filter(visible).map(toJson), incoming: inRows.filter(visible).map(toJson) }
+        : null
+      return {
+        ...base,
+        other,
+        ...(r.other ? {} : { dst_ref: r.edge.dstRef }),
+        // a backlink from another project: the provider's admin may remove it (`DELETE …/edges/:id`)
+        ...(!outgoing && crossing(r) ? { foreign: true as const } : {}),
+      }
+    }
+    return {
+      outgoing: outRows.filter((r) => visible(r, true)).map((r) => toJson(r, true)),
+      incoming: inRows.filter((r) => visible(r, false)).map((r) => toJson(r, false)),
+    }
   }
 
   /**
@@ -1664,7 +1862,14 @@ export class ItemService {
    */
   async graph(caller: Caller, query: GraphQuery, memberProjects: string[] | null, cap?: number) {
     const focusId = query.focus ? (await this.load(caller, query.focus, 'read')).id : undefined
-    return graph(this.db, { project: caller.project, query, memberProjects, focusId, cap })
+    return graph(this.db, {
+      project: caller.project,
+      query,
+      memberProjects,
+      readable: (caller.ctx.linked ?? []).map((l) => l.projectId),
+      focusId,
+      cap,
+    })
   }
 
   /**
@@ -1688,6 +1893,15 @@ export class ItemService {
   ): Promise<RelatedResponse> {
     const { item } = probe
     const minCos = relatedMinCos(await this.projectSettings(item.projectId))
+    // the providers the caller reads through an active link (computed for this request): their memories, decisions and
+    // docs are candidates too, on the same embedding model and above the foreign floor. Library pages and skills of
+    // the probe project and every item of `_shared` take no part in cross-project suggestions.
+    const linkedProjectIds =
+      item.projectKind === 'project' &&
+      item.projectId === caller.project.id &&
+      (item.space === 'memories' || item.space === 'decisions' || item.space === 'docs')
+        ? (caller.ctx.linked ?? []).map((l) => l.projectId)
+        : []
     const res = await this.deps.ports.search.relatedCandidates(this.db, {
       projectId: item.projectId,
       itemId: item.id,
@@ -1696,6 +1910,9 @@ export class ItemService {
       excludeIds: probe.excludeIds,
       minCos,
       limit,
+      // an agent (any surface but the web) sees only human-reviewed items of a linked project here: unreviewed ones
+      // are found by explicit search only (0.11, owner decision)
+      ...(linkedProjectIds.length > 0 ? { linkedProjectIds, linkedHumanOnly: caller.via !== 'web' } : {}),
     })
     if (res.pending) return { items: [], note: RELATED_PENDING_NOTE }
     if (res.candidates.length === 0) return { items: [] }
@@ -1707,7 +1924,8 @@ export class ItemService {
       ),
     )
     const byId = new Map(rows.map((r) => [r.id, r]))
-    const view = viewOf(caller.project)
+    // a foreign candidate carries its `<slug>:` prefix
+    const view = viewOf(caller.project, linkedProjectIds.length > 0)
     return {
       items: res.candidates.flatMap((c) => {
         const row = byId.get(c.id)

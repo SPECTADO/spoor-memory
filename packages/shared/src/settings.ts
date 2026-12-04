@@ -59,6 +59,20 @@ const fields = {
      */
     enabled: z.boolean(),
   },
+  links: {
+    /**
+     * `link-scan` (0.11, project-links.md section 10) looks for related items between this project and the providers
+     * it links to, and files them as suggestions in the review queue. Embeddings only: no item text leaves the server.
+     */
+    scan: z.strictObject({
+      enabled: z.boolean(),
+      /**
+       * The AI judge (project-links.md section 11): item text of this project may be sent to the instance's judge
+       * provider, which an instance admin configures. Off by default; the server sends nothing while no provider is on.
+       */
+      judge: z.boolean(),
+    }),
+  },
 } as const
 
 export const SETTINGS_DEFAULTS = {
@@ -69,6 +83,7 @@ export const SETTINGS_DEFAULTS = {
   memory: { exclusive: true },
   skills: { optional: [] as readonly string[] },
   live: { enabled: true },
+  links: { scan: { enabled: true, judge: false } },
 } as const
 
 const f = fields
@@ -209,6 +224,16 @@ export const projectSettings = z.strictObject({
   memory: z.strictObject({ exclusive: f.memory.exclusive.default(d.memory.exclusive) }).prefault({}),
   skills: z.strictObject({ optional: f.skills.optional.default([...d.skills.optional]) }).prefault({}),
   live: z.strictObject({ enabled: f.live.enabled.default(d.live.enabled) }).prefault({}),
+  links: z
+    .strictObject({
+      scan: z
+        .strictObject({
+          enabled: f.links.scan.shape.enabled.default(d.links.scan.enabled),
+          judge: f.links.scan.shape.judge.default(d.links.scan.judge),
+        })
+        .prefault({}),
+    })
+    .prefault({}),
 })
 export type ProjectSettings = z.infer<typeof projectSettings>
 
@@ -264,6 +289,17 @@ export const projectSettingsPatch = z.strictObject({
   /** The whole list is replaced; the server stores it sorted and without repeats. */
   skills: z.strictObject({ optional: f.skills.optional.optional() }).optional(),
   live: z.strictObject({ enabled: f.live.enabled.optional() }).optional(),
+  /** `links.scan.enabled` and `links.scan.judge`: the keys of `scan` merge one by one. */
+  links: z
+    .strictObject({
+      scan: z
+        .strictObject({
+          enabled: f.links.scan.shape.enabled.optional(),
+          judge: f.links.scan.shape.judge.optional(),
+        })
+        .optional(),
+    })
+    .optional(),
 })
 export type ProjectSettingsPatch = z.infer<typeof projectSettingsPatch>
 
@@ -303,6 +339,10 @@ function isRecord(x: unknown): x is Record<string, unknown> {
   return typeof x === 'object' && x !== null && !Array.isArray(x)
 }
 
+function stripUndefined(v: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(v).filter(([, x]) => x !== undefined))
+}
+
 /** Keys whose `null` in a patch removes the stored key instead of storing null (a pinned model is unpinned). */
 const CLEARED_BY_NULL: ReadonlySet<string> = new Set(['embedding.model'])
 
@@ -322,7 +362,8 @@ export function mergeSettings(stored: unknown, patch: ProjectSettingsPatch): Sto
     for (const [k, v] of Object.entries(values)) {
       if (v === undefined) continue
       if (v === null && CLEARED_BY_NULL.has(`${section}.${k}`)) delete target[k]
-      else target[k] = v
+      else if (isRecord(v) && isRecord(target[k])) target[k] = { ...target[k], ...stripUndefined(v) }
+      else target[k] = isRecord(v) ? stripUndefined(v) : v
     }
     if (Object.keys(target).length > 0) out[section] = target
     else delete out[section]

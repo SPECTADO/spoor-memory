@@ -7,8 +7,8 @@ import { cleanLine, looksLikeToken } from '@spoor/shared'
 import { and, eq, sql } from 'drizzle-orm'
 import type { Context, MiddlewareHandler } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
-import { memberships, projects, tokens, users } from '../../db/schema.js'
-import { type AuthContext, capRole, effectiveRole } from '../../lib/auth-context.js'
+import { memberships, projectLinks, projectLinkTokens, projects, tokens, users } from '../../db/schema.js'
+import { type AuthContext, capRole, effectiveRole, type LinkedProject } from '../../lib/auth-context.js'
 import { sha256 } from '../../lib/crypto.js'
 import type { DbOrTx } from '../../lib/db.js'
 import { ApiError, errorResponse } from '../../lib/errors.js'
@@ -35,6 +35,49 @@ function invalidToken(slug: string): ApiError {
 export function bearerTokenOf(header: string | undefined): string | undefined {
   const m = /^Bearer[ ]+(\S+)[ ]*$/i.exec(header ?? '')
   return m?.[1]
+}
+
+/**
+ * The providers `consumerId`'s token may read through an active link (docs/design/project-links.md section 5):
+ * a user token only those whose provider its user is currently a member of (`isAdmin` lets an instance admin count
+ * as a member of every project: the cookie surfaces only, a bearer token never sets it), a service token only those
+ * where it is approved. The provider must be a regular project.
+ * Read on every request, never cached, so a revoked link, a removed membership or a withdrawn approval stops
+ * working on the next call (ADR-0012).
+ */
+export async function linkedProjectsOf(
+  db: DbOrTx,
+  consumerId: string,
+  who: { kind: 'user'; userId: string; isAdmin: boolean } | { kind: 'service'; tokenId: string },
+): Promise<LinkedProject[]> {
+  const base = db
+    .select({ projectId: projects.id, slug: projects.slug, writeMode: projectLinks.writeMode })
+    .from(projectLinks)
+    .innerJoin(projects, eq(projects.id, projectLinks.providerId))
+  const open = and(
+    eq(projectLinks.consumerId, consumerId),
+    eq(projectLinks.status, 'active'),
+    eq(projects.kind, 'project'),
+  )
+  if (who.kind === 'service') {
+    return base
+      .innerJoin(
+        projectLinkTokens,
+        and(eq(projectLinkTokens.linkId, projectLinks.id), eq(projectLinkTokens.tokenId, who.tokenId)),
+      )
+      .where(open)
+      .orderBy(projects.slug)
+  }
+  return base
+    .where(
+      and(
+        open,
+        who.isAdmin
+          ? undefined
+          : sql`EXISTS (SELECT 1 FROM ${memberships} m WHERE m.project_id = ${projects.id} AND m.user_id = ${who.userId})`,
+      ),
+    )
+    .orderBy(projects.slug)
 }
 
 /**
@@ -127,8 +170,19 @@ export async function authenticateBearer(
       )
   }
 
+  const linked = await linkedProjectsOf(
+    db,
+    row.project.id,
+    row.kind === 'service'
+      ? { kind: 'service', tokenId: row.id }
+      : // owner rule (BRIEF v0.11 A): a user token reads a provider only while its user is a member of it, an
+        // instance admin included; the admin bypass is for the cookie surfaces only
+        { kind: 'user', userId: ctx.user?.id as string, isAdmin: false },
+  )
+
   return {
     ...ctx,
+    linked,
     tokenId: row.id,
     tokenName: row.name,
     tokenKind: row.kind,

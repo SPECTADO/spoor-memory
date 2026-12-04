@@ -15,12 +15,13 @@ import type { Context } from 'hono'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { MEMORY_TYPES } from '../../db/schema.js'
+import { type LinkedProject, linksAsUsable } from '../../lib/auth-context.js'
 import type { ServerDeps } from '../../lib/deps.js'
 import { setLatestVersionHeader } from '../../lib/latest-version.js'
 import { readQuery } from '../../lib/validate.js'
 import type { AppEnv } from '../../types.js'
 import { VERSION } from '../../version.js'
-import { requireBearer, requireUser } from '../auth/index.js'
+import { linkedProjectsOf, requireBearer, requireUser } from '../auth/index.js'
 import { loadProjectAccess } from '../projects/index.js'
 import { BUDGET_MAX, BUDGET_MIN, type ContextService } from './context.js'
 import { loadItemSummaries } from './format.js'
@@ -61,6 +62,8 @@ export const searchQuery = z.strictObject({
   limit: z.coerce.number().int().min(1).max(50).default(20),
   include_shared: bool(true),
   include_inactive: bool(false),
+  /** `own`: this project and `_shared` only; a linked slug: only that provider (project-links.md section 5b). */
+  project: z.string().min(1).max(64).optional(),
 })
 
 export interface SearchRouteServices {
@@ -69,7 +72,12 @@ export interface SearchRouteServices {
   recall: RecallService
 }
 
-async function contextResponse(c: Context<AppEnv>, services: SearchRouteServices, projectId: string) {
+async function contextResponse(
+  c: Context<AppEnv>,
+  services: SearchRouteServices,
+  projectId: string,
+  linked?: LinkedProject[],
+) {
   const q = readQuery(c, contextQuery)
   const res = await services.context.build({
     projectId,
@@ -77,6 +85,7 @@ async function contextResponse(c: Context<AppEnv>, services: SearchRouteServices
     query: q.query ?? null,
     files: q.file,
     includeShared: q.include_shared,
+    linked,
   })
   // bearer calls: the request-log row of the digest (ADR-0018)
   const note = c.get('requestNote')
@@ -84,6 +93,7 @@ async function contextResponse(c: Context<AppEnv>, services: SearchRouteServices
     note.query = q.query
     note.handles = res.items
     note.data = { files: q.file, budget: q.budget }
+    if (res.providers.length > 0) note.providers = res.providers
   }
   c.header('Cache-Control', 'no-store')
   // the SessionStart hook checks the repo's AGENTS.md block against it (cli-and-hooks.md section 5.1, ADR-0015)
@@ -116,6 +126,14 @@ export function searchRoutes(deps: ServerDeps, services: SearchRouteServices) {
     .get('/projects/:slug/search', async (c) => {
       const a = await access(c)
       const q = readQuery(c, searchQuery)
+      // a member reads the linked providers they are a member of, as a user token does (computed per request)
+      const linked = a.shared
+        ? []
+        : await linkedProjectsOf(deps.db, a.project.id, {
+            kind: 'user',
+            userId: a.ctx.user.id,
+            isAdmin: a.ctx.user.isAdmin,
+          })
       const res = await services.search.search({
         projectId: a.project.id,
         query: q.q,
@@ -125,11 +143,14 @@ export function searchRoutes(deps: ServerDeps, services: SearchRouteServices) {
         limit: q.limit,
         includeShared: q.include_shared && !a.shared,
         includeInactive: q.include_inactive,
+        linked,
+        project: q.project,
       })
       const summaries = await loadItemSummaries(
         deps.db,
         res.hits.map((h) => h.id),
         a.shared,
+        a.shared ? undefined : a.project.id,
       )
       return c.json({
         items: res.hits.flatMap((h) => {
@@ -152,7 +173,12 @@ export function searchBearerRoutes(deps: ServerDeps, services: SearchRouteServic
       const auth = requireBearer(c)
       // a newer Spoor release, for the digest's advisory line (cli-and-hooks.md section 5.1 step 9)
       setLatestVersionHeader(c, deps.ports.updates)
-      return contextResponse(c, services, auth.project.id)
+      return contextResponse(
+        c,
+        services,
+        auth.project.id,
+        auth.linked && linksAsUsable(auth.linked, auth.role),
+      )
     })
     .get('/recall', async (c) => {
       const auth = requireBearer(c)

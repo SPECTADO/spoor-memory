@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
+  HANDLE_PREFIX_SLUGS,
   isReservedSlugShape,
   isValidProjectSlug,
   itemSlug,
+  RESERVED_PROJECT_SLUGS,
   SLUG_MAX,
   SLUG_RE,
   slugify,
@@ -67,7 +69,13 @@ describe('isValidProjectSlug', () => {
   it('accepts normal slugs and rejects reserved or malformed ones', () => {
     expect(isValidProjectSlug('acme')).toBe(true)
     expect(isValidProjectSlug('a')).toBe(true)
-    for (const x of ['api', 'login', '-a', 'a-', 'A', '_shared', 'a'.repeat(41)])
+    for (const x of ['api', 'login', 's', 'adr', 'shared', '-a', 'a-', 'A', '_shared', 'a'.repeat(41)])
       expect(isValidProjectSlug(x), x).toBe(false)
+  })
+
+  it('reserves the handle prefixes of linked projects (0.11)', () => {
+    for (const x of HANDLE_PREFIX_SLUGS)
+      expect((RESERVED_PROJECT_SLUGS as readonly string[]).includes(x)).toBe(true)
+    expect(HANDLE_PREFIX_SLUGS).toEqual(['shared', 's', 'adr'])
   })
 })

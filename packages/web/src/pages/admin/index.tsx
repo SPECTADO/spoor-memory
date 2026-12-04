@@ -9,6 +9,7 @@ const Status = lazy(() => import('./StatusPage').then((m) => ({ default: m.Statu
 const Usage = lazy(() => import('./UsagePage').then((m) => ({ default: m.UsagePage })))
 const Backups = lazy(() => import('./BackupsPage').then((m) => ({ default: m.BackupsPage })))
 const Embedding = lazy(() => import('./EmbeddingAdminPage').then((m) => ({ default: m.EmbeddingAdminPage })))
+const Judge = lazy(() => import('./JudgeAdminPage').then((m) => ({ default: m.JudgeAdminPage })))
 const Jobs = lazy(() => import('./JobsPage').then((m) => ({ default: m.JobsPage })))
 
 const fallback = <SkeletonRows rows={4} />
@@ -39,6 +40,13 @@ export function AdminEmbeddingPage() {
   return (
     <Suspense fallback={fallback}>
       <Embedding />
+    </Suspense>
+  )
+}
+export function AdminJudgePage() {
+  return (
+    <Suspense fallback={fallback}>
+      <Judge />
     </Suspense>
   )
 }

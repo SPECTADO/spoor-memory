@@ -66,7 +66,7 @@ export {
   ProbeLimiter,
   publicProviders,
 } from './embedding-routes.js'
-export { formatSearchLine, formatSearchResults, loadItemSummaries } from './format.js'
+export { formatSearchLine, formatSearchResults, loadItemSummaries, searchHitHandle } from './format.js'
 export {
   consistencySweep,
   dropHnswIndexIfUnused,

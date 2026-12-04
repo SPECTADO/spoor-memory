@@ -37,6 +37,8 @@ verified it. Reading a digest never counts as using an item.
 Line shape: `m42 [fact] Sessions are stored server-side in Postgres @src/auth/`, `ADR-0012 [accepted 2026-10-02] Use pgvector + RRF`,
 `S:d3 [doc] Org TypeScript standards` (the `S:` prefix is the shared space), `L3 [lib] Graphics guide @packages/web/**`. A project without library pages gets no Library section; with more pages than fit, one line says `+4 more library pages: spoor_search space=library`. The same holds for skills: no active skill, no Skills section; more than fit (at the default budget about three to five do), `+6 more skills: spoor_search space=skills`.
 
+**Linked projects** (0.11): when your project is linked to others, the digest starts with `## Linked projects (read-only; ids billing:m42; search with project="billing")` and one line per project: slug, title, item count, and `read only` or `writes become proposals a billing human accepts`. Their items are read-only reference written by another team, not rules here: an id `billing:m42` goes to `spoor_get`, `spoor_search` covers them (narrow with `project="billing"`), and a foreign line in `## Relevant` carries its `billing:` prefix. Only human-reviewed items above a relevance floor reach the digest; unreviewed ones (`~`) are found by explicit search only. Their library pages and skills are never active in your project.
+
 ## 3. Tools
 
 Handles are accepted everywhere an `id` is: `m42` (memory), `d7` (doc), `L3` (library page), `K2` (skill), `ADR-0007` (decision), `S:` prefix for shared, or a uuid.
@@ -50,6 +52,7 @@ Results are short text blocks (`OK created m58 r1 [fact]`), not JSON. Updates ca
 | `spoor_get` | read | up to 5 items in full (frontmatter, body paged by `offset`/`max_chars`, `links:` with titles, `see also:`); `depth` 1 or 2 appends a `graph:` block of the neighbourhood; the only read that counts as use and keeps a memory fresh |
 | `spoor_remember` | write | record one durable fact, procedure or observation as a one-line claim (body up to 4,000 characters); with `id` and `revision` it updates; `relations` links it in the same write; a `note: similar to` line names a close existing item (supersede it if it is the same claim); returns `DUPLICATE` and saves nothing when the same text exists, or a near-copy where the project turned that on |
 | `spoor_decide` | write | record a decision as a short memory with the why in `body`; an ADR is drafted from it later by your machine; `supersedes` replaces an earlier decision memory; `relations` links it in the same write |
+| `spoor_remember` / `spoor_decide` with `project` | write | a linked project whose link allows it (`writes become proposals a billing human accepts`): `project="billing"` files a **proposal**, nothing is stored there yet. Bare ids in `relations` mean billing's items; no `id`, `revision` or `supersedes`. The reply says `NOT stored yet`, gives the link to the proposal and tells you to pass both to the user: do that, and do not treat the fact as recorded until a human of billing accepts it |
 | `spoor_doc_write` | write | create or update a long-form doc (body up to 200,000 characters); `relations` links it in the same write; repo-mirrored docs are edited in their file instead |
 | `spoor_supersede` | write | replace an outdated memory with a new claim (or an existing one); the old one is marked superseded |
 | `spoor_relate` | write | add or remove a typed link `refines`, `supports`, `depends_on`, `conflicts_with` between two items |
@@ -124,13 +127,13 @@ Link what you write to what it is about. Links feed `spoor_get`, the web map and
 | `refines` | narrows or details `to` | `relations` or `spoor_relate` |
 | `supports` | is evidence for `to` | `relations` or `spoor_relate` |
 | `depends_on` | requires `to` | `relations` or `spoor_relate` |
-| `conflicts_with` | contradicts `to`; symmetric, stored once and shown on both items, so link one way only | `relations` or `spoor_relate`; humans resolve it in the review queue |
+| `conflicts_with` | contradicts `to` (never into a linked project); symmetric, stored once and shown on both items, so link one way only | `relations` or `spoor_relate`; humans resolve it in the review queue |
 | `supersedes` | replaces `to`, which is marked superseded | `spoor_supersede`, or `supersedes` on `spoor_decide`; never `spoor_relate` |
 | `drafted_from` | is an ADR drafted from the decision memory `to` | set by the ADR push from `drafted_from:` in the file; never by you |
 | wikilink | mentions `to` in its body | write `[[slug]]`, `[[m42]]`, `[[ADR-0007]]` or `[[shared:slug]]` in the body; a `[[ref]]` to nothing stays dangling until an item takes that slug |
 
 - **Link while you write.** `spoor_remember`, `spoor_decide` and `spoor_doc_write` take `relations`: up to 10
-  `{kind, to}` with `kind` one of the four typed kinds and `to` a handle, `S:` handle, slug or uuid. They are written in the same
+  `{kind, to}` with `kind` one of the four typed kinds and `to` a handle, `S:` handle, `<slug>:<handle>` of a linked project (only `refines`, `supports`, `depends_on`; the edge is yours, the other project is not touched and a `(no access)` link means your access ended), slug or uuid. They are written in the same
   transaction. Each created link is echoed as `note: linked refines→m12`, on create and on update. An unknown target fails the
   whole write: `ERR not_found: relations.0.to: no item "m999".` Link later with `spoor_relate from=m57 to=m12 kind=refines`;
   `remove: true` deletes a link.
@@ -193,7 +196,7 @@ The `mcp__spoor` permission is allowed so the tools run without prompts. The MCP
 
 ## 6. Drafting ADRs
 
-Spoor makes no LLM calls itself. `spoor_decide` stores a decision memory only. At the next Stop, `spoor adr draft` runs detached on the
+Spoor makes no LLM calls for drafting (the optional AI judge of linked projects, which agents never see, is the one exception on the server). `spoor_decide` stores a decision memory only. At the next Stop, `spoor adr draft` runs detached on the
 developer's machine:
 
 1. takes this user's decision memories of the last 14 days that have no ADR yet (at most 2 per run, 120 s);

@@ -85,6 +85,8 @@ describe('startup', () => {
       'embedding-probe',
       'embed-pending',
       'exports',
+      'link-judge',
+      'link-scan',
       'ollama-pull',
       'purge-ephemeral',
       'reembed',

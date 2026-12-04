@@ -20,13 +20,18 @@ import {
   backupJob,
   createJobsModule,
   exportsJob,
+  linkJudgeJob,
+  linkScanJob,
   resourceSampleJob,
   type Scheduler,
 } from './modules/jobs/index.js'
+import { createJudgeModule, type JudgeModuleOptions } from './modules/judge/index.js'
+import { createLinksModule } from './modules/links/index.js'
 import { createLiveModule, type LiveServiceOptions } from './modules/live/index.js'
 import { createMcpModule } from './modules/mcp/index.js'
 import { createMirrorModule } from './modules/mirror/index.js'
 import { createProjectsModule } from './modules/projects/index.js'
+import { createProposalsModule } from './modules/proposals/index.js'
 import { createRequestsModule } from './modules/requests/index.js'
 import {
   createEmbeddingModule,
@@ -104,6 +109,8 @@ export function createAppModules(
     update?: UpdateServiceOptions
     /** Embedding admin overrides (tests: the secrets box, a fake fetch and lookup, a limiter, the Ollama manager). */
     embedding?: EmbeddingModuleOptions
+    /** AI judge overrides (tests: a fake fetch and lookup, a clock, a client factory). */
+    judge?: JudgeModuleOptions
   } = {},
 ) {
   const items = createItemsModule(deps)
@@ -115,8 +122,11 @@ export function createAppModules(
     requests: requests.service,
     live: live.service,
   })
+  const proposals = createProposalsModule(deps, items.items)
+  const links = createLinksModule(deps, items.items)
   const mcp = createMcpModule(deps, {
     items: items.items,
+    proposals: proposals.proposals,
     search: search.search,
     context: search.context,
     requests: requests.log,
@@ -127,6 +137,8 @@ export function createAppModules(
     health: search.search.health,
     jobsEnabled: () => jobs.scheduler.enabled,
   })
+  // 0.11: the AI judge's provider, budget and test (project-links.md section 11)
+  const judge = createJudgeModule(deps, { secrets: shared.embedding?.secrets, ...shared.judge })
   const transfer = createTransferModule(deps, { exports: shared.exports })
   // the backup module reads per-project archives through the transfer module (api.md section 13.3)
   const backup = createBackupModule(deps, shared.backup, { transfer })
@@ -141,6 +153,10 @@ export function createAppModules(
   // tasks of the transfer module (ADR-0041)
   jobs.scheduler.register(backupJob(backup.jobHandler))
   jobs.scheduler.register(exportsJob(transfer.exportsJobHandler))
+  // 0.11: cross-project link suggestions by embedding similarity (project-links.md section 10)
+  jobs.scheduler.register(linkScanJob(links.scanJobHandler))
+  // 0.11: the optional AI judge of those suggestions (project-links.md section 11); idle unless a provider is enabled
+  jobs.scheduler.register(linkJudgeJob(judge.jobHandler))
   // full restore (ADR-0039): what it stops while it replaces the database, and the startup steps it runs again
   // (the same migration call as src/index.ts; the readiness state stays ready, /healthz stays green). A
   // one-click update stops and starts the same background work; the heavy lock keeps the two apart.
@@ -183,11 +199,14 @@ export function createAppModules(
   return {
     auth: createAuthModule(deps),
     projects: createProjectsModule(deps),
+    links,
+    proposals,
     tokens: createTokensModule(deps),
     audit: createAuditModule(deps),
     items,
     search,
     embedding,
+    judge,
     requests,
     live,
     jobs,
@@ -343,12 +362,15 @@ export function createApp({ config, logger, state, ports, pingDb, modules: m }: 
   api.use('*', ...m.auth.cookieApiGuards)
   api.route('/', m.auth.routes)
   api.route('/', m.projects.routes)
+  api.route('/', m.links.routes)
+  api.route('/', m.proposals.routes)
   api.route('/', m.tokens.routes)
   api.route('/', m.audit.routes)
   api.route('/', m.requests.routes)
   api.route('/', m.items.routes)
   api.route('/', m.search.routes)
   api.route('/', m.embedding.routes)
+  api.route('/', m.judge.routes)
   api.route('/', m.jobs.routes)
   api.route('/', m.live.routes)
   api.route('/', m.transfer.routes)

@@ -23,6 +23,10 @@ export const JOB_SCHEDULE: Record<JobName, { everyMs: number; leaseMs: number; b
   // 0.10: the Ollama manager (ADR-0070); the pull lease is renewed on every progress write
   'embedding-probe': { everyMs: 5 * MIN, leaseMs: MIN },
   'ollama-pull': { everyMs: MIN, leaseMs: 10 * MIN },
+  // 0.11: cross-project link suggestions by embedding similarity (project-links.md section 10); the lease is renewed per page
+  'link-scan': { everyMs: 15 * MIN, leaseMs: 10 * MIN, budgetMs: 8 * MIN },
+  // 0.11: the optional AI judge of stored suggestions (project-links.md section 11); the lease is renewed per call
+  'link-judge': { everyMs: 15 * MIN, leaseMs: 10 * MIN, budgetMs: 8 * MIN },
 }
 
 export function jobDefinitions(opts: { searchJobs?: SearchJobs } = {}): JobDefinition[] {
@@ -89,6 +93,23 @@ export function embeddingProbeJob(handler: JobHandler): JobDefinition {
  */
 export function ollamaPullJob(handler: JobHandler): JobDefinition {
   return { name: 'ollama-pull', ...JOB_SCHEDULE['ollama-pull'], recordOnlyWithWork: true, handler }
+}
+
+/**
+ * `link-scan` (0.11, project-links.md section 10): for every active link on one embedding model, files the related
+ * items of the two projects as suggestions in the review queue. Embeddings only. Registered by app.ts with the links
+ * module's handler; a `job_runs` row only when it probed an item or filed a suggestion.
+ */
+export function linkScanJob(handler: JobHandler): JobDefinition {
+  return { name: 'link-scan', ...JOB_SCHEDULE['link-scan'], recordOnlyWithWork: true, handler }
+}
+
+/**
+ * `link-judge` (0.11, project-links.md section 11): an optional LLM judges the best stored link suggestions. Does
+ * nothing unless a judge provider is enabled; a `job_runs` row only when it sent at least one call.
+ */
+export function linkJudgeJob(handler: JobHandler): JobDefinition {
+  return { name: 'link-judge', ...JOB_SCHEDULE['link-judge'], recordOnlyWithWork: true, handler }
 }
 
 /** A handler that does nothing: the placeholder until a module supplies the real one. */

@@ -490,11 +490,23 @@ describe('failures, retry and rekey', () => {
   it('rekey through the route; the config counts keys on the previous key and unreadable ones', async () => {
     const old = await setup({ key: KEY })
     await addLm(old.ia, { secret: SECRET })
+    // the AI judge's key is sealed with the same key and is re-encrypted by the same step
+    const judge = await old.ia.request('PUT', '/api/v1/judge/provider', {
+      body: { kind: 'anthropic', model: 'm', secret: SECRET, enabled: true },
+    })
+    expect(judge.status).toBe(200)
     const NEW = randomBytes(32).toString('base64')
     const rotated = await setup({ key: NEW, previous: KEY })
     const before = await json<EmbeddingConfigResponse>(await rotated.ia.get(`${BASE}/config`))
     expect(before.secrets).toMatchObject({ previous_key_set: true, on_previous_key: 1, unreadable: 0 })
-    expect(await json(await rotated.ia.post(`${BASE}/secrets/rekey`, {}))).toEqual({ rekeyed: 1 })
+    expect(await json(await rotated.ia.post(`${BASE}/secrets/rekey`, {}))).toEqual({ rekeyed: 2 })
+    const judged = await json<{ provider: { secret_readable: boolean } }>(
+      await rotated.ia.get('/api/v1/judge'),
+    )
+    expect(judged.provider.secret_readable).toBe(true)
+    const [stored] = (await db().execute<{ secret_enc: string }>(sql`SELECT secret_enc FROM judge_providers`))
+      .rows
+    expect(stored?.secret_enc.split('.')[1]).toBe(createSecrets({ current: NEW }).keyId())
     const after = await json<EmbeddingConfigResponse>(await rotated.ia.get(`${BASE}/config`))
     expect(after.secrets.on_previous_key).toBe(0)
     // another key altogether: the stored key is unreadable and the provider says so

@@ -26,6 +26,7 @@ describe('project settings', () => {
       memory: { exclusive: true },
       skills: { optional: [] },
       live: { enabled: true },
+      links: { scan: { enabled: true, judge: false } },
     })
     expect(projectSettings.safeParse({ cleanup: { nope: 1 } }).success).toBe(false)
     expect(projectSettings.safeParse({ live: { enabled: 'no' } }).success).toBe(false)
@@ -76,6 +77,37 @@ describe('project settings', () => {
     expect(projectSettingsPatch.safeParse({ live: { enabled: 1 } }).success).toBe(false)
     expect(mergeSettings({}, { live: { enabled: false } })).toEqual({ live: { enabled: false } })
     expect(settingsPatchPaths({ live: { enabled: true } })).toEqual(['live.enabled'])
+  })
+
+  it('links.scan.enabled: on by default, switched off by a patch, unknown keys refused', () => {
+    expect(projectSettings.parse({}).links.scan.enabled).toBe(true)
+    expect(projectSettings.parse({ links: { scan: { enabled: false } } }).links.scan.enabled).toBe(false)
+    expect(projectSettingsPatch.parse({ links: { scan: { enabled: false } } })).toEqual({
+      links: { scan: { enabled: false } },
+    })
+    expect(projectSettingsPatch.safeParse({ links: { scan: { enabled: 'no' } } }).success).toBe(false)
+    expect(projectSettingsPatch.safeParse({ links: { scan: { nope: true } } }).success).toBe(false)
+    expect(projectSettingsPatch.safeParse({ links: { nope: {} } }).success).toBe(false)
+    expect(mergeSettings({}, { links: { scan: { enabled: false } } })).toEqual({
+      links: { scan: { enabled: false } },
+    })
+    expect(settingsPatchPaths({ links: { scan: { enabled: true } } })).toEqual(['links.scan'])
+  })
+
+  it('links.scan.judge: off by default, a patch merges with the other scan key and keeps it', () => {
+    expect(projectSettings.parse({}).links.scan.judge).toBe(false)
+    expect(projectSettings.parse({ links: { scan: { judge: true } } }).links.scan).toEqual({
+      enabled: true,
+      judge: true,
+    })
+    expect(projectSettingsPatch.safeParse({ links: { scan: { judge: 'yes' } } }).success).toBe(false)
+    const stored = { links: { scan: { enabled: false } } }
+    expect(mergeSettings(stored, { links: { scan: { judge: true } } })).toEqual({
+      links: { scan: { enabled: false, judge: true } },
+    })
+    expect(mergeSettings(stored, { links: { scan: { enabled: true, judge: undefined } } })).toEqual({
+      links: { scan: { enabled: true } },
+    })
   })
 
   it('skills.optional: a list of shared skill names, replaced as a whole by a patch', () => {

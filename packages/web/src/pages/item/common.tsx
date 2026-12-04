@@ -27,7 +27,11 @@ export const isSpace = (s: string | undefined): s is Space => !!s && (SPACES as 
 
 /** Path of an item seen in a list or an edge: its own project (an `S:` handle lives under /shared). */
 export const summaryPath = (s: Pick<ItemSummary, 'project' | 'handle'>) =>
-  itemPath(s.project, s.handle.replace(/^S:/, ''))
+  itemPath(s.project, s.handle.replace(/^(S|[a-z0-9][a-z0-9-]*):/, ''))
+
+/** A relation target in a linked project: `<slug>:<handle>` (a `S:` handle is the shared space, not foreign). */
+export const isForeignHandle = (handle: string) =>
+  /^[a-z0-9][a-z0-9-]*:/.test(handle) && !handle.startsWith('S:')
 
 /** `m42` plus `~` when an agent wrote it and no human has edited, verified or pinned it since. */
 export function handleText(s: Pick<ItemSummary, 'handle' | 'provenance'>): string {

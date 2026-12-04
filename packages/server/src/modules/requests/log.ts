@@ -25,6 +25,12 @@ export interface RequestNote {
   /** Overrides `error` for a tool result that failed without an ApiError (e.g. `not_found` on every id). */
   outcome?: string
   data?: Record<string, unknown>
+  /**
+   * Items of linked projects this call read (docs/design/project-links.md section 6): per provider, its project id
+   * and the handles as the provider writes them. Each gets a second row in the provider holding only the
+   * operation, those handles, the outcome and the consumer's slug (review defect 9).
+   */
+  providers?: { projectId: string; handles: string[] }[]
 }
 
 export interface RequestEntry {
@@ -105,6 +111,21 @@ export class RequestLog {
         durationMs: Math.max(0, Math.round(e.durationMs)),
         data: boundedData(note.data),
       })
+      // the provider's copy: no actor, token, client, space, query or data of the consumer
+      for (const p of note.providers ?? []) {
+        await this.db.insert(requestLog).values({
+          projectId: p.projectId,
+          kind: e.kind,
+          surface: e.surface,
+          operation: e.operation,
+          actorUserId: null,
+          actorLabel: `linked:${auth.project.slug}`,
+          handles: p.handles.slice(0, REQUEST_HANDLES_MAX),
+          outcome: note.outcome ?? e.outcome,
+          durationMs: Math.max(0, Math.round(e.durationMs)),
+          data: { linked_from: auth.project.slug },
+        })
+      }
     } catch (err) {
       this.logger.warn({ err: loggableError(err), operation: e.operation }, 'request log write failed')
     }

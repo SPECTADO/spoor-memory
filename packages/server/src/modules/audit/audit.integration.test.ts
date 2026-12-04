@@ -124,6 +124,7 @@ describe('GET /api/v1/projects/:slug/audit', () => {
     expect(await actions('item=m1')).toEqual(['item.stale', 'item.update', 'item.create'])
     expect(await actions('item=m7')).toEqual(['item.delete']) // deleted item: by handle snapshot
     expect(await actions('item=no-such-slug')).toEqual([])
+    expect(await actions('item=billing:m1')).toEqual([]) // a linked-project handle: no row, not a 403
     expect(await actions('since=2099-01-01T00:00:00Z')).toEqual([])
     expect(await actions('until=2099-01-01T00:00:00Z')).toHaveLength(5)
     expect((await c.get('/api/v1/projects/acme/audit?via=email')).status).toBe(400)

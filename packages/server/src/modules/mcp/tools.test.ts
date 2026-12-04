@@ -122,7 +122,7 @@ describe('tools/list', () => {
     expect(props('spoor_remember').tags).toMatchObject({ maxItems: 20, items: { maxLength: 40 } })
     expect(props('spoor_remember').anchors).toMatchObject({ maxItems: 20, items: { maxLength: 256 } })
     const relationsText =
-      'links to add: refines = narrows or details, supports = evidence for, depends_on = requires, conflicts_with = contradicts (symmetric)'
+      'refines = narrows, supports = evidence, depends_on = requires, conflicts_with = contradicts'
     for (const n of ['spoor_remember', 'spoor_decide', 'spoor_doc_write']) {
       expect(props(n).relations, n).toMatchObject({ maxItems: 10, description: relationsText })
       expect(props(n).relations?.items, n).toMatchObject({

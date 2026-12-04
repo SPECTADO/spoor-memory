@@ -406,7 +406,7 @@ committed `.mcp.json` sends the token to another URL than `<SPOOR_URL>/p/<slug>/
 `state.conflicts` (with the `--force` command a human may run), `state.pending`, orphaned bases (§4.4), undrafted local
 entries (`state.drafted` with `pushed:false`), the circuit-breaker state (`breaker  closed` / `open until …`: local
 state, not a reachability probe) and the live-session reporter (§5.5: `live     reporting`, `paused until …`, or
-`activity not reported (run spoor init)` when `.claude/settings.json` has no `spoor hook report` entry yet). `--remote` adds the server's `whoami` line with role and expiry, and a `version` line
+`activity not reported (run spoor init)` when `.claude/settings.json` has no `spoor hook report` entry yet). `--remote` adds the server's `whoami` line with role and expiry, a `linked   billing (proposals), design-system (read-only)` line when the token reads linked projects (0.11, the `linked` array of `whoami`; nothing otherwise), and a `version` line
 when the CLI and the server are different releases. Exit 0, or 2 when there are conflicts or orphans.
 
 ### 4.11 Memory files from before Spoor, and `spoor memory sync` (ADR-0036)

@@ -49,11 +49,12 @@ export function buildMcpServer(
   services: McpServices,
   role: ProjectRole | null,
   memoryExclusive = true,
+  linked = false,
 ): McpServer {
   const mcp = new McpServer(
     { name: 'spoor', version: VERSION },
     {
-      instructions: instructionsFor(roleAtLeast(role, 'editor'), memoryExclusive),
+      instructions: instructionsFor(roleAtLeast(role, 'editor'), memoryExclusive, linked),
       // the tool list of a server never changes, and Spoor publishes no change notices: say so, so that a
       // 2026-07-28 client has no reason to hold a `subscriptions/listen` stream open (the route refuses one)
       capabilities: { tools: { listChanged: false } },

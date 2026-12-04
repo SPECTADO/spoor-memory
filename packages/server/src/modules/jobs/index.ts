@@ -38,6 +38,8 @@ export {
   exportsJob,
   JOB_SCHEDULE,
   jobDefinitions,
+  linkJudgeJob,
+  linkScanJob,
   noopJobHandler,
   ollamaPullJob,
   resourceSampleJob,

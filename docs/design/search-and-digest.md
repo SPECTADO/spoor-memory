@@ -358,6 +358,11 @@ COMMIT;
   list is cut to `limit`.
 - Stale items are included and marked `(stale)`. Archived, superseded and deprecated items appear
   only with `include_inactive`.
+- Linked providers (0.11, project-links.md section 5b) are further scopes of the same query, each under
+  the provider project's own model, memories, decisions and docs only. A foreign hit needs a best cosine
+  at or above the model's recall floor (`recallMinCos`, 0.8 for a model nobody measured), and at most a
+  `floor(limit / 3)` of the returned hits come from linked projects (none below a limit of 3; all of them under an
+  explicit `project`). The cookie route does the same for a human member of both projects (project-links.md section 9).
 - The snippet is the best chunk with its heading prefix removed. It is cut to 160 chars around the
   first query-token hit, or to the first 160 chars when there is no hit.
 
@@ -477,11 +482,18 @@ both scales. e5 was not re-measured on the 80 pairs. One synthetic corpus, one r
 `{ candidates: {id, cos}[], pending }`, in `modules/search/related.ts`. It backs `GET …/items/:ref/related`
 ([api.md](api.md) §5.7), the item page's "Suggested links", the map's side card, and the MCP `related:` and `see also:`
 lines ([mcp.md](mcp.md) §5). It is computed on demand from the stored chunk vectors: nothing is written, no provider
-is called, no LLM is involved.
+is called, no LLM is involved (the stored cross-project suggestions of section 10 of project-links.md are separate, and only they may get a judge's opinion).
 
 1. **Model and scope.** The probe item's project gives the model (`projects.embedding_model`). Candidate chunks have that
    model tag and belong to the project, plus `_shared` when `includeShared` is set (the item is not itself in `_shared`)
    and `_shared`'s active model tag is the same. Vectors of different models are never compared.
+   **Linked providers (0.11)**: `linkedProjectIds` (the providers the caller reads through an active link, computed per request
+   by the caller) add those providers' memories, decisions and docs, only where the provider's active model tag equals the probe
+   project's; their candidates need `cos >= max(minCos, foreign floor)` (the model's recall floor, `LINKED_FALLBACK_MIN_COS` 0.80
+   where none is measured, as in search, project-links.md §5b), never come from library pages or skills, and are labelled with
+   the `<slug>:` prefix. `linkedHumanOnly` (set for every caller but the web, so for agents) keeps only human-reviewed
+   (`provenance = 'human'`) foreign candidates: unreviewed foreign items are found by explicit search only. `scanPeerId` (the `link-scan` job only) replaces the scope by one peer project and `maxCos` adds an
+   exclusive upper bound, so the job files pairs below the duplicate band (project-links.md §10).
 2. **Probe.** Up to `RELATED_PROBE_MAX` = 32 chunks of the item, the first by ordinal, with an embedding under the active
    model; or the chunks a write just prepared (`chunks`), filtered and capped the same way. No probe vector (embedding
    pending, or the model's width unknown) returns `pending: true`, which the callers turn into `RELATED_PENDING_NOTE`.
@@ -568,6 +580,8 @@ cannot fit are collapsed into one roll-up line at the end of its section, for ex
 is reserved with the section header. A unit test builds a synthetic large project (50 pinned, 40 ADRs in
 the window, 200 anchored items) and asserts at budget 1500 that at least 10 anchored lines appear and
 `est(output) ≤ 1500`.
+
+**Linked projects section** (0.11, project-links.md section 5c). With active links (`AuthContext.linked`, bearer calls only) the digest starts, before the Library, with `## Linked projects (read-only; ids <slug>:m42; search with project="<slug>")` and one line `- <slug> · <title> · <n> items · read only` (or `writes become proposals a <slug> human accepts` for a link in `propose` mode). The section takes about 8 % of `avail` (at least its header and first line, never more than 25 %), paid from the 35 % reserve: it counts against `avail` but not against the shares of tiers 0 to 2. What does not fit is `+N more linked projects: spoor_search project="<slug>"`. Tier 4 may carry foreign hits: the §4 linked search runs with its cosine floor and egress rule, only `provenance = 'human'` hits of a provider are fetched (so planted agent-written items take no foreign slot), at most `max(1, floor(own / 2))` of them (about a third of the tier; the one-line minimum is intended so a lone strong match is not shut out, unlike the search cap `floor(limit / 3)`, which has none), printed with the `<slug>:` prefix. A foreign line is printed only while the Linked projects section is: when the budget is too small for the section, foreign hits are left out of tier 4. Tier 3 never holds a foreign item (anchors are repo paths), and library pages and skills of a provider never appear (search does not list them). Prompt recall stays project-only.
 
 **Skills share** (ADR-0044; the share is Spoor decision m81, ADR pending). The Skills tier renders right after the Library and may use at most 15 % of `avail`
 (`floor(avail * 0.15)`) while any later tier has candidates; alone it takes what it needs. It stands outside the shares

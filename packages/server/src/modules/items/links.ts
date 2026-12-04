@@ -33,10 +33,13 @@ import { ApiError } from '../../lib/errors.js'
 import type { Space } from '../../ports.js'
 import { itemHandle } from './resolve.js'
 import type { LoadedItem } from './rows.js'
-import { libraryGuardError } from './writes.js'
+import { crossProjectKind, libraryGuardError } from './writes.js'
 
 export const TYPED_KINDS = ['refines', 'supports', 'depends_on', 'conflicts_with'] as const
 export type TypedKind = (typeof TYPED_KINDS)[number]
+
+/** The kinds that may point into another regular project (migration 0018); the others stay inside one. */
+export const CROSS_PROJECT_KINDS: readonly string[] = ['refines', 'supports', 'depends_on']
 
 export interface EdgeActor {
   userId: string | null
@@ -202,8 +205,9 @@ export function supersededByOf(err: unknown): string | null {
 export function mapEdgeError(err: unknown): never {
   if (pgError(err)?.code === 'P0002') {
     throw new ApiError('read_only_space', {
-      message: 'Links may point from a project into the shared space, never out of it.',
-      hint: 'Shared items are edited by humans in the web UI.',
+      message:
+        'Links may point from a project into the shared space or, while a link is active, into a linked project; never out of the shared space.',
+      hint: 'Shared items are edited by humans in the web UI; a link to another project needs an active project link.',
     })
   }
   throw libraryGuardError(err)
@@ -444,6 +448,15 @@ export async function addEdge(
     })
   }
   assertLibraryEdge(src, kind, dst)
+  // into another regular project (an active link, checked by the scope trigger) only these three kinds cross
+  if (
+    src.projectKind === 'project' &&
+    dst.projectKind === 'project' &&
+    src.projectId !== dst.projectId &&
+    !CROSS_PROJECT_KINDS.includes(kind)
+  ) {
+    throw crossProjectKind(kind)
+  }
   if (kind === 'conflicts_with') {
     // stored once for both directions: serialise the check-then-insert of this pair, so concurrent
     // relate(a, b) and relate(b, a) cannot both insert (review D-conflicts)

@@ -10,6 +10,7 @@ import { Link } from 'react-router'
 import { useAddEdge, useEdges, useRelated, useRemoveEdge } from '../../api/hooks'
 import type { EdgeJson, EdgeKind, ItemJson, RelatedItem, RelationKind } from '../../api/types'
 import { ItemBadges } from '../../components/browse/ItemBadges'
+import { useCan } from '../../components/RequireRole'
 import { projectPath } from '../../lib/paths'
 import { danglingTarget, humanOnly, mayConflict } from '../../lib/spaces'
 import { Button, ErrorState, IconButton, Select, SkeletonRows, useToast } from '../../ui'
@@ -146,6 +147,7 @@ function Suggestions({ slug, item, canWrite }: { slug: string; item: ItemJson; c
 }
 
 export function LinksPanel({ slug, item, canWrite }: { slug: string; item: ItemJson; canWrite: boolean }) {
+  const isAdmin = useCan('admin').allowed
   const edges = useEdges(slug, item.handle)
   const remove = useRemoveEdge(slug)
   const toast = useToast()
@@ -154,10 +156,16 @@ export function LinksPanel({ slug, item, canWrite }: { slug: string; item: ItemJ
   const row = (e: EdgeJson, dir: 'out' | 'in') => (
     <li key={`${dir}-${e.id}`} className="flex items-start justify-between gap-2 py-1 text-sm">
       {e.other ? (
+        // a foreign item (`billing:m9`, either direction) opens in its own project: the server names it only to a
+        // viewer who can read that project
         <ItemLink
           item={e.other}
           className="min-w-0 break-words text-accent underline-offset-2 hover:underline"
         />
+      ) : e.no_access ? (
+        <span className="min-w-0 break-words text-muted">
+          {e.foreign ? '(a relation from another project)' : '(no access)'}
+        </span>
       ) : (
         <span className="min-w-0 break-words text-muted">
           <span className="font-mono text-xs">[[{e.dst_ref}]]</span> (no such item)
@@ -178,7 +186,8 @@ export function LinksPanel({ slug, item, canWrite }: { slug: string; item: ItemJ
           )}
         </span>
       )}
-      {canWrite && e.editable && (
+      {/* a foreign backlink is vetoed by an admin of this (the provider's) project, not by an editor */}
+      {(e.foreign && dir === 'in' ? isAdmin : canWrite) && e.editable && (
         <IconButton
           label={`Remove relation ${e.kind.replace('_', ' ')} ${e.other?.handle ?? e.dst_ref ?? ''}`.trim()}
           icon={<X className="size-4" aria-hidden="true" />}

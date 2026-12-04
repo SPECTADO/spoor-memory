@@ -304,3 +304,122 @@ ADR-0020 stands, no attachment storage).
 Recorded in ADR-0038 (bundle, pg client in the image, backup directory as state), ADR-0039 (atomic in-process
 restore with a maintenance gate), ADR-0040 (`instance_settings` and tiered retention) and ADR-0041 (async export
 tasks). Routes: [api.md](docs/design/api.md) §13.
+
+## Amendment (2026-12-04): v0.11 Linked projects, link scan and judge, live timeline
+
+Agreed 2026-12-04 between the owner (Ladislav Soukup) and Claude after a design workflow
+(six subsystem maps, three designs, two adversarial reviews) and eight owner decisions.
+Status: confirmed by the owner on 2026-12-04.
+
+### Goal
+- An agent working in project A can read the memories, decisions and docs of projects linked
+  to A, relate its items to theirs, and propose writes into them that a human accepts.
+- The server can look for relations between items of linked projects, on a schedule, with an
+  optional LLM that judges candidates.
+- The live view shows sub-agents with their models, a timeline that branches into sub-agents,
+  and a timeline plus statistics of Spoor calls.
+
+### A. Linked projects
+- **Link.** A one-way grant: provider B lets consumer A read B. Mutual reading is two links.
+  An admin of A requests it, an admin of B approves it (an instance admin can do both). Not
+  transitive. At most 5 active links per consumer. `_shared` is never a side of a link.
+  Revoking is a status change (`revoked`), not a delete.
+- **Who may read through a link (owner decision).** A user token of A reads B only while its
+  user is also a member of B, checked on every request. A service token of A reads B only if
+  B's admin approved that token on the link. Reads are viewer-level.
+- **What is exposed.** B's memories, decisions and docs. B's library pages and skills are
+  readable by handle as reference only; they are never active in A, and every reply that
+  carries a foreign item says so in the handler output, not only in the instructions.
+- **Ids.** A foreign item is `<slug>:<handle>` (`billing:m42`). Stored refs use the provider's
+  uuid, so a slug rename breaks nothing. Slugs `shared`, `s` and `adr` are reserved, with a
+  migration check for clashes.
+- **Writes only after confirmation (owner decision).** No direct write. With `write: propose`
+  switched on for the link by B's admin, `spoor_remember` / `spoor_decide` with
+  `project=<slug>` file a proposal in B. A human editor of B accepts or rejects it in B's
+  review queue. The MCP reply states that nothing is stored yet, gives the URL of the
+  proposal, and tells the agent to pass both to the user. References in the payload are
+  resolved to uuids when the proposal is filed; targets outside B and `supersedes` are
+  refused. Pending proposals expire after 30 days.
+- **Cross-project relations.** An edge from an A item to a B item is A's data and needs an
+  active link. Kinds `refines`, `supports`, `depends_on`; `conflicts_with` does not cross
+  projects. Relating does not touch B's rows. B's admins can remove incoming foreign edges.
+  After a revoke the edge stays and shows "no access" to anyone who cannot read B.
+- **Search and digest.** `spoor_search` covers own, shared and linked projects, each under its
+  own embedding model, with a relevance floor per foreign scope and an optional `project`
+  parameter. A linked project whose embedding provider differs from A's is left out of default
+  search unless A's admin acknowledged that at the link request (A's queries would go to B's
+  provider).
+- **Init information for the agent.** The digest (SessionStart and `spoor_context`) gets a
+  "Linked projects" section: slug, title, item count, read-only or proposals. This is the
+  primary channel because it is per project, budgeted and repeated after clear and compact.
+  One sentence in the MCP instructions explains the `slug:` prefix. Of foreign items, only
+  human-reviewed ones above the floor enter the digest (owner decision); unreviewed ones are
+  found by explicit search only.
+- **Audit and logs.** Link changes are audited in both projects. A read of B is logged in A
+  as today; B's copy holds operation, handles, outcome and A's slug, no actor and no query.
+
+### B. Link scan and link judge (owner decision: all in 0.11)
+- On-demand "Suggested links" include items of linked projects on the same embedding model.
+- `link-scan` job: embeddings only. It stores cross-project candidate pairs, in the direction
+  of an active link, as suggestions in the review queue. A dismissed pair is not suggested
+  again. Pairs of projects on different models are skipped and the UI says so.
+- `link-judge` job, optional: an LLM judges the top candidates and returns verdict, proposed
+  edge kind and a reason of at most 200 characters. Providers: local Ollama, Anthropic,
+  OpenAI-compatible, configured by an instance admin, secret encrypted as for embedding
+  providers. Item text goes out only for pairs where the admins of both projects switched the
+  judge on (owner decision). Hard daily call cap, per-item cap, text cut per item, never
+  library, skills or `_shared`.
+- Every edge needs a human accept (an editor of the source project who can read the target).
+  Agents never see open suggestions or judge text. Item text goes in as untrusted data; the
+  model has no tools and a fixed output schema.
+- A new ADR supersedes ADR-0008's "the server never calls an LLM" for the judge only and
+  amends ADR-0022's "nothing stored".
+
+### C. Live timeline
+- A bounded `live_events` table owned by the session row: same prune rules, deleted with the
+  `live.enabled` switch, excluded from backups, exports and logs. Ring of 2000 events per
+  session that drops the oldest tool events first.
+- New hooks from `spoor init`: `SubagentStart` and a `PostToolUse` group limited to
+  `Agent|mcp__spoor__.*`. Older installs keep their cards; the timeline asks for `spoor init`.
+- Sub-agent model: best available source, labelled (requested, resolved, transcript,
+  inherited from the session); "model not reported" when none.
+- Branching: a child is connected to its spawn only when the match is unique; otherwise
+  "origin unknown". Workflow and background agents (owner decision): real hook inputs are
+  captured first; what hooks give is drawn exactly, the rest as coarse lanes from
+  `background_tasks` without model or exact times.
+- Prompts (owner decision): the timeline stores turn markers without text.
+- Spoor calls: reported by the hook (operation, outcome, duration, size) and by the hook's own
+  REST calls through a session header; hits and handles come from a read-only, unique match
+  against the request log. No session identity is written into the request log.
+- Web: session detail page with a hand-written SVG swimlane (one lane per agent, spawn
+  connectors, Spoor call track) and a statistics panel (per-operation counts, hit rate,
+  handles fetched after a search, writes, injected tokens by source, errors, durations). No
+  new dependency.
+- Gate before the CLI reporter work: capture real `PostToolUse` inputs (Agent foreground and
+  background, `mcp__spoor__*`, inside a sub-agent, a workflow run), because several fields
+  the design relies on are unconfirmed.
+
+### Out of scope (0.11)
+- Transitive links, links to `_shared`, B's skills active in A, direct writes into a linked
+  project, proposals that update existing items of B.
+- Edges created without a human, suggestions shown to agents, shadow vectors for projects on
+  different embedding models.
+- Stored prompt text history, PostToolUse on every tool, SSE or WebSocket, a chart library.
+- Prompt recall across linked projects.
+
+### Constraints
+- Two branches off `main`, released together as 0.11.0: `feat/0.11-linked-projects` (A, then
+  B on top) and `feat/0.11-live-timeline` (C).
+- ADRs: one superseding the project-only read rule of ADR-0005 and the per-project token
+  clause of ADR-0006 (links), one for proposals, one for the judge (ADR-0008, ADR-0022), one
+  amending ADR-0053 to 0055 (event history).
+- Docs, GLOSSARY and ARCHITECTURE change in the same slice as the behaviour.
+
+### Definition of done
+- Each slice lands with its tests: permission matrix rows, a revoked link refused on the next
+  call, two linked projects on different models, proposal accept and reject, trigger
+  migration, job cursor and budget exhaustion with a fake provider, injected item text,
+  event cap and prune cascade, backup exclusion, v1 and v2 event wire formats.
+- `pnpm typecheck`, `pnpm lint`, `pnpm test` and `pnpm e2e` pass on both branches.
+- An adversarial review of each branch finds no open blocker or major defect.
+- CHANGELOG, user guide, agent guide and design docs describe 0.11.

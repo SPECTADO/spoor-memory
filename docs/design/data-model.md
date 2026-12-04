@@ -195,6 +195,127 @@ CREATE INDEX device_codes_pending_idx ON device_codes (created_at) WHERE status 
 -- (auth-and-security.md §6).
 ```
 
+### 2.0 Project links (0.11, migration 0017)
+
+```sql
+CREATE TABLE project_links (
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  consumer_id   uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,   -- reads
+  provider_id   uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,   -- is read
+  status        text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','active','revoked')),
+  write_mode    text NOT NULL DEFAULT 'none' CHECK (write_mode IN ('none','propose')),
+  embedding_egress_ack boolean NOT NULL DEFAULT false,  -- consumer's admin accepted queries going to the provider's embedding provider
+  embedding_egress_provider text,                       -- which provider (tag prefix) was acknowledged; the ack counts only for it (0020)
+  requested_by  uuid REFERENCES users(id) ON DELETE SET NULL,
+  approved_by   uuid REFERENCES users(id) ON DELETE SET NULL,
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  approved_at   timestamptz,
+  revoked_at    timestamptz,
+  CHECK (consumer_id <> provider_id)
+);
+CREATE UNIQUE INDEX project_links_open_uq ON project_links (consumer_id, provider_id) WHERE status <> 'revoked';
+CREATE INDEX project_links_provider_idx ON project_links (provider_id);
+-- trigger project_links_scope (SQLSTATE SPL03): neither side may be kind = 'shared'
+
+CREATE TABLE project_link_tokens (   -- service tokens of the consumer the provider's admin approved for this link
+  link_id     uuid NOT NULL REFERENCES project_links(id) ON DELETE CASCADE,
+  token_id    uuid NOT NULL REFERENCES tokens(id) ON DELETE CASCADE,
+  approved_by uuid REFERENCES users(id) ON DELETE SET NULL,
+  approved_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (link_id, token_id)
+);
+-- trigger project_link_tokens_scope (SQLSTATE SPL04): the token is a service token of the link's consumer
+```
+
+Revoking or rejecting sets `status = 'revoked'` and `revoked_at`; rows are never deleted by the app, only by the cascade of a project delete. A re-request is a new row (the unique index only covers non-revoked rows). Approvals in `project_link_tokens` are inert unless the link is `active`. Migration 0017 also replaces `projects_slug_check` so that a regular project cannot be called `shared`, `s` or `adr` (handle prefixes of linked projects, §6), after a clash check that stops the migration, naming the projects, while one already holds such a slug. `authenticateBearer` reads the active rows on every request to build the token's linked list (project-links.md section 5a).
+
+```sql
+CREATE TABLE proposals (   -- 0.11: a write an agent of a linked project filed here; nothing is in items until a human accepts
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id    uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,    -- the target (provider)
+  number        integer NOT NULL,                                           -- per target project, P<number>
+  link_id       uuid REFERENCES project_links(id) ON DELETE SET NULL,       -- history outlives the link
+  consumer_id   uuid REFERENCES projects(id) ON DELETE SET NULL,
+  consumer_slug text NOT NULL,                                              -- snapshots
+  token_id      uuid,                                                       -- no FK (token may be deleted)
+  token_name    text NOT NULL,
+  user_id       uuid REFERENCES users(id) ON DELETE SET NULL,
+  op            text NOT NULL CHECK (op IN ('remember','decide')),
+  payload       jsonb NOT NULL CHECK (octet_length(payload::text) <= 65536), -- validated tool input, relations as uuids of the target
+  status        text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','accepted','rejected','expired')),
+  item_id       uuid REFERENCES items(id) ON DELETE SET NULL,               -- set on accept
+  decided_by    uuid REFERENCES users(id) ON DELETE SET NULL,
+  decided_at    timestamptz,                                                -- also set on expiry
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  CHECK ((status = 'pending') = (decided_at IS NULL))
+);
+CREATE UNIQUE INDEX proposals_project_number_uq ON proposals (project_id, number);
+CREATE INDEX proposals_project_status_idx ON proposals (project_id, status, created_at DESC);
+CREATE INDEX proposals_link_pending_idx ON proposals (link_id) WHERE status = 'pending';
+CREATE INDEX proposals_pending_age_idx ON proposals (created_at) WHERE status = 'pending';
+ALTER TABLE item_revisions ADD COLUMN origin jsonb;  -- {proposal, consumer, token} on the first revision of an accepted proposal
+```
+
+Numbers are allocated under B's project row lock (`max(number) + 1`). A proposal is created, accepted, rejected or expired only through the proposals module (project-links.md section 8); pending ones expire when the link is revoked or its write mode goes back to `none`, and after 30 days in the `cleanup` job. Migration 0019.
+
+```sql
+CREATE TABLE link_suggestions (   -- 0.11: cross-project pairs found by the link-scan job (embeddings only); derived data
+  id             uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  src_id         uuid NOT NULL REFERENCES items(id) ON DELETE CASCADE,       -- the item in the consumer: the edge starts here
+  dst_id         uuid NOT NULL REFERENCES items(id) ON DELETE CASCADE,       -- the item in the provider
+  src_project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  dst_project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  cos            real NOT NULL,
+  model          text NOT NULL,                                              -- the embedding tag both projects used
+  state          text NOT NULL DEFAULT 'open' CHECK (state IN ('open','accepted','dismissed')),
+  judge          jsonb,                                                      -- the AI judge's answer (project-links.md section 11a): {verdict, kind, reason, provider_model, at}, or {status:'invalid', at}; null = not judged
+  decided_by     uuid REFERENCES users(id) ON DELETE SET NULL,
+  decided_at     timestamptz,
+  created_at     timestamptz NOT NULL DEFAULT now(),
+  CHECK (src_project_id <> dst_project_id),
+  CHECK ((state = 'open') = (decided_at IS NULL))
+);
+CREATE UNIQUE INDEX link_suggestions_pair_uq ON link_suggestions (least(src_id, dst_id), greatest(src_id, dst_id));
+CREATE INDEX link_suggestions_src_idx ON link_suggestions (src_project_id, state, cos DESC);
+CREATE INDEX link_suggestions_dst_idx ON link_suggestions (dst_project_id, state);
+CREATE INDEX link_suggestions_dst_item_idx ON link_suggestions (dst_id);
+CREATE TABLE link_scan_cursors (  -- 0.11: how far link-scan has looked per link (project = consumer, peer = provider)
+  project_id      uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  peer_project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  scanned_until   timestamptz NOT NULL,
+  PRIMARY KEY (project_id, peer_project_id)
+);
+```
+
+```sql
+-- 0.11 AI judge (migration 0022, project-links.md section 11)
+CREATE TABLE judge_providers (   -- one row, id 'default'; database only (no env override)
+  id text PRIMARY KEY CHECK (id = 'default'),
+  kind text NOT NULL CHECK (kind IN ('openai_compatible','anthropic','ollama')),
+  base_url text CHECK (base_url IS NULL OR length(base_url) <= 500),      -- NULL for anthropic (fixed address)
+  model text NOT NULL CHECK (length(model) BETWEEN 1 AND 200),            -- free text
+  secret_enc text CHECK (secret_enc IS NULL OR secret_enc ~ '^v1\.[A-Za-z0-9_-]{11}\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$'),
+  secret_updated_at timestamptz,
+  enabled boolean NOT NULL DEFAULT false,
+  last_error text CHECK (last_error IS NULL OR length(last_error) <= 300), -- sanitised excerpt (ADR-0073)
+  last_error_at timestamptz, last_ok_at timestamptz,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  updated_by uuid REFERENCES users(id) ON DELETE SET NULL
+);
+CREATE TABLE judge_usage (       -- counters only, per UTC day, provider and (consumer) project
+  day date NOT NULL,
+  provider_id text NOT NULL REFERENCES judge_providers(id) ON DELETE CASCADE,
+  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  calls integer NOT NULL DEFAULT 0, input_tokens bigint NOT NULL DEFAULT 0, output_tokens bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, provider_id, project_id),
+  CHECK (calls >= 0 AND input_tokens >= 0 AND output_tokens >= 0)
+);
+```
+
+`secret_enc` is sealed like `embedding_providers.secret_enc` (lib/secrets.ts, ADR-0067) with the table name `judge_providers` in the AAD, so the two tables' ciphertexts do not open for each other. Deleting a project deletes its usage rows. The instance-wide judge settings (`max_calls_per_day`, `max_input_chars`, `top_k_per_item`, `min_cos`) are the `instance_settings` row with key `judge`. No item text, prompt or reply is stored anywhere.
+
+There is one suggestion row per unordered item pair whatever its state, so an accepted or dismissed pair is never suggested again. The `link-scan` job inserts rows (project-links.md section 10); the cookie routes decide them. Revoking a link deletes its OPEN rows and its cursor; accepted and dismissed rows stay. Both tables are **derived data**: `link_suggestions` and `link_scan_cursors` are left out of the table data of a backup dump (`DUMP_EXCLUDED_TABLE_DATA`) and are not part of any export or transfer, so after a restore the scan runs again and a pair that was only dismissed may be suggested again (review defect 13). Migration 0021.
+
 ### 2.1 `projects.settings` (zod schema in `packages/shared`; missing keys take defaults on read)
 
 ```json
@@ -205,9 +326,11 @@ CREATE INDEX device_codes_pending_idx ON device_codes (created_at) WHERE status 
   "embedding": { "provider": "local" },
   "memory":    { "exclusive": true },
   "skills":    { "optional": [] },
-  "live":      { "enabled": true }
+  "live":      { "enabled": true },
+  "links":     { "scan": { "enabled": true, "judge": false } }
 }
 ```
+`links.scan.enabled` (0.11) is a boolean, default true: the `link-scan` job looks for related items between this project (as the consumer) and the providers it links to (project-links.md section 10). `links.scan.judge` (0.11) is a boolean, default false: item text of this project may be sent to the instance's AI judge (project-links.md section 11); nothing is sent while no provider is enabled or while the other project of a pair has it off. A patch merges the keys of `scan` one by one (`{links:{scan:{judge:true}}}` keeps a stored `enabled: false`); unknown keys under `links` and `scan` are refused.
 Ranges: `stale_days` 1–3650, `archive_days` 1–3650, `observation_days` 1–365,
 `default_budget` 200–8000, `decision_window_days` 1–365, `threshold` 0.60–0.99, `related_min_cos` 0.40–0.90, `refuse_threshold` 0.80–1.0 or `null` (the `dedupe` defaults shown are those of the built-in model; a key nobody stored takes the default of the project's active embedding model, 0.75, 0.50 and 0.90 for embeddinggemma, search-and-digest.md §5, ADR-0028),
 `embedding.provider` ∈ the configured providers (§4 `embedding_providers`; `local` always). `embedding.model` (0.10.0,
@@ -445,6 +568,7 @@ CREATE TABLE edges (
   dst_ref    text NOT NULL,        -- typed/system: target uuid, or 'shared:<space>/<slug>' for a shared target;
                                    -- wikilink: canonical link text ('auth-flow', 'adr-7', 'm42', 'shared:style-guide')
   dst_id     uuid REFERENCES items(id) ON DELETE SET NULL,   -- resolved target; NULL = dangling
+  dst_project_id uuid REFERENCES projects(id) ON DELETE SET NULL, -- project of dst_id, set by the trigger (0018)
   created_at timestamptz NOT NULL DEFAULT now(),
   created_by uuid REFERENCES users(id) ON DELETE SET NULL,
   created_by_label text,           -- actor label; kept when the user is deleted or the edge is imported
@@ -457,6 +581,8 @@ CREATE INDEX edges_project_idx ON edges (project_id);   -- the project graph (mi
 CREATE INDEX edges_dangling_idx ON edges (project_id, dst_ref) WHERE dst_id IS NULL;
 -- one superseder per item (migration 0007_edges_one_superseder); a dangling supersedes edge never clashes
 CREATE UNIQUE INDEX edges_one_superseder_uq ON edges (dst_id) WHERE kind = 'supersedes';
+-- the incoming foreign edges of a provider (migration 0018_cross_project_edges)
+CREATE INDEX edges_dst_project_idx ON edges (dst_project_id) WHERE dst_project_id <> project_id;
 
 -- scope guard (custom migration): an edge belongs to its source's project, and nothing in _shared
 -- points out of _shared; a project item may point only into its own project or into _shared
@@ -490,6 +616,14 @@ returned); `_shared` sees its own rows plus the project rows pointing into it, t
 projects (all for an instance admin). `edges_project_idx` (migration `0006_edges_project_idx`) serves the whole-project
 read.
 
+Migration `0018_cross_project_edges.sql` (0.11, project-links.md §6) rewrites `spoor_edge_scope()` and adds `dst_project_id`:
+the trigger sets it from `dst_id` (and keeps it when the target item goes), and an edge into **another regular project**
+is allowed only while an `active` `project_links` row (consumer = the source's project, provider = the target's project)
+exists (else `P0002`) and only for `refines`, `supports` and `depends_on` (else the custom SQLSTATE **`SPL05`**, mapped to
+`wrong_space`). The `_shared` rule and the SPL01 guards are unchanged. A foreign edge stores the provider item's uuid in
+`dst_ref`; a revoked link leaves it in place. The graph and the item's edges list show it only to callers who read the
+provider (rendering, backlinks and the provider's right to remove an incoming edge: project-links.md §6).
+
 Migration `0004_library_guards.sql` extends `spoor_edge_scope()` (the body above plus the library rules) and raises the
 custom SQLSTATE **`SPL01`** (not `P0003`, which is plpgsql's built-in `too_many_rows`) when
 (a) a non-library source points at a library page with `conflicts_with`, `supersedes` or `drafted_from`, or
@@ -509,8 +643,9 @@ Edge kinds: agent-settable `refines | supports | depends_on | conflicts_with` (s
 run under a transaction advisory lock on the unordered pair, so concurrent `a→b` and `b→a` store one edge);
 system `supersedes` (new → old; at most one per old item, see below),
 `drafted_from` (ADR → decision memory it was drafted from), `wikilink` (rewritten from the body on
-every content revision; typed edges untouched). Cross-project edges are allowed only from a project
-item to a shared item, never from shared to a project (`spoor_edge_scope` above; `supersedes` and
+every content revision; typed edges untouched). Cross-project edges are allowed from a project
+item to a shared item, and (0.11) from a project item to an item of a project it has an active link to (kinds
+`refines`, `supports`, `depends_on`), never from shared to a project (`spoor_edge_scope` above; `supersedes` and
 `drafted_from` therefore never start in `_shared` through an agent path). `supersedes` and `drafted_from`
 also never END in another project: no write path (including both import kinds) resolves them into
 `_shared`, and an item's `superseded_by` counts only superseders of its own project. Wikilink grammar (shared regex in
@@ -574,7 +709,7 @@ without it otherwise.
 
 **Hard delete of an item** (purge transaction): incoming typed, `supersedes` and `drafted_from` edges are
 deleted (they have no meaning without their target); incoming wikilinks become dangling (`dst_id NULL`,
-by the FK). An item whose only `supersedes` source was the deleted item goes back to `status='active'`
+by the FK); typed edges written by another project (0.11) go too, with one audit row in that project. An item whose only `supersedes` source was the deleted item goes back to `status='active'`
 (memory) or `'accepted'` (decision) with a `change='status'` revision by the deleting user.
 
 ## 4. Audit and jobs
@@ -974,7 +1109,7 @@ files reference them); the title can change freely. Items created by a repo push
 their slug from the file name instead (`docs/intro.md` → `intro`; ADRs without the number prefix,
 `0007-use-postgres.md` → `use-postgres`), through the same slugify and collision rules. Decision slugs exclude the number
 (`0007-use-postgres.md` → slug `use-postgres`, `adr_number` 7). Project slugs: CHECK above, plus
-reserved `api`, `assets`, `device`, `invite`, `login`, `admin`, `projects`, `shared`.
+reserved `api`, `assets`, `device`, `invite`, `login`, `admin`, `projects`, `shared`, `s`, `adr` (0.11: the last three are the prefixes of foreign handles; the database pins `shared`, `s` and `adr`, and migration 0017 refuses to run while a project already holds one).
 
 ## 7. ADR numbering
 
@@ -1110,7 +1245,8 @@ above, byte-equal to an export's. No manifest, revisions or audit, so it re-impo
 ```
 `content_sha256` = sha256 of the Markdown file as exported (canonical frontmatter plus body), so an edit
 to either part is detected. Typed and system edges to a shared item carry `dst_ref`
-`shared:<space>/<slug>`. The manifest holds **labels, never user ids**.
+`shared:<space>/<slug>`; one into a linked project carries the provider item's bare uuid (no slug, no title), re-linked on import only
+while the importing project has an active link to that item's project. The manifest holds **labels, never user ids**.
 
 Revision line: `{"revision":1,"title":…,"body":…,"status":…,"frontmatter":{…},"change":"create",
 "actor_label":"ann@example.com","via":"mcp","client_name":…,"imported_from":null,"created_at":…}`.

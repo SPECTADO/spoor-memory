@@ -16,7 +16,7 @@ import {
   SHARED_PROJECT_SLUG,
   settingsPatchPaths,
 } from '@spoor/shared'
-import { type AnyColumn, and, asc, eq, inArray, ne, sql } from 'drizzle-orm'
+import { type AnyColumn, and, asc, eq, inArray, ne, or, sql } from 'drizzle-orm'
 import { alias } from 'drizzle-orm/pg-core'
 import {
   auditLog,
@@ -25,15 +25,17 @@ import {
   items,
   liveSessions,
   memberships,
+  projectLinks,
   projects,
 } from '../../db/schema.js'
-import { webActor, writeAudit } from '../../lib/audit.js'
+import { systemActor, webActor, writeAudit } from '../../lib/audit.js'
 import { allowPurge, type DbOrTx, isUniqueViolation, withTx } from '../../lib/db.js'
 import type { ServerDeps } from '../../lib/deps.js'
 import { ApiError, zodIssues } from '../../lib/errors.js'
 import { notInHumanOnlySpace } from '../../lib/spaces.js'
 import type { EmbeddingProvider, EmbeddingRegistry } from '../../ports.js'
 import { assertCan, type UserContext, webPrincipal } from '../auth/index.js'
+import { expireForConsumer } from '../proposals/expire.js'
 import {
   embeddingIssuePath,
   embeddingSettingsFor,
@@ -489,6 +491,34 @@ export class ProjectService {
     }
     await withTx(this.deps.db, async (tx) => {
       await allowPurge(tx)
+      // relations other projects wrote into this one dangle from now on (their edges stay, 0018): each of those
+      // projects gets an audit row, since its data changed
+      const incoming = await tx
+        .select({ projectId: edges.projectId, n: sql<number>`count(*)::int` })
+        .from(edges)
+        .where(and(eq(edges.dstProjectId, row.id), ne(edges.projectId, row.id)))
+        .groupBy(edges.projectId)
+      for (const i of incoming) {
+        // a system actor and no provider slug: the consumer's log reveals neither who nor which project
+        await writeAudit(tx, systemActor, {
+          action: 'edge.dangling',
+          summary: `${i.n} relation(s) to items of a linked project now dangle: the project was deleted`,
+          projectId: i.projectId,
+          data: { provider_id: row.id, count: i.n },
+        })
+      }
+      // what this project filed into others and nobody decided yet ends with it (its link cascades away): expired,
+      // with an audit row in each target, instead of staying acceptable without a consumer
+      // the link rows on BOTH sides are locked first, as filing locks the link and then the provider's project row:
+      // a concurrent filing either commits before and is expired here, or finds no active link afterwards, and the
+      // DELETE below (project row, then the cascade into its links) never waits on a filer holding a link row
+      await tx
+        .select({ id: projectLinks.id })
+        .from(projectLinks)
+        .where(or(eq(projectLinks.consumerId, row.id), eq(projectLinks.providerId, row.id)))
+        .orderBy(projectLinks.id)
+        .for('update')
+      await expireForConsumer(tx, row.id, 'the consuming project was deleted', webActor(ctx))
       const [gone] = await tx
         .delete(projects)
         .where(and(eq(projects.id, row.id), ne(projects.kind, 'shared')))

@@ -52,6 +52,24 @@ import type {
   ItemSummary,
   ItemsOf,
   ItemWriteResponse,
+  JudgeConfigResponse,
+  JudgeProviderJson,
+  JudgeProviderPutRequest,
+  JudgeSettings,
+  JudgeStatusResponse,
+  JudgeTestRequest,
+  JudgeTestResponse,
+  LinkedProjectsResponse,
+  LinkJson,
+  LinkRequestResponse,
+  LinkSuggestionAcceptResponse,
+  LinkSuggestionJson,
+  LinkSuggestionKind,
+  LinkSuggestionState,
+  LinkSuggestionsResponse,
+  LinksResponse,
+  LinkTokensResponse,
+  LinkWriteMode,
   LiveAllResponse,
   LiveResponse,
   LoginBody,
@@ -71,6 +89,10 @@ import type {
   ProjectRestoreRequest,
   ProjectRestoreResponse,
   ProjectRole,
+  ProposalAcceptResponse,
+  ProposalJson,
+  ProposalStatus,
+  ProposalsResponse,
   ProviderCreateRequest,
   ProviderDefaultModelBody,
   ProviderDefaultModelResponse,
@@ -194,6 +216,28 @@ export const setMember = (
 export const removeMember = (slug: string, userId: string) =>
   api<void>(`${P(slug)}/members/${seg(userId)}`, { method: 'DELETE' })
 
+// ---- 4.5 project links (0.11) ------------------------------------------------------------------------
+
+export const listLinks = (slug: string, o: Sig = {}) => api<LinksResponse>(`${P(slug)}/links`, o)
+/** Any member: the active links this project consumes, with whether the viewer may read each provider. */
+export const listLinked = (slug: string, o: Sig = {}) => api<LinkedProjectsResponse>(`${P(slug)}/linked`, o)
+export const requestLink = (slug: string, body: { provider: string; embedding_egress_ack: boolean }) =>
+  api<LinkRequestResponse>(`${P(slug)}/links`, { body })
+export const approveLink = (slug: string, id: string) =>
+  api<LinkJson>(`${P(slug)}/links/${seg(id)}/approve`, { method: 'POST' })
+export const rejectLink = (slug: string, id: string) =>
+  api<LinkJson>(`${P(slug)}/links/${seg(id)}/reject`, { method: 'POST' })
+export const setLinkWriteMode = (slug: string, id: string, write_mode: LinkWriteMode) =>
+  api<LinkJson>(`${P(slug)}/links/${seg(id)}`, { method: 'PATCH', body: { write_mode } })
+export const revokeLink = (slug: string, id: string) =>
+  api<void>(`${P(slug)}/links/${seg(id)}`, { method: 'DELETE' })
+export const listLinkTokens = (slug: string, id: string, o: Sig = {}) =>
+  api<LinkTokensResponse>(`${P(slug)}/links/${seg(id)}/tokens`, o)
+export const approveLinkToken = (slug: string, id: string, tokenId: string) =>
+  api<LinkTokensResponse>(`${P(slug)}/links/${seg(id)}/tokens/${seg(tokenId)}`, { method: 'PUT' })
+export const removeLinkToken = (slug: string, id: string, tokenId: string) =>
+  api<void>(`${P(slug)}/links/${seg(id)}/tokens/${seg(tokenId)}`, { method: 'DELETE' })
+
 // ---- 4.3 tokens --------------------------------------------------------------------------------------
 
 export const listTokens = (slug: string, includeRevoked = false, o: Sig = {}) =>
@@ -298,6 +342,30 @@ export const dismissDuplicate = (slug: string, pairId: string) =>
 /** Decision memories without an ADR yet (cookie twin of the Stop hook's bearer list), every member's. */
 export const listUndraftedDecisions = (slug: string, o: Sig = {}) =>
   api<UndraftedDecisionsResponse>(`${P(slug)}/decisions/undrafted`, o)
+
+// ---- 8c. link suggestions across linked projects (0.11) -----------------------------------------------
+
+export const listLinkSuggestions = (slug: string, state: LinkSuggestionState = 'open', o: Sig = {}) =>
+  api<LinkSuggestionsResponse>(`${P(slug)}/link-suggestions`, { query: { state }, ...o })
+/** An editor of the source project: the edge goes from the consumer's item to the provider's. */
+export const acceptLinkSuggestion = (slug: string, id: string, kind: LinkSuggestionKind) =>
+  api<LinkSuggestionAcceptResponse>(`${P(slug)}/link-suggestions/${seg(id)}/accept`, { body: { kind } })
+export const dismissLinkSuggestion = (slug: string, id: string) =>
+  api<{ suggestion: LinkSuggestionJson }>(`${P(slug)}/link-suggestions/${seg(id)}/dismiss`, {
+    method: 'POST',
+  })
+
+// ---- 8b. proposals from linked projects (0.11) -------------------------------------------------------
+
+export const listProposals = (slug: string, status?: ProposalStatus, o: Sig = {}) =>
+  api<ProposalsResponse>(`${P(slug)}/proposals`, { query: status ? { status } : undefined, ...o })
+export const getProposal = (slug: string, n: number, o: Sig = {}) =>
+  api<ProposalJson>(`${P(slug)}/proposals/${n}`, o)
+/** Editors of the target: replay the proposal as an item. `allow_duplicate` saves it although a near-copy exists. */
+export const acceptProposal = (slug: string, n: number, allow_duplicate = false) =>
+  api<ProposalAcceptResponse>(`${P(slug)}/proposals/${n}/accept`, { body: { allow_duplicate } })
+export const rejectProposal = (slug: string, n: number) =>
+  api<ProposalJson>(`${P(slug)}/proposals/${n}/reject`, { method: 'POST' })
 
 // ---- 9. export / import ------------------------------------------------------------------------------
 
@@ -449,3 +517,16 @@ export const rekeyEmbeddingSecrets = () =>
 /** The models a project admin may choose (`embedding.models.read`, any signed-in user); no URLs or health. */
 export const listEnabledEmbeddingModels = (o: Sig = {}) =>
   api<EnabledModelsResponse>('/embedding/models/enabled', o)
+
+// ---- the AI judge (IA, cookie only; project-links.md section 11, api.md section 4.7) --------------------------
+
+export const getJudgeConfig = (o: Sig = {}) => api<JudgeConfigResponse>('/judge', o)
+/** Any signed-in user: whether a provider is usable and where item text would go. */
+export const getJudgeStatus = (o: Sig = {}) => api<JudgeStatusResponse>('/judge/status', o)
+/** `secret: null` removes the stored key, a string replaces it, absent keeps it. */
+export const putJudgeProvider = (body: JudgeProviderPutRequest) =>
+  api<{ provider: JudgeProviderJson }>('/judge/provider', { method: 'PUT', body })
+export const putJudgeSettings = (body: JudgeSettings) =>
+  api<{ settings: JudgeSettings }>('/judge/settings', { method: 'PUT', body })
+/** A failed test is `ok: false`, not an error. */
+export const testJudge = (body: JudgeTestRequest = {}) => api<JudgeTestResponse>('/judge/test', { body })

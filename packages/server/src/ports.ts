@@ -193,6 +193,24 @@ export interface RelatedQuery {
   /** Floor (inclusive) on the best-chunk cosine. */
   minCos: number
   limit: number
+  /**
+   * Linked providers the caller reads (0.11): their memories, decisions and docs are candidates too when the provider's
+   * active model tag equals the probe project's. The caller has checked the links; foreign candidates obey the foreign
+   * floor (`foreignMinCos` of `relatedCandidates`'s options), never below `minCos`. Ignored for `_shared` and with `scanPeerId`.
+   */
+  linkedProjectIds?: string[]
+  /**
+   * Foreign candidates (of `linkedProjectIds`) must be human-reviewed (`provenance = 'human'`): set for an agent caller,
+   * since unreviewed items of a linked project are found by explicit search only (0.11, owner decision).
+   */
+  linkedHumanOnly?: boolean
+  /**
+   * The `link-scan` job (0.11): candidates are the items of this one project only (the peer of an active link on the
+   * same model), at `minCos` and above, below `maxCos` when given. Neither `_shared` nor the probe project's own items.
+   */
+  scanPeerId?: string
+  /** Exclusive upper bound on the cosine (the scan keeps below the duplicate band). */
+  maxCos?: number
 }
 
 export interface RelatedCandidate {
@@ -240,6 +258,8 @@ export const JOB_NAMES = [
   'exports',
   'embedding-probe',
   'ollama-pull',
+  'link-scan',
+  'link-judge',
 ] as const
 export type JobName = (typeof JOB_NAMES)[number]
 

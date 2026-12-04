@@ -4,7 +4,7 @@
  * effective role itself (`effectiveRole`). Bearer requests (`/p/:slug/api`, `/p/:slug/mcp`) carry the
  * token's project and its effective role from the start.
  */
-import type { ProjectRole } from '@spoor/shared'
+import type { LinkWriteMode, ProjectRole } from '@spoor/shared'
 
 export type { ProjectRole } from '@spoor/shared'
 
@@ -23,6 +23,13 @@ export interface AuthProject {
   kind: 'project' | 'shared'
 }
 
+/** A linked provider project this bearer request may read (docs/design/project-links.md section 5). */
+export interface LinkedProject {
+  projectId: string
+  slug: string
+  writeMode: LinkWriteMode
+}
+
 export interface AuthContext {
   /** The person. `null` only for a service token. */
   user: AuthUser | null
@@ -37,6 +44,11 @@ export interface AuthContext {
   tokenKind?: 'user' | 'service'
   /** Bearer requests: `tokens.prefix` (first 12 characters, display only). */
   tokenPrefix?: string
+  /**
+   * Bearer requests: the providers this token may read through an active link, computed on every request and never
+   * cached (ADR-0012). Empty for a project without links.
+   */
+  linked?: LinkedProject[]
   /** MCP `initialize` client name or a sanitised CLI user agent; `'web'` for the SPA. */
   clientName?: string
 }
@@ -63,4 +75,12 @@ export function capRole(role: ProjectRole | null, cap: ProjectRole | null): Proj
 
 export function roleAtLeast(role: ProjectRole | null, min: ProjectRole): boolean {
   return role !== null && RANK[role] >= RANK[min]
+}
+
+/**
+ * The links as the token can use them, for what an agent is told (digest, whoami): filing a proposal needs an editor
+ * token, so below editor every write mode reads `none`. Permission checks keep using the stored mode.
+ */
+export function linksAsUsable(linked: readonly LinkedProject[], role: ProjectRole | null): LinkedProject[] {
+  return roleAtLeast(role, 'editor') ? [...linked] : linked.map((l) => ({ ...l, writeMode: 'none' }))
 }

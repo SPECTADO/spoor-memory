@@ -69,7 +69,7 @@ useful. No tokens, SQL, stack traces or other users' emails. Validation failures
 | 401 | `unauthenticated` (cookie routes), `invalid_credentials`, `invalid_token` (bearer routes) |
 | 403 | `forbidden`, `forbidden_role`, `forbidden_origin`, `read_only_space`, `token_project_mismatch`, `confirmation_failed` (0.8: a restore confirmation with a wrong password, phrase or typed slug, or a used-up prepare token, §13), `live_disabled` (0.9: a live event for a project whose `live.enabled` is off, §7.4) |
 | 404 | `not_found`, `user_not_found`, `not_configured` (0.9: one-click update without an updater, §10.4) |
-| 409 | `revision_conflict`, `revision_required` (a 400), `slug_taken`, `ambiguous_id`, `pushed_over_spoor_edit`, `already_drafted`, `source_path_taken`, `last_admin`, `promote_required`, `edge_not_editable`, `project_not_empty`, `id_collision`, `already_exists`, `mirrored_item` (MCP only), `backup_too_new`, `other_instances`, `backups_unavailable` (0.8, §13), `stale_version`, `update_running`, `updater_refused` (0.9: one-click update, §10.4), `env_locked`, `model_in_use`, `default_model`, `reserved_id`, `secrets_key_missing`, `secret_rebind_required`, `tag_has_data`, `builtin` (0.10: embedding configuration, §14) |
+| 409 | `revision_conflict`, `revision_required` (a 400), `slug_taken`, `ambiguous_id`, `pushed_over_spoor_edit`, `already_drafted`, `source_path_taken`, `last_admin`, `promote_required`, `edge_not_editable`, `project_not_empty`, `id_collision`, `already_exists`, `mirrored_item` (MCP only), `backup_too_new`, `other_instances`, `backups_unavailable` (0.8, §13), `stale_version`, `update_running`, `updater_refused` (0.9: one-click update, §10.4), `env_locked`, `model_in_use`, `default_model`, `reserved_id`, `secrets_key_missing`, `secret_rebind_required`, `tag_has_data`, `builtin` (0.10: embedding configuration, §14), `link_limit`, `link_state` (0.11: project links, §4.5) |
 | 413 | `payload_too_large`, `zip_limits`, `too_large` (an item body over 200,000 characters after normalisation, `details.limit`; REST and MCP) |
 | 422 | `invalid_archive`, `test_failed` (0.10: the test embed of a new embedding model, `details: {kind, message, dims?}`, §14) |
 | 429 | `rate_limited` (0.9: more than 600 live events from one token within a minute, §7.4; 0.10: the embedding test, probe and pull limiter, with `Retry-After`, §14) |
@@ -233,6 +233,65 @@ The shared project has no members: these routes return 404 for `_shared`, which 
 
 Tokens never target `_shared` (404).
 
+### 4.5 Project links (**new**, 0.11)
+
+Design: [project-links.md](project-links.md). Cookie only; a token gets 403 on every route. All routes need an admin of the project in the URL (PA or IA) and are 404 on `_shared`. `:slug` is the consumer for `POST /links`, the provider for approve, reject, PATCH and the token routes, and either side for `DELETE`. A link id that does not belong to the project in the URL is 404.
+
+| method | path | role | request | response |
+|---|---|---|---|---|
+| GET | `/api/v1/projects/:slug/links` | PA, IA | | 200 `{outgoing: LinkJson[], incoming: LinkJson[]}` newest first, non-revoked rows first, at most 20 revoked rows per list. An outgoing `pending` or `revoked` row to a provider the viewer is not a member of is left out (an instance admin sees all); an `active` row is always listed |
+| POST | `/api/v1/projects/:slug/links` | PA, IA of the consumer | `{provider: slug, embedding_egress_ack?: false}` | 201 `{link}` when the requester is a member of the provider (or IA); 202 `{link: null}` otherwise, the **same answer** for an unknown slug, a pending, an active and a fresh request (no existence oracle, project-links.md §3). 400 for the own slug, `_shared` or an invalid or reserved slug; 404 for IA and an unknown slug; 409 `already_exists` (a member of the provider only); 409 `link_limit` (5 active links). Audited as `link.request` in the consumer for every accepted request, and in the provider when a row was created |
+| POST | `/api/v1/projects/:slug/links/:id/approve` | PA, IA of the provider | | 200 `LinkJson` (`status: active`). 409 `link_state` unless pending; 409 `link_limit` when the consumer already has 5 active links (checked under the consumer's project row lock). Audited `link.approve` in both projects |
+| POST | `/api/v1/projects/:slug/links/:id/reject` | PA, IA of the provider | | 200 `LinkJson` (`status: revoked`). 409 `link_state` unless pending. Audited `link.reject` in both |
+| PATCH | `/api/v1/projects/:slug/links/:id` | PA, IA of the provider | `{write_mode: "none"\|"propose"}` | 200 `LinkJson`. 409 `link_state` on a revoked link. Audited `link.write_mode` in both |
+| DELETE | `/api/v1/projects/:slug/links/:id` | PA, IA of either side (`link.request` for the consumer, `link.approve` for the provider) | | 204. A status change to `revoked` (also withdraws a pending request); the row stays. 404 for a revoked link. Audited `link.revoke` in both |
+| GET | `/api/v1/projects/:slug/links/:id/tokens` | PA, IA of the provider | | 200 `{approved: LinkTokenJson[], available: LinkTokenJson[]}`: the consumer's service tokens (not revoked, not expired) approved for this link and the rest. 409 `link_state` unless the link is active |
+| PUT | `/api/v1/projects/:slug/links/:id/tokens/:tokenId` | PA, IA of the provider | | 200 as the list. 404 unless the token is a live service token of the consumer. Audited `link.token_approve` in both |
+| DELETE | `/api/v1/projects/:slug/links/:id/tokens/:tokenId` | PA, IA of the provider | | 204; 404 when not approved. Audited `link.token_remove` in both |
+
+| GET | `/api/v1/projects/:slug/linked` | any member (0.11) | | 200 `{linked: [{slug, name, write_mode, readable}]}`: the project's `active` outgoing links by slug; `readable` is true when the viewer is a member of the provider (IA counts as one). `_shared`: `[]`. Used by the dashboard list, the relation picker and the search filter (project-links.md section 9) |
+
+`LinkJson` `{id, consumer:{slug,name}, provider:{slug,name}, status: pending|active|revoked, write_mode: none|propose, embedding_egress_ack, models_differ? (the two projects use different embedding models: the link scan skips the link), requested_by, approved_by (names), created_at, approved_at, revoked_at}`; `LinkTokenJson` `{id, name, prefix, role}`. An active link grants read access over MCP `spoor_get` only (project-links.md section 5a).
+
+### 4.6 Link suggestions (**new**, 0.11)
+
+Design: [project-links.md](project-links.md) section 10. Cookie only; agents have no route to them. `:slug` is either project of the pair; it needs `project.read` there and is 404 on `_shared` for accept and dismiss (an empty list for `GET`). A pair is **visible only to a user who can read both projects** (members of both; an instance admin sees all). Anyone else gets an empty list, and 404 for an id they cannot see, so a suggestion never reveals a title of a project the viewer does not read.
+
+| method | path | role | request | response |
+|---|---|---|---|---|
+| GET | `/api/v1/projects/:slug/link-suggestions` | any member, who also reads the other side | `?state=open\|accepted\|dismissed` (default `open`) | 200 `{suggestions: LinkSuggestionJson[]}`, best cosine first (pairs the judge found unrelated last), at most 200; `judge: {verdict, kind, reason, provider_model, at}\|null` per row (§11a of project-links.md; the invalid-reply marker reads as `null`). Rows where this project is either side, in the direction of a link that is still `active` (an `open` row also needs both items still live and not joined by an edge) |
+| POST | `/api/v1/projects/:slug/link-suggestions/:id/accept` | E in the **source** project (the consumer), whichever side `:slug` is | `{kind: "refines"\|"supports"\|"depends_on"}` | 200 `{suggestion, edge_id}`. Creates the edge through the normal relate path as the caller (item write in the source, read of the target through the active link, all re-checked now: 403 without the item right, 409 `link_state` when the link is no longer active or the suggestion is already decided, 404 for a pair the caller cannot read, 400 for `conflicts_with` or any other kind). Audited `edge.add` in the source project with `data.suggestion_id` and `data.source: "scan"`; nothing is written in the provider |
+| POST | `/api/v1/projects/:slug/link-suggestions/:id/dismiss` | E | | 200 `{suggestion}` (`state: dismissed`). The pair is never suggested again, also after the link was revoked and requested anew |
+
+`LinkSuggestionJson` `{id, state, cos (3 decimals), created_at, decided_at, src: ItemSummary, dst: ItemSummary, src_project, dst_project, can_accept}`. `src` is the consumer's item (the edge starts there), `dst` the provider's; a handle of another project than `:slug` carries its `<slug>:` prefix. `can_accept` is true for an open pair when the viewer is an editor of the source project.
+
+### 4.7 AI judge (**new**, 0.11)
+
+Design: [project-links.md](project-links.md) section 11, [auth-and-security.md](auth-and-security.md) §18. Cookie only, no MCP tool, not under `/p/:slug/api`; every response is `Cache-Control: no-store`. All routes need `judge.manage` (IA) except `GET /judge/status`. The key is write-only: no response carries it or its ciphertext.
+
+| method | path | role | request | response |
+|---|---|---|---|---|
+| GET | `/api/v1/judge` | IA | | 200 `JudgeConfigResponse` `{provider: JudgeProviderJson\|null, settings: {max_calls_per_day, max_input_chars, top_k_per_item, min_cos}, secrets_key_set, usage: {today: {day, calls, input_tokens, output_tokens}, remaining_today, days: [that shape, last 14 UTC days with any use, newest first], projects_today: [{slug, calls, input_tokens, output_tokens}, at most 50]}}` |
+| PUT | `/api/v1/judge/provider` | IA | `{kind: openai_compatible\|anthropic\|ollama, base_url?, model, secret?: string\|null, enabled}` | 200 `{provider}`. `base_url` is required for `openai_compatible` and `ollama` and refused for `anthropic`; `model` is free text (1 to 200). `secret` absent keeps the stored key, `null` removes it, a string (8 to 4096) replaces it. 400 `invalid_input` (also: enabling `anthropic` without a key), 400 `blocked_destination`, 400 `plain_http_secret`, 409 `secrets_key_missing`, 409 `secret_rebind_required` (the kind or URL changed under a stored key). Saving clears `last_error`. Audit `judge.provider` |
+| PUT | `/api/v1/judge/settings` | IA | the whole settings object; missing fields take the defaults (`max_calls_per_day` 0 to 100000, default 200; `max_input_chars` 200 to 20000, 1500; `top_k_per_item` 1 to 10, 3; `min_cos` 0.40 to 0.99, 0.70) | 200 `{settings}`. Audit `judge.settings` |
+| POST | `/api/v1/judge/test` | IA | optional `{kind?, base_url?, model?, secret?}`; absent fields come from the saved provider; nothing is stored | 200 `{ok: true, verdict: {verdict, kind, reason}, duration_ms}` or `{ok: false, error: {kind, message}, duration_ms}` (the message is the sanitised excerpt, at most 300 characters; a provider failure is a result, not an HTTP error). Sends a fixed harmless sample pair, not instance data; not counted against the daily budget. 400 when nothing is saved and nothing sent; 409 `secret_rebind_required` when the URL differs from the saved one and no key is sent; 429 `rate_limited` (one at a time, 10 a minute per admin, shared rules with the embedding tests) |
+| GET | `/api/v1/judge/status` | any signed-in user | | 200 `{available, destination: {kind, host, local}\|null}`: `available` is true when a provider is saved, enabled and its key readable where one is needed; `destination.host` is `host[:port]` only, `local` is true for loopback, RFC 1918 and single-label hosts. What a project admin's switch `links.scan.judge` needs to say where item text would go |
+
+`JudgeProviderJson` `{kind, base_url, model, enabled, secret_set, secret_readable, secret_updated_at, last_error, last_error_at, last_ok_at, updated_at, destination}`. `links.scan.judge` is an ordinary project setting (`PATCH /projects/:slug`, `settings.manage`).
+
+### 8b. Proposals from linked projects (**new**, 0.11)
+
+Design: [project-links.md](project-links.md) section 8. Cookie only. `:slug` is the target project (the provider). `GET` needs any membership (`project.read`), a non-member gets 404 as for any project; accept and reject need `proposal.decide` (E, PA, IA; a viewer gets 403, a token 401/403), re-checked on each call. `:n` is the project's proposal number (`P7` is `7`); anything else is 404.
+
+| method | path | role | request | response |
+|---|---|---|---|---|
+| GET | `/api/v1/projects/:slug/proposals` | any member | `?status=pending\|accepted\|rejected\|expired` | 200 `{items: ProposalJson[], pending: n}`, newest first, at most 200 |
+| GET | `/api/v1/projects/:slug/proposals/:n` | any member | | 200 `ProposalJson`; 404 |
+| POST | `/api/v1/projects/:slug/proposals/:n/accept` | E, PA, IA | `{allow_duplicate?: false}` | 200 `{proposal, item: {handle, title}}`. 409 `proposal_state` (not pending), 409 `proposal_duplicate` (`details {handle, title, match}`, the proposal stays pending). Audited `item.create` and `proposal.accept` |
+| POST | `/api/v1/projects/:slug/proposals/:n/reject` | E, PA, IA | | 200 `ProposalJson`. 409 `proposal_state`. Audited `proposal.reject` |
+
+`ProposalJson` `{id, number, project, status, op: remember|decide, consumer, token_name, relations: [{kind, to, handle|null, title|null}], payload: {title, type?, body?, confidence?, anchors?, tags?, relations?: [{kind, to: uuid}]}, item (handle once accepted), decided_by (name), decided_at, created_at, expires_at}`. Filing is MCP only (`spoor_remember` / `spoor_decide` with `project`, mcp.md). New error codes: `link_not_writable` (403), `proposal_limit`, `proposal_state`, `proposal_duplicate` (409).
+
 ## 5. Spaces: items, revisions, edges
 
 All under `/api/v1/projects/:slug`. Reads need `V` (or `any` for `_shared`), writes `E` (shared: `IA`/`SE`).
@@ -311,9 +370,9 @@ old snapshot into the editor and saves it as a new revision with `PATCH`.
 
 | method | path | role | notes |
 |---|---|---|---|
-| GET | `/items/:ref/edges` | V | `{outgoing:[Edge], incoming:[Edge]}`. `Edge = {id, kind, editable:boolean, other:ItemSummary|null, dst_ref?}`. Dangling wikilinks have `other:null` and `dst_ref`. On a shared item **both** lists (including symmetric `conflicts_with`, which is queried both ways) contain only edges whose other end is in `_shared` or in a project the caller is a member of (IA: all); on a project item all edges of that project plus its links to shared items |
-| POST | `/items/:ref/edges` | E | `{kind: refines|supports|depends_on|conflicts_with, to: ref|"S:handle"}` → 201 `{edge}`; idempotent (200 when it exists). `to` in `_shared` only from a project item, never the reverse (403 `read_only_space`). An edge whose source is a library page needs `library.write` (else `read_only_space`) and may point at any item except `conflicts_with` to a non-library item; a project item may point at a library page with `refines`, `supports` or `depends_on`, but `conflicts_with` to one is 400 `wrong_space`. Removing an edge whose source is a library page needs `library.write` |
-| DELETE | `/edges/:id` | E | 204. Only the four typed kinds; `supersedes`, `drafted_from` and `wikilink` edges return 409 `edge_not_editable` |
+| GET | `/items/:ref/edges` | V | `{outgoing:[Edge], incoming:[Edge]}`. `Edge = {id, kind, editable:boolean, other:ItemSummary|null, dst_ref?, no_access?:true, foreign?:true}`. Dangling wikilinks have `other:null` and `dst_ref`. A relation of this item into a linked project (0.11) shows its target as `<slug>:<handle>` while the caller reads that project (a member of it, through an active link), else `other:null, no_access:true` (no slug, title or ref); a backlink from another project has `foreign:true` and is listed to callers who can read that project; a caller who may remove incoming foreign edges (an admin of this project) who cannot read it gets the opaque form `{id, kind, editable, other:null, foreign:true, no_access:true}` so the veto is usable. On a shared item **both** lists (including symmetric `conflicts_with`, which is queried both ways) contain only edges whose other end is in `_shared` or in a project the caller is a member of (IA: all); on a project item all edges of that project plus its links to shared items |
+| POST | `/items/:ref/edges` | E | `{kind: refines|supports|depends_on|conflicts_with, to: ref|"S:handle"}` → 201 `{edge}`; idempotent (200 when it exists). `to` in `_shared` only from a project item, never the reverse (403 `read_only_space`); `to` may be `<slug>:<handle>` of a linked project the user is a member of (not `conflicts_with`: 400 `wrong_space`; nothing is written to that project). An edge whose source is a library page needs `library.write` (else `read_only_space`) and may point at any item except `conflicts_with` to a non-library item; a project item may point at a library page with `refines`, `supports` or `depends_on`, but `conflicts_with` to one is 400 `wrong_space`. Removing an edge whose source is a library page needs `library.write` |
+| DELETE | `/edges/:id` | E | 204. An admin of the edge's target project also removes an incoming foreign edge (audited in both projects; others 404). Only the four typed kinds; `supersedes`, `drafted_from` and `wikilink` edges return 409 `edge_not_editable` |
 | GET | `/resolve?ref=<text>&from=<space>` | V | resolves wikilink text exactly as stored edges do (`from` is the space of the page the link sits in, default `docs`; for a library source it only sets the rank, it never refuses): canonicalised ([data-model.md](data-model.md) §0: `ADR-0007` → `adr-7`, handles, slug; `shared:` prefix) and the same precedence → 200 `{item:ItemSummary}` or 404. Backs the SPA's `/projects/:slug/w/:ref` route |
 
 ### 5.6 Project graph (ADR-0021)
@@ -415,6 +474,13 @@ Response 200 (`RelatedResponse`), not paginated:
 - **Candidates**: all five spaces of the item's project; plus `_shared` items when the item is in a regular project and
   `_shared`'s active embedding model tag equals the project's. For an item in `_shared` (also when opened from a project as
   `S:…`), only `_shared` items. Shared candidates seen from a project carry `S:` handles.
+- **Linked projects (0.11)**: for an item of a regular project's memories, decisions or docs, the memories, decisions and
+  docs of every provider the caller reads through an active link (a cookie caller: a member of the provider too; a user token
+  the same; a service token only an approved one) are candidates when the provider's active embedding model tag equals the
+  project's. They carry the `<slug>:` prefix, never come from library pages or skills, and must reach the **foreign floor** of
+  search (the model's recall floor, 0.80 where none is measured; never below the project floor), so the `cos` of a foreign
+  item is never below it. A provider on another model, a revoked link and a provider the caller does not read are left
+  out. The stored suggestions of the `link-scan` job are a separate list, §4.6.
 - **Excluded**: the item itself; every item joined to it by an edge of any kind in either direction (resolved edges); lifecycle
   `archived`; status `superseded` or `deprecated`; expired items (`expires_at <= now()`). Stale items are allowed. The
   exclusions run inside the nearest-neighbour scan, so excluded items never take its slots.
@@ -437,7 +503,7 @@ Response 200 (`RelatedResponse`), not paginated:
 | GET | `/api/v1/projects/:slug/search?q=…` | V, or `any` for `_shared` |
 
 Query: `q` (1–500 chars, required), `space=` (`memories|decisions|docs|library|skills`), `type=`, `tag=` (repeat, max 5), `limit` (1–50, default 20),
-`include_shared` (default true; ignored on `_shared`), `include_inactive` (default false). Without `space`, all five spaces are searched; a `_shared` skill that is not active in the project is left out unless `include_inactive` is set (search-and-digest.md §4).
+`include_shared` (default true; ignored on `_shared`), `include_inactive` (default false), `project` (0.11: `own` = this project and shared only; a linked slug the viewer is a member of = only that provider, uncapped; any other value is 404 `not_found`). Without `project` the providers the viewer is a member of are searched too under the floor, the cap `floor(limit / 3)` and the egress rule (project-links.md section 5b); their hits come with a `<slug>:` handle and `project` set to the provider. Without `space`, all five spaces are searched; a `_shared` skill that is not active in the project is left out unless `include_inactive` is set (search-and-digest.md §4).
 Response, not paginated:
 ```json
 { "items": [ { "item": ItemSummary, "score": 0.0328, "snippet": "…sliding on last_seen_at…" } ],
@@ -468,13 +534,15 @@ release, the bearer route (not the cookie twin) adds `Spoor-Latest-Version: <x.y
 Both routes send `Spoor-Live: on|off` (the project's `live.enabled`, 0.9): the CLI's live-session reporter pauses for an hour
 on `off` and ends a pause on `on` ([cli-and-hooks.md](cli-and-hooks.md) §5.5).
 
+With active project links (bearer only) the digest gains a `## Linked projects` section and may carry `<slug>:` lines under `## Relevant`; the provider logs the read in its own request log. See [project-links.md](project-links.md) section 5c.
+
 Never bumps `last_used_at`. The hook asks for `budget=1500` unless the CLI config says otherwise.
 
 ### 7.2 Other bearer endpoints for the CLI
 
 | method | path | role | request | response |
 |---|---|---|---|---|
-| GET | `/p/:slug/api/whoami` | UT, ST (any) | | 200 `{project:{slug,name,next_adr_number}, token:{id,name,kind,prefix,role,expires_at}, user:{label}, server:{version}}`. `role` is the effective role; `expires_at` is ISO 8601 or null (no expiry), shown by `spoor login` and `spoor status`. Used by `spoor login` to validate a pasted token and by `adr draft` for the next ADR number |
+| GET | `/p/:slug/api/whoami` | UT, ST (any) | | 200 `{project:{slug,name,next_adr_number}, token:{id,name,kind,prefix,role,expires_at}, user:{label}, server:{version}, linked?:[{slug,write_mode}]}`. `linked` (0.11) lists the providers this token reads right now with the link's write mode (`none` for a token below editor, which cannot file proposals) and is absent when there are none; `role` is the effective role; `expires_at` is ISO 8601 or null (no expiry), shown by `spoor login` and `spoor status`. Used by `spoor login` to validate a pasted token and by `adr draft` for the next ADR number |
 | POST | `/p/:slug/api/push` | UT ≥ E, ST[editor] | `{space:"decisions"|"docs", source_path, content, base_revision?, force?}`. Optional header `Spoor-Defer-Embedding: 1` | see §7.3. 503 `busy` when the push limit is reached (below) |
 | POST | `/p/:slug/api/adr/import` | UT ≥ E, ST[editor] | `{files:[{source_path, content}], reserve_above?: int}` (≤ 100 files, whole body ≤ 1 MB; the CLI batches and sends the same `reserve_above` = highest local ADR number with every batch) | 200 `{results:[PushResult|{source_path, error, message}]}`; a bad file does not fail the batch. Matching (`spoor_id`, then `source_path`, then number), numbering, renumbering and in-batch ref resolution as in [data-model.md](data-model.md) §7. Limits: 1 to 100 files, `content` ≤ 400,000 characters, `source_path` 1 to 256 characters, body ≤ 1 MiB; one violating file is a 400 for the whole request (the CLI checks locally). Optional headers `Spoor-Defer-Embedding: 1` and `Spoor-Import-Edges: defer` (below). An unexpected error on one file is that file's result `{source_path, error:"internal", message:"Internal error."}` (nothing is wrong with the file: send it again); after 3 such errors in one request the remaining files are not attempted and answer `internal` / `not processed`. In pass 2 of the same request, a ref to the number of a file whose pass 1 failed answers `unresolved_*` (never the stored item with that number). Requests of more than 10 files are embedded later as if `Spoor-Defer-Embedding: 1` was sent. 503 `busy` as for the other push routes |
 | GET | `/p/:slug/api/decisions/undrafted` | UT, ST (any) | `?since=<ISO>&mine=true` | 200 `{items:[{handle, spoor_id, title, body, tags, anchors, confidence, created_at}]}`. Decision memories (`type='decision'`, active) with no `drafted_from` edge from a non-superseded ADR, created at or after `since` (default and floor: now minus 14 days), oldest first, at most 200; `mine=true` (default) limits them to the token's owner (service token: items whose `item.create` audit row carries that token's id) |
@@ -702,7 +770,7 @@ marked, never attributed to live users ([data-model.md](data-model.md) §8 step 
 | GET | `/api/v1/audit` | IA | instance-level rows (`project_id IS NULL`: users, invites, projects), same filters except `item` (400) |
 | GET | `/api/v1/projects/:slug/jobs` | PA, IA | `{embedding:{model, target, remaining, target_pending, target_total, parked, providers_enabled}, runs:[{name, started_at, finished_at, status, stats, error}] }` (last 20 runs for the project: `reembed`, `cleanup`). 0.10: `parked` counts the parked chunks of the active and target models (as `GET /projects/:slug`; the settings panel polls this route during a re-embed); `providers_enabled` lists the assignable model tags (an enabled model on an enabled provider), no longer provider names |
 | GET | `/api/v1/jobs` | IA | `{scheduler:{enabled}, jobs:[{name, every_s, last_run_at, last_status, last_error, locked_until, locked_by, running_here}], recent:[job_runs, last 50]}`; `locked_until` is null while the lease is free |
-| POST | `/api/v1/jobs/:name/run` | IA | **new** (deviations.md G1). Starts any registered job (`cleanup`, `embed-pending`, `reembed`, `purge-ephemeral`, `resource-sample`, from 0.8 `backup` and `exports`, and from 0.10 `embedding-probe` and `ollama-pull`) now: takes the lease at once, skipping the due check but never running a job twice. 202 `{name, started:true}`, or 200 `{name, started:false, reason: disabled\|running\|stopped}`; unknown name 404. Audited at instance level as `job.run` |
+| POST | `/api/v1/jobs/:name/run` | IA | **new** (deviations.md G1). Starts any registered job (`cleanup`, `embed-pending`, `reembed`, `purge-ephemeral`, `resource-sample`, from 0.8 `backup` and `exports`, from 0.10 `embedding-probe` and `ollama-pull`, and from 0.11 `link-scan` and `link-judge`) now: takes the lease at once, skipping the due check but never running a job twice. 202 `{name, started:true}`, or 200 `{name, started:false, reason: disabled\|running\|stopped}`; unknown name 404. Audited at instance level as `job.run` |
 
 Audit `data` never contains secrets or bodies.
 
@@ -788,6 +856,7 @@ GET|POST /api/v1/projects                         POST /api/v1/projects/import
 GET|PATCH|DELETE /api/v1/projects/:slug           GET  …/:slug/{dashboard,context,audit,requests,jobs,export,resolve,search,graph,skills,live}
 POST …/:slug/import                               GET|POST …/:slug/members  PUT|DELETE …/members/:userId
 GET|POST …/:slug/tokens  DELETE …/tokens/:id
+GET|POST …/:slug/links  PATCH|DELETE …/links/:id  POST …/links/:id/{approve,reject}  GET …/links/:id/tokens  PUT|DELETE …/links/:id/tokens/:tokenId   (0.11, §4.5)
 GET|POST …/:slug/spaces/:space/items              GET|PATCH|DELETE …/:slug/items/:ref
 POST …/items/:ref/{pin,unpin,verify,archive,restore,supersede}
 GET  …/items/:ref/{revisions,revisions/:n,edges,related}  POST …/items/:ref/edges   DELETE …/:slug/edges/:id
@@ -809,6 +878,7 @@ GET|POST /api/v1/projects/:slug/exports           GET|DELETE /api/v1/exports/:id
 0.10 (§14):
 ```
 GET  /api/v1/embedding/{config,pulls,failures,models/enabled}   PUT /api/v1/embedding/default
+GET  /api/v1/judge{,/status}   PUT /api/v1/judge/{provider,settings}   POST /api/v1/judge/test   (0.11, §4.7)
 POST /api/v1/embedding/{providers,models,retry,secrets/rekey}   GET /api/v1/live
 PATCH|DELETE /api/v1/embedding/providers/:id      POST /api/v1/embedding/providers/:id/{test,probe,pulls}
 PUT  /api/v1/embedding/providers/:id/default-model

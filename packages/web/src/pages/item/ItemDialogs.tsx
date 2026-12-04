@@ -1,5 +1,6 @@
 /** Dialogs of the item view: add relation, supersede (memories), promote-and-restore an expired observation. */
 
+import { parseLinkedHandle } from '@spoor/shared'
 import { type FormEvent, useState } from 'react'
 import { useAddEdge, useRestoreItem, useSupersedeItem } from '../../api/hooks'
 import type { Confidence, ItemJson, MemoryType, RelationKind, SupersedeBody } from '../../api/types'
@@ -38,10 +39,13 @@ function RelationForm({ slug, item, onDone }: { slug: string; item: ItemJson; on
   const add = useAddEdge(slug)
   const [kind, setKind] = useState<RelationKind>('refines')
   const [target, setTarget] = useState<PickedTarget | null>(null)
-  // conflicts_with is refused between a library page or skill and any other item: hide it for such a pair
-  const kinds = mayConflict(item.space, target?.space)
-    ? RELATION_KINDS
-    : RELATION_KINDS.filter((k) => k !== 'conflicts_with')
+  // conflicts_with is refused between a library page or skill and any other item, and it never crosses into a
+  // linked project (0.11): hide it for such a pair
+  const foreign = target !== null && parseLinkedHandle(target.ref) !== null
+  const kinds =
+    mayConflict(item.space, target?.space) && !foreign
+      ? RELATION_KINDS
+      : RELATION_KINDS.filter((k) => k !== 'conflicts_with')
   const effectiveKind: RelationKind = kinds.includes(kind) ? kind : 'refines'
   const submit = (e: FormEvent) => {
     e.preventDefault()
@@ -68,6 +72,7 @@ function RelationForm({ slug, item, onDone }: { slug: string; item: ItemJson; on
         slug={slug}
         spaces={SPACES}
         allowShared={!isShared(slug)}
+        allowLinked={!isShared(slug)}
         excludeId={item.id}
         value={target}
         onChange={setTarget}

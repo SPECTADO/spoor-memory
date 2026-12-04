@@ -4,6 +4,8 @@
  * - `write` scope (write targets, sources, `old` / `new_id` positions): the caller's project only;
  * - `read` scope (read ids, edge-target positions): the caller's project plus `_shared`.
  * A uuid or slug of another project is `not_found`, exactly like one that does not exist.
+ * `<slug>:<handle>` (`billing:m42`) names an item of a linked project: read scope only, and only for a slug in
+ * `linkedIds`; a write position refuses it with 403 `linked_read_only` (project links are read-only here).
  *
  * Accepted forms, in order: `S:` prefix (selects `_shared`), `m<n>` / `d<n>` / `L<n>` / `K<n>` (number in
  * that space; `L` and `K` in either case), `ADR-<n>` (case-insensitive, adr_number), uuid, otherwise a slug searched
@@ -15,10 +17,12 @@
  */
 import {
   formatHandle,
+  formatLinkedHandle,
   HANDLE_KIND_SPACE,
   HUMAN_ONLY_SPACES,
   isHumanOnlySpace,
   parseHandle,
+  parseLinkedHandle,
   SLUG_RE,
   SPACE_HANDLE_KIND,
 } from '@spoor/shared'
@@ -36,6 +40,12 @@ export interface ResolveScope {
   /** `true` when the caller's project is `_shared` itself (web IA / SE): then both scopes are `_shared`. */
   projectIsShared: boolean
   mode: ResolveMode
+  /**
+   * The providers of the caller's active links the caller may read, slug to project id (`AuthContext.linked`).
+   * Only a `read` scope uses it: `<slug>:<handle>` resolves in the provider named by the prefix, and only when that
+   * provider is listed. Absent (cookie routes) or not listed: the same `not_found` as an item that does not exist.
+   */
+  linkedIds?: Readonly<Record<string, string>>
 }
 
 export interface ResolvedItem {
@@ -130,6 +140,30 @@ function inProjects(scope: ResolveScope, which: 'own' | 'shared' | 'allowed'): S
 export async function resolveItemRef(db: DbOrTx, scope: ResolveScope, ref: string): Promise<ResolvedItem> {
   const text = ref.trim()
   if (text === '' || text.length > REF_MAX) throw notFound(ref)
+
+  // 0. `<slug>:<handle>`: an item of a linked project (docs/design/project-links.md section 5)
+  const foreign = parseLinkedHandle(text)
+  if (foreign) {
+    if (scope.mode === 'write') {
+      throw new ApiError('linked_read_only', {
+        message: `${text} is in a linked project, which is read-only here.`,
+        hint: 'Linked projects are read-only reference; ask a human of that project to change them.',
+      })
+    }
+    // the same not_found for an unlinked slug as for a missing item: no existence oracle
+    const providerId = Object.hasOwn(scope.linkedIds ?? {}, foreign.slug)
+      ? (scope.linkedIds as Record<string, string>)[foreign.slug]
+      : undefined
+    if (providerId === undefined) throw notFound(text)
+    const h = foreign.parsed
+    const cond =
+      h.kind === 'decision'
+        ? eq(items.adrNumber, h.number)
+        : and(eq(items.space, HANDLE_KIND_SPACE[h.kind]), eq(items.number, h.number))
+    const [row] = await find(db, and(eq(items.projectId, providerId), cond), 1)
+    if (!row) throw notFound(text)
+    return { ...toResolved(row, scope), handle: formatLinkedHandle(foreign.slug, itemHandle(row)) }
+  }
 
   // 1. `S:` selects the shared project; inside `_shared` it is a no-op
   let body = text

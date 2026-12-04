@@ -113,6 +113,48 @@
       "when": 1796038218734,
       "tag": "0015_embedding_providers",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1796383300000,
+      "tag": "0017_project_links",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1796383301000,
+      "tag": "0018_cross_project_edges",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1796393405858,
+      "tag": "0019_proposals",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1796397017414,
+      "tag": "0020_link_egress_provider",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1796399316010,
+      "tag": "0021_link_suggestions",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1796401652992,
+      "tag": "0022_judge",
+      "breakpoints": true
     }
   ]
 }

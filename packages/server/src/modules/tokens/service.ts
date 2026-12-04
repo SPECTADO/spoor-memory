@@ -14,7 +14,7 @@ import {
 import { and, desc, eq, isNull, type SQL, sql } from 'drizzle-orm'
 import { projects, tokens, users } from '../../db/schema.js'
 import { webActor, writeAudit } from '../../lib/audit.js'
-import { type AuthContext, actorLabel } from '../../lib/auth-context.js'
+import { type AuthContext, actorLabel, linksAsUsable } from '../../lib/auth-context.js'
 import { randomSecret, sha256 } from '../../lib/crypto.js'
 import { type DbOrTx, type Tx, withTx } from '../../lib/db.js'
 import type { ServerDeps } from '../../lib/deps.js'
@@ -204,6 +204,14 @@ export class TokenService {
       },
       user: { label: actorLabel(ctx) },
       server: { version: VERSION },
+      ...(ctx.linked && ctx.linked.length > 0
+        ? {
+            linked: linksAsUsable(ctx.linked, ctx.role).map((l) => ({
+              slug: l.slug,
+              write_mode: l.writeMode,
+            })),
+          }
+        : {}),
     }
   }
 }

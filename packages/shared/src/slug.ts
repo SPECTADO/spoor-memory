@@ -13,7 +13,14 @@ export const RESERVED_PROJECT_SLUGS = [
   'admin',
   'projects',
   'shared',
+  's',
+  'adr',
 ] as const
+/**
+ * The reserved slugs that are also handle prefixes of linked projects (`s:` / `S:` is the shared space, `shared:` its
+ * wikilink form, `adr` the ADR handle). The database pins exactly these three (`projects_slug_check`, migration 0017).
+ */
+export const HANDLE_PREFIX_SLUGS = ['shared', 's', 'adr'] as const
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 

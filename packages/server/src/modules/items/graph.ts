@@ -15,7 +15,7 @@ import {
   type GraphResponse,
   spaces as SPACE_ORDER,
 } from '@spoor/shared'
-import { and, asc, type Column, eq, inArray, isNull, notInArray, or, type SQL, sql } from 'drizzle-orm'
+import { and, asc, type Column, eq, inArray, isNull, ne, notInArray, or, type SQL, sql } from 'drizzle-orm'
 import { alias } from 'drizzle-orm/pg-core'
 import { edges, items, projects } from '../../db/schema.js'
 import type { DbOrTx } from '../../lib/db.js'
@@ -28,6 +28,12 @@ export interface GraphArgs {
   query: GraphQuery
   /** Projects whose edges into `_shared` the viewer may see (`null` = all, instance admin). */
   memberProjects: string[] | null
+  /**
+   * Linked projects the viewer reads (`AuthContext.linked`, 0.11): their items are ghost nodes behind a relation of
+   * this project, and an incoming relation from one of them (or from a project in `memberProjects`) is a ghost
+   * backlink on a provider's item. Absent: none.
+   */
+  readable?: string[]
   /** The resolved `focus` item (neighbourhood mode). */
   focusId?: string
   /** Node cap (tests lower it). */
@@ -75,6 +81,24 @@ async function edgeRows(
   // edges.project_id is the project of src; edges never point from `_shared` into a project. A project view
   // also sees `_shared`'s own edges (both ends shared, so ghosts): they only survive with a core end, i.e.
   // around a shared focus item; between two ghosts they are dropped.
+  const readable = a.readable ?? []
+  // a relation into another regular project is drawn only while the viewer reads that project (a dangling one
+  // has no target and stays); one into `_shared` or this project always is
+  const targetOk = or(
+    isNull(d.projectId),
+    eq(d.projectId, p),
+    inArray(d.projectId, db.select({ id: projects.id }).from(projects).where(eq(projects.kind, 'shared'))),
+    anyId(d.projectId, readable),
+  )
+  // a relation from another regular project into this one: only a viewer who can read that project sees it
+  const backlinkOk = and(
+    eq(d.projectId, p),
+    ne(edges.projectId, p),
+    or(
+      a.memberProjects === null ? sql`TRUE` : anyId(edges.projectId, a.memberProjects),
+      anyId(edges.projectId, readable),
+    ),
+  )
   const visible =
     a.project.kind === 'shared'
       ? or(
@@ -85,11 +109,12 @@ async function edgeRows(
           ),
         )
       : or(
-          eq(edges.projectId, p),
+          and(eq(edges.projectId, p), targetOk),
           inArray(
             edges.projectId,
             db.select({ id: projects.id }).from(projects).where(eq(projects.kind, 'shared')),
           ),
+          backlinkOk,
         )
   return db
     .select({
@@ -110,6 +135,7 @@ async function edgeRows(
 
 const nodeColumns = {
   id: items.id,
+  projectId: items.projectId,
   projectSlug: projects.slug,
   projectKind: projects.kind,
   space: items.space,
@@ -233,7 +259,11 @@ export async function graph(db: DbOrTx, a: GraphArgs): Promise<GraphResponse> {
     if (x.number !== y.number) return x.number - y.number
     return x.id < y.id ? -1 : x.id > y.id ? 1 : 0
   })
-  const view: View = { projectId: a.project.id, projectIsShared: a.project.kind === 'shared' }
+  const view: View = {
+    projectId: a.project.id,
+    projectIsShared: a.project.kind === 'shared',
+    linked: a.project.kind !== 'shared', // a ghost of another regular project carries its `<slug>:` prefix
+  }
   const typed = TYPED_KINDS as readonly string[]
   return {
     nodes: sorted.map(

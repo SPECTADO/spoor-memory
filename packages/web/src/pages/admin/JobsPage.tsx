@@ -32,6 +32,8 @@ export const RUNNABLE_JOBS = [
   'resource-sample',
   'backup',
   'exports',
+  'link-scan',
+  'link-judge',
 ]
 
 const REASONS: Record<string, string> = {

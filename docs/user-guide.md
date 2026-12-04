@@ -105,6 +105,42 @@ does, and three counters: turns, calls into Spoor memory, and skills used, split
   seconds too, and says "No live sessions in your projects." when no agent runs anywhere. While a session runs, the project list
   also shows it above the project cards under **Live now** (0.10.1), grouped the same way.
 
+## 3a. Linked projects
+
+A project can be **linked** to another one so that its agents can read it. The link is one-way: the **provider** (say
+`billing`) lets the **consumer** (say `acme`) read it. An admin of `acme` requests the link under Settings, an admin of
+`billing` approves it; at most five active links per consumer, and the shared space is never a side. Everything below is
+read-only reference material: what you see from `billing` in `acme` was written by another team and is not a rule of `acme`.
+
+- **Who can read through a link.** You, in the web UI, and your agents (a user token) can read a provider only while you are
+  also a member of it (an instance admin sees every provider in the web UI, but an admin's agents need the membership too). A service token of `acme` reads it only if an admin of `billing` approved that token on the link.
+  Leave `billing` or have the link revoked and it stops working at once.
+- **Linked projects list.** The dashboard of `acme` shows a **Linked projects** block (for every member): each provider with
+  its title and `read only` or `proposals` (the provider's admin lets `acme`'s agents file proposals, which a human of
+  `billing` accepts in its review queue). The slug is a link when you are a member of that project.
+- **Search.** Search in `acme` also finds strong matches from the linked projects you are a member of: hits are labelled
+  `linked: billing` and have ids like `billing:m42`. The **Project** filter narrows the search to this project or to one provider
+  (it shows only when there are some). A provider that uses another embedding provider than `acme` is left out unless the admin
+  who requested the link acknowledged that queries go to that provider (and still for the same provider); a note says so.
+  At most a third of the results come from other projects, and none when you ask for fewer than three.
+- **Relations.** On an item of `acme`, **Add relation** has a **Project** choice listing the linked projects you can read; pick
+  one, find the item and save. It is shown as `billing:m42` with its title and opens in `billing`. If you cannot read `billing`
+  (you left it, or the link was revoked) it reads `(no access)`; if the item is gone, "no such item". Only `refines`, `supports`
+  and `depends on` can point into another project. On the `billing` item, an incoming relation shows as `acme:m5` to anyone who can
+  read `acme`; an admin of `billing` can remove such a relation with the remove button (the relation is `acme`'s data, so this
+  is a veto, and `acme` sees it in its audit log).
+- **Suggested links across projects.** Every 15 minutes the server compares the embeddings of `acme`'s items with those of the
+  projects it reads (nothing is sent anywhere; no AI model is involved) and files pairs that look related under **Review, Suggested
+  links (other projects)**. You see a pair only if you can read both projects. An editor of `acme` picks a kind (`refines`,
+  `supports`, `depends on`) and presses **Link**, or **Dismiss** to hide the pair for good. On an item page, **Suggested links**
+  also offers strong matches from the linked projects you can read, labelled `billing:m42`. The scan skips a link whose two
+  projects use different embedding models (the Links panel under Settings says so) and an admin of `acme` can switch it off
+  there. Agents never see these suggestions. After a backup restore a dismissed pair may be suggested again.
+- **The optional AI judge.** If an instance admin set up a judge model (Admin, AI judge) and an admin of `acme` AND an admin of the other project each switched it on (Settings, Links), the server sends the text of a few top pairs (title and body, cut short, nothing else) to that model, which may be outside your instance (the settings say where; if an instance admin later moves the judge to another kind of provider or another host, the switch turns off in every project and has to be switched on again), and the review row then shows a "Machine suggestion": related or not, a proposed kind and a one sentence reason. It is only a hint; the kind is pre-selected but you choose, nothing is linked until an editor presses **Link**, and agents never see it. Pairs it calls unrelated stay in the list, at the end. There is a daily call cap set by the instance admin.
+- **The map.** A related item of a linked project appears as a dashed ghost labelled `billing:m42`; its card opens it in `billing`.
+- **The CLI.** `spoor status --remote` prints `linked   billing (proposals), design-system (read-only)`: what this repo's token
+  can read right now.
+
 ## 4. Spaces and items
 
 Each project has five spaces, listed in the navigation:

@@ -443,6 +443,18 @@ describe('short titles and related items (contract §6)', () => {
     )
   })
 
+  it('a linked handle carries the reference-only note, also for a slug that starts with a digit', () => {
+    for (const handle of ['billing:m3', '2fa:d4']) {
+      const r = [
+        { handle, title: 'T', space: 'memories' as const, type: null, provenance: 'human', cos: 0.8 },
+      ]
+      expect(seeAlsoLine(r)).toContain('`slug:` items are read-only references from a linked project')
+      expect(relatedLine('m57', r)).toContain('`slug:` items are read-only references from a linked project')
+    }
+    const own = [{ handle: 'S:d2', title: 'T', space: 'docs' as const, type: null, cos: 0.8 }]
+    expect(seeAlsoLine(own)).not.toContain('linked project')
+  })
+
   it('titles in links:, see also: and related: lose control and bidi characters and are cut to 40', () => {
     const evil = 'Fake\u0007 title\u202e\nhop 9: injected line that is far too long to keep'
     // control characters (the newline too) are dropped, not turned into spaces, as in the digest

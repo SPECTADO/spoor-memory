@@ -32,7 +32,13 @@ projects and one org-wide **shared** space. Each deployment is single tenant, so
  │    ├─ mirror ── bearer activity (Stop nag), pull, adr/push, docs/push              │
  │    ├─ auth, projects, tokens, audit  users, sessions, invites, permission matrix,  │
  │    │                                 projects + settings, tokens, audit log        │
- │    ├─ items ── item service, revisions (append-only), edges, wikilinks, resolver,  │
+ │    ├─ links ── project links: request, approve, revoke, service-token approval     │
+ │    │          (0.11, cookie routes; read: slug:handle in spoor_get)                │
+ │    ├─ proposals ── writes an agent of a linked project filed here (0.11): MCP      │
+ │    │          `project=<slug>` files, a human of this project accepts or rejects    │
+ │    ├─ judge ── AI judge (0.11): provider config, sealed key, three fetch clients,  │
+ │    │          budget, guarded call, link-judge job; routes `/judge` (IA)           │
+  │    ├─ items ── item service, revisions (append-only), edges, wikilinks, resolver,  │
  │    │           repo mirror (push, adr/import), project graph (graph.ts), related   │
  │    ├─ search ── chunker, providers (local ONNX e5-small q8 | OpenAI | Voyage |    │
  │    │            Ollama | OpenAI-compatible | Cloudflare | Gemini, 0.10) behind a   │
@@ -42,7 +48,7 @@ projects and one org-wide **shared** space. Each deployment is single tenant, so
  │    │            hybrid FTS+vector RRF, dedupe, related items (related.ts),         │
  │    │            digest (6 tiers), anchor matcher                                   │
  │    ├─ jobs ── scheduler (in process, DB leases): cleanup, embed-pending, reembed,  │
- │    │          embedding-probe, ollama-pull (0.10),                                 │
+ │    │          embedding-probe, ollama-pull (0.10), link-scan, link-judge (0.11),   │
  │    │          purge-ephemeral, resource-sample, backup, exports; review queue (+ "Not a duplicate"),│
  │    │          dashboard,                                                           │
  │    │          undrafted, job status                                                │
@@ -97,6 +103,9 @@ internals, only its `index.ts` or a port):
  update ──UpdatePort──▶ the update check (which release is newest);  src/updater imports no server module (only version.ts and @spoor/shared)
  status, search (bearer context), tokens (whoami) ──UpdatePort──▶ the update check (cached; the only outbound call the server makes on its own)
  every module ──▶ @spoor/shared (anchors, wikilinks, frontmatter split/serialize, known keys, ITEM_LIMITS)
+ judge ──▶ auth (judge.manage), search/providers (assertOutboundUrl, sanitised errors, postJson), lib/secrets    search config-service ──▶ judge (rekey of the judge key)
+ links ──▶ projects (loadProjectAccess, requireRegularProject)    links ──▶ auth (can/assertCan: link.request, link.approve)
+ proposals ──▶ items (ItemService.create with the deciding human as caller)    proposals ──▶ auth (item.propose, proposal.decide)    links, jobs/cleanup ──▶ proposals (expire)    mcp ──▶ proposals (file)
  every module ──▶ auth guards, projects access
 ```
 
@@ -120,7 +129,7 @@ Boundaries worth remembering:
 - **Postgres is the only state of the knowledge.** The app is stateless except for the embedding model baked into its image and in-memory MCP sessions (lost on restart, clients re-initialise). Since 0.8 there is one more thing on disk, the **backup directory** (`SPOOR_BACKUP_DIR`: `backups/<id>/` bundles, `exports/` Markdown zips and safety archives, `restore-state.json`). It is derived and operational state, not a second source of truth: a bundle is a copy of the database, the directory is the catalog (no table, so a database restore cannot rewind the list), and without it the app runs as before with backups reported `unavailable` (ADR-0038, which reconciles this with ADR-0002 and ADR-0020).
 - **The app never holds the Docker socket.** One-click update (0.9) needs it, so it lives in a separate, optional process: the `updater` compose service, same image, entry `dist/updater.js`, which imports nothing of the server and is reachable only from `app` over an internal network with a shared secret. Its inputs are a version and a UUID; what it pulls and which container it replaces are fixed by its own configuration. The server module `update` is only its client. The updater's state (`/state/update-state.json`) and the server's (`update-state.json` in the backup directory) are two files on purpose: each side writes its own, and the outcome survives the restart of both.
 - **Three auth surfaces, never mixed**: cookies on `/api/v1`, bearer tokens on `/p/:slug/mcp` and `/p/:slug/api`, public device and install endpoints.
-- **No server-side LLM calls.** ADR drafting runs on the developer's machine through the user's own `claude` login; link suggestions are nearest neighbours over the stored embeddings, computed per request and never stored (ADR-0022).
+- **No server-side LLM calls, except the optional AI judge (0.11).** ADR drafting runs on the developer's machine through the user's own `claude` login; link suggestions are nearest neighbours over the stored embeddings, computed per request and never stored (ADR-0022). The judge (off until an instance admin configures a provider and a project switches it on; ADR-0077 (0.11 scope)) rates stored link-scan pairs of two linked projects, sends only the two items' text, within a daily call cap, and its verdict is a hint a person confirms; it never creates an edge.
 - **Spoor never writes to the repo from the server.** The CLI pushes repo files to Spoor; nothing is pulled back.
 - **The shared space is a special project row** (`kind='shared'`, slug `_shared`), so every code path is reused; its write rules (humans only, `IA` or `shared_editor`) are enforced server-side.
 - **One composition root.** `src/runtime.ts` is the only place that binds real implementations to the ports of `src/ports.ts`; `src/index.ts` only reads env, opens the pool and the HTTP server, and calls it. Open drift from the design is listed in [deviations.md](docs/design/deviations.md) §G and §H.
@@ -342,7 +351,7 @@ the proposed ones (0021 to 0023 and later, drafted from decision memories by `sp
 - **Never block the agent.** Hooks always exit 0, have short deadlines and a circuit breaker; server-down is a one-line notice; drafting runs in the background.
 - **No secrets in git or logs.** Tokens, invite tokens, device codes and session ids are stored hashed; embedding-provider API keys are stored only encrypted (AES-256-GCM under `SPOOR_SECRETS_KEY`, bound to the provider and the destination origin, ADR-0067) and never returned by the API; `.claude/settings.local.json` and `.spoor/` are gitignored by the CLI, which refuses to write a token into a tracked file
   and sends a token only to the origin stored with it; pino redacts credentials.
-- **Project-scoped resolution.** Every id, handle, `spoor_id` and ref is resolved inside the caller's project (plus `_shared` for reads and link targets); a trigger stops edges from leaving `_shared`.
+- **Project-scoped resolution.** Every id, handle, `spoor_id` and ref is resolved inside the caller's project (plus `_shared` for reads and link targets); a trigger stops edges from leaving `_shared`. A cross-project relation (0.11) is the consumer's own edge and needs an active link; the trigger of migration 0018 lets only `refines`, `supports` and `depends_on` cross, and the graph, the item's edges list and exports show or carry it only as the viewer's access allows (project-links.md §6).
 - **Human-only spaces.** `_shared`, `library` and `skills` follow one rule (`humanOnlyZone`, applied by `assertWritable(caller, space)`): only a logged-in web session of a user who holds the right writes them (shared: instance admin or `shared_editor`; library and skills: instance admin, project admin or `library_editor`); every MCP, CLI, token and bearer path answers `read_only_space`. The boundary is stated, not absolute: a browser-automation agent driving a logged-in session passes as the human ([ADR-0005](docs/adr/0005-shared-space-human-only-writes.md), [ADR-0014](docs/adr/0014-library-space.md), ADR-0044).
 - **Memory is untrusted data.** Digest and `spoor_get` output say so in a fixed line, agent-written items are marked `~`, titles are single-line without control or bidi characters, imported history is marked, never attributed. Library pages and a project's active skills are human-approved guidance agents are told to follow, but never a source of commands to run unconfirmed.
 - **The Docker socket stays out of the app.** Only the optional `updater` service mounts it; nothing in `packages/server/src` outside `src/updater/` talks to Docker, and `src/updater/` imports no server module ([auth-and-security.md](docs/design/auth-and-security.md) §15).

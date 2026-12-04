@@ -3,7 +3,7 @@
  * (api.md section 0.6: `ItemSummary`, `Item`, `Actor`). Handles are relative to the caller's project: a
  * shared item seen from a regular project carries the `S:` prefix.
  */
-import type { ItemSummary } from '@spoor/shared'
+import { formatLinkedHandle, type ItemSummary } from '@spoor/shared'
 import { and, desc, eq, sql } from 'drizzle-orm'
 import { edges, items, projects } from '../../db/schema.js'
 import type { DbOrTx } from '../../lib/db.js'
@@ -24,9 +24,22 @@ export interface ProjectRef {
 export interface View {
   projectId: string
   projectIsShared: boolean
+  /**
+   * The caller reads linked projects: an item of another regular project gets its `<slug>:` prefix
+   * (`billing:m42`), so a foreign handle never reads as an own one. Off for every view that cannot see one.
+   */
+  linked?: boolean
 }
 
-export const viewOf = (p: ProjectRef): View => ({ projectId: p.id, projectIsShared: p.kind === 'shared' })
+export const viewOf = (p: ProjectRef, linked = false): View => ({
+  projectId: p.id,
+  projectIsShared: p.kind === 'shared',
+  ...(linked ? { linked } : {}),
+})
+
+/** A row of a regular project other than the view's own, seen by a caller that reads linked projects. */
+export const isForeign = (row: Pick<LoadedItem, 'projectId' | 'projectKind'>, view: View): boolean =>
+  view.linked === true && row.projectKind === 'project' && row.projectId !== view.projectId
 
 export const loadedColumns = {
   item: items,
@@ -67,13 +80,21 @@ export async function loadItems(db: DbOrTx, where: ReturnType<typeof and>): Prom
 }
 
 export function handleOf(
-  row: Pick<LoadedItem, 'space' | 'number' | 'adrNumber' | 'projectKind'>,
+  row: Pick<LoadedItem, 'space' | 'number' | 'adrNumber' | 'projectKind'> &
+    Partial<Pick<LoadedItem, 'projectId' | 'projectSlug'>>,
   view: View,
 ): string {
-  return itemHandle(
+  const handle = itemHandle(
     row as { space: Space; number: number; adrNumber: number | null },
     row.projectKind === 'shared' && !view.projectIsShared,
   )
+  return view.linked === true &&
+    row.projectKind === 'project' &&
+    row.projectId !== undefined &&
+    row.projectId !== view.projectId &&
+    row.projectSlug !== undefined
+    ? formatLinkedHandle(row.projectSlug, handle)
+    : handle
 }
 
 /**
@@ -81,7 +102,8 @@ export function handleOf(
  * last written by an agent and no human has edited, verified or pinned it since (auth-and-security.md 13).
  */
 export function markedHandle(
-  row: Pick<LoadedItem, 'space' | 'number' | 'adrNumber' | 'projectKind' | 'provenance'>,
+  row: Pick<LoadedItem, 'space' | 'number' | 'adrNumber' | 'projectKind' | 'provenance'> &
+    Partial<Pick<LoadedItem, 'projectId' | 'projectSlug'>>,
   view: View,
 ): string {
   return `${handleOf(row, view)}${row.provenance === 'agent' ? '~' : ''}`

@@ -24,6 +24,10 @@ export const ERROR_STATUS = {
   forbidden_role: 403,
   forbidden_origin: 403,
   read_only_space: 403,
+  /** Linked projects (0.11): a `<slug>:<handle>` id of a linked project in a write position. */
+  linked_read_only: 403,
+  /** Proposals (0.11): the link is readable but its write mode is `none`, so nothing may be proposed through it. */
+  link_not_writable: 403,
   token_project_mismatch: 403,
   /** Restore confirmation: wrong password or a phrase / slug that does not match (0.8). */
   confirmation_failed: 403,
@@ -77,6 +81,16 @@ export const ERROR_STATUS = {
   tag_has_data: 409,
   /** The built-in `local` provider and model cannot be deleted or disabled. */
   builtin: 409,
+  /** Project links (0.11): the consumer already has the maximum of active links. */
+  link_limit: 409,
+  /** Project links (0.11): the link is not in a state this action works on (approve a link that is not pending). */
+  link_state: 409,
+  /** Proposals (0.11): the link already holds the maximum of pending proposals. */
+  proposal_limit: 409,
+  /** Proposals (0.11): the proposal is not pending any more (accepted, rejected or expired). */
+  proposal_state: 409,
+  /** Proposals (0.11): accepting would duplicate an item of the target; `details.handle` names it. */
+  proposal_duplicate: 409,
   // 413
   payload_too_large: 413,
   zip_limits: 413,

@@ -98,4 +98,54 @@ describe('SearchPage', () => {
     expect(router.state.location.search).toBe('?q=cache')
     expect(m.find('GET', '/api/v1/projects/acme/search')).toHaveLength(1)
   })
+
+  it('labels linked hits, offers the project filter for readable providers only and sends it', async () => {
+    const m = mockApi({
+      ...routes({
+        items: [
+          { item: summary({ handle: 'm7', title: 'Own note' }), score: 0.03, snippet: '' },
+          {
+            item: summary({ id: 'b9', handle: 'billing:m9', project: 'billing', title: 'Invoice rounding' }),
+            score: 0.02,
+            snippet: '',
+          },
+        ],
+        notes: ['linked project crm is left out of search: its embedding provider differs'],
+      }),
+      'GET /api/v1/projects/acme/linked': [
+        200,
+        {
+          linked: [
+            { slug: 'billing', name: 'Billing', write_mode: 'none', readable: true },
+            { slug: 'secret', name: 'Hidden', write_mode: 'none', readable: false },
+          ],
+        },
+      ],
+    })
+    const { router } = renderApp('/projects/acme/search?q=invoice')
+    expect(await screen.findByRole('link', { name: 'Invoice rounding' })).toHaveAttribute(
+      'href',
+      '/projects/billing/i/m9',
+    )
+    expect(screen.getByText('linked: billing')).toBeInTheDocument()
+    expect(screen.getByText(/read-only\s+references written by another team/)).toBeInTheDocument()
+    expect(screen.getByText(/left out of search/)).toBeInTheDocument()
+    const project = await screen.findByRole('combobox', { name: 'Project' })
+    expect(screen.queryByRole('option', { name: 'Only secret' })).not.toBeInTheDocument()
+    await userEvent.selectOptions(project, 'billing')
+    await waitFor(() => expect(router.state.navigation.state).toBe('idle'))
+    expect(router.state.location.search).toContain('project=billing')
+    await waitFor(() =>
+      expect(m.find('GET', '/api/v1/projects/acme/search').at(-1)?.url.searchParams.get('project')).toBe(
+        'billing',
+      ),
+    )
+  })
+
+  it('shows no project filter without linked projects', async () => {
+    mockApi(routes({ items: [], notes: [] }))
+    renderApp('/projects/acme/search?q=session')
+    expect(await screen.findByText('No results for "session"')).toBeInTheDocument()
+    expect(screen.queryByRole('combobox', { name: 'Project' })).not.toBeInTheDocument()
+  })
 })

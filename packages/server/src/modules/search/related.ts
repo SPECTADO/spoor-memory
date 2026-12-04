@@ -44,10 +44,19 @@ export function relatedKnn(limit: number): number {
 
 const PENDING: RelatedResult = { candidates: [], pending: true }
 
+/** Spaces of a linked project that candidates come from (library pages and skills are read by handle only). */
+const FOREIGN_SPACES = ['memories', 'decisions', 'docs']
+
+export interface RelatedOptions {
+  /** The floor of a foreign candidate for a model tag (at least `q.minCos`); the caller's recall floor or fallback. */
+  foreignMinCos?: (tag: string) => number
+}
+
 export async function relatedCandidates(
   registry: EmbeddingRegistry,
   db: DbOrTx,
   q: RelatedQuery,
+  opts: RelatedOptions = {},
 ): Promise<RelatedResult> {
   const p = await projectModels(db, q.projectId)
   if (!p) return PENDING
@@ -72,11 +81,36 @@ export async function relatedCandidates(
   }
   if (probe.length === 0) return PENDING
 
-  const scopes = [p.id]
-  if (q.includeShared && p.kind !== 'shared') {
-    const s = await sharedProjectModels(db)
-    if (s && s.model === p.model) scopes.push(s.id)
+  let scopes = [p.id]
+  const foreign: string[] = []
+  let foreignMin = q.minCos
+  if (q.scanPeerId !== undefined) {
+    // the scan: the peer's items only, never the probe project's own or `_shared`
+    const peer = await projectModels(db, q.scanPeerId)
+    if (peer?.kind !== 'project' || p.kind !== 'project' || peer.model !== p.model)
+      return { candidates: [], pending: false }
+    scopes = [peer.id]
+    foreign.push(peer.id)
+  } else {
+    if (q.includeShared && p.kind !== 'shared') {
+      const s = await sharedProjectModels(db)
+      if (s && s.model === p.model) scopes.push(s.id)
+    }
+    if (p.kind === 'project') {
+      for (const id of q.linkedProjectIds ?? []) {
+        if (id === p.id || scopes.includes(id)) continue
+        const l = await projectModels(db, id)
+        // another model's vectors are not comparable: such a provider is left out
+        if (l && l.kind === 'project' && l.model === p.model) {
+          scopes.push(l.id)
+          foreign.push(l.id)
+        }
+      }
+    }
+    if (foreign.length > 0) foreignMin = Math.max(q.minCos, opts.foreignMinCos?.(p.model) ?? q.minCos)
   }
+  // an agent caller gets reviewed foreign items only (never applies to the scan's peer)
+  const humanOnly = q.linkedHumanOnly && q.scanPeerId === undefined ? foreign : []
 
   const rows = await db.transaction(async (tx) => {
     await tx.execute(sql`SET LOCAL hnsw.ef_search = 100`)
@@ -100,6 +134,11 @@ export async function relatedCandidates(
             AND c.item_id::text <> ALL(${textArray(q.excludeIds ?? [])})
             AND i.lifecycle <> 'archived' AND i.status NOT IN ('superseded','deprecated')
             AND (i.expires_at IS NULL OR i.expires_at > now())
+            AND (c.project_id::text <> ALL(${textArray(foreign)}) OR i.space IN (${sql.join(
+              FOREIGN_SPACES.map((sp) => sql`${sp}`),
+              sql`, `,
+            )}))
+            AND (c.project_id::text <> ALL(${textArray(humanOnly)}) OR i.provenance = 'human')
           ORDER BY c.embedding::${vt} <=> p.v
           LIMIT ${relatedKnn(q.limit)}
         ) k
@@ -107,7 +146,8 @@ export async function relatedCandidates(
       )
       SELECT i.id, h.cos::float8 AS cos
       FROM hits h JOIN items i ON i.id = h.item_id
-      WHERE h.cos >= ${q.minCos}
+      WHERE h.cos >= CASE WHEN i.project_id::text = ANY(${textArray(foreign)}) THEN ${foreignMin}::float8 ELSE ${q.minCos}::float8 END
+        AND h.cos < ${q.maxCos ?? 2}::float8
       ORDER BY h.cos DESC, i.updated_at DESC, i.id
       LIMIT ${q.limit}`)
     return res.rows
