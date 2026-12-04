@@ -1,4 +1,5 @@
 ---
+spoor_id: 6d5b7c20-e300-41e4-9520-36eba4bad09e
 adr: 28
 title: Dedupe defaults follow the project's active embedding model (0.75 and 0.50 for embeddinggemma); wider setting ranges
 status: proposed

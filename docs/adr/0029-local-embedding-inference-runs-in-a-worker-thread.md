@@ -1,4 +1,5 @@
 ---
+spoor_id: e4a4b72e-d32e-44eb-802b-c1da65a4f36a
 adr: 29
 title: Local embedding inference runs in a worker thread; a request that could not get a database connection answers 503 busy
 status: proposed

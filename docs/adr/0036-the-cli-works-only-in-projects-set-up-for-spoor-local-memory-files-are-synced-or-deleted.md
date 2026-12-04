@@ -1,4 +1,5 @@
 ---
+spoor_id: 948c217f-723b-4a07-a32c-6caa66c55d81
 adr: 36
 title: "The CLI works only in projects set up for Spoor (spoor.config.json), never in the home directory; memory files from before Spoor are synced both ways or imported and deleted"
 status: accepted

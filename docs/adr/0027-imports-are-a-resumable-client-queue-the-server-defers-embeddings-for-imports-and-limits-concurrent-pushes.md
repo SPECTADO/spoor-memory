@@ -1,4 +1,5 @@
 ---
+spoor_id: 9dedbbb5-0f97-4763-ae4c-0f6a12780959
 adr: 27
 title: Imports are a resumable client queue; the server defers embeddings for imports and limits concurrent pushes
 status: proposed

@@ -1,4 +1,5 @@
 ---
+spoor_id: 583a7156-ecd1-4d77-8178-389414fddb1e
 adr: 37
 title: "Prompt recall: an opt-in UserPromptSubmit hook shows the items above a per-model cosine floor"
 status: proposed
