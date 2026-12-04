@@ -28,6 +28,8 @@ export const qk = {
   project: (slug: string) => ['project', slug] as const,
   dashboard: (slug: string) => ['dashboard', slug] as const,
   live: (slug: string) => ['live', slug] as const,
+  /** One session's timeline (0.11); under `live`, so switching live reporting off refreshes it too. */
+  liveEvents: (slug: string, sessionId: string) => ['live', slug, 'events', sessionId] as const,
   /** `/live`: the live sessions of every project (not under `live`, which is per project). */
   liveAll: () => ['live-all'] as const,
   /** The skill catalog of a project; `qk.skills()` covers every project (a shared skill shows in all). */
@@ -71,6 +73,8 @@ export const qk = {
     filters ? (['audit', slug, filters] as const) : (['audit', slug] as const),
   requests: (slug: string, filters?: Omit<RequestFilters, 'cursor'>) =>
     filters ? (['requests', slug, filters] as const) : (['requests', slug] as const),
+
+  requestStats: (slug: string) => ['requests', slug, 'stats'] as const,
 
   users: (filters?: Omit<UserFilters, 'cursor'>) =>
     filters ? (['users', filters] as const) : (['users'] as const),

@@ -14,6 +14,13 @@
  * card per MCP client that has no hooks: its calls of the last half hour in the request log, grouped by token
  * and client name. Those cards are never stored. Live sessions come in an order that does not change while they
  * run (newest start first), so the cards of a polling page stay in place.
+ *
+ * 0.11 event history: in the same transaction as the session statement (so under the same share lock on the
+ * project row) every event is also appended to `live_events`, a ring of `LIVE_EVENTS_MAX` rows per session counted
+ * by `live_sessions.events_n` (no COUNT per event). Past the cap the oldest `tool` and `tool_end` rows go and
+ * `stats.dropped` counts them; agent, Spoor, turn and session rows are never dropped (a protected event that still
+ * does not fit is refused and counted apart, in `stats.refused`). A `prompt` row is a turn marker without text. A subagent is linked to the
+ * `Agent` call that spawned it only when that is certain (`reconcileSpawns`). Nothing is written to `request_log`.
  */
 import {
   cleanLine,
@@ -21,19 +28,30 @@ import {
   isSpoorSkill,
   isSpoorTool,
   LIVE_AGENTS_MAX,
+  LIVE_EVENTS_MAX,
+  LIVE_EVENTS_PAGE,
   LIVE_KEEP,
   LIVE_LIMITS,
   LIVE_OWNER_MAX,
   LIVE_QUIET_S,
   LIVE_RATE_PER_MINUTE,
+  LIVE_SESSION_ID_RE,
   LIVE_SKILL_NAMES_MAX,
   LIVE_SKILL_REPEAT_MS,
   LIVE_TIMEOUT_S,
+  type LiveAgentDetailJson,
   type LiveAgentJson,
   type LiveAllResponse,
   type LiveEvent,
+  type LiveEventJson,
+  type LiveEventsResponse,
+  type LiveLaneJson,
+  type LiveModelSource,
   type LiveResponse,
+  type LiveSessionDetailJson,
   type LiveSessionJson,
+  type LiveSpoorLineJson,
+  type LiveStatsJson,
   type LiveStatus,
   liveAgentFresh,
   liveFinishedKept,
@@ -41,11 +59,20 @@ import {
   type ProjectRole,
   resolveProjectSettings,
 } from '@spoor/shared'
-import { and, asc, desc, eq, gt, inArray, isNull, type SQL, sql } from 'drizzle-orm'
-import { type LiveAgentEntry, liveSessions, memberships, projects, users } from '../../db/schema.js'
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, type SQL, sql } from 'drizzle-orm'
+import {
+  type LiveAgentEntry,
+  type LiveEventKind,
+  type LiveStats,
+  liveEvents,
+  liveSessions,
+  memberships,
+  projects,
+  users,
+} from '../../db/schema.js'
 import type { AuthContext } from '../../lib/auth-context.js'
 import type { ServerDeps } from '../../lib/deps.js'
-import { ApiError } from '../../lib/errors.js'
+import { ApiError, loggableError } from '../../lib/errors.js'
 import type { UserContext } from '../auth/index.js'
 import { accessFor } from '../projects/index.js'
 import { RateWindow } from './limiter.js'
@@ -58,6 +85,58 @@ export interface LiveServiceOptions {
   now?: () => number
   /** Events per token and minute (tests lower it). */
   ratePerMinute?: number
+}
+
+/** What a `SubagentStart` reports as `agent_type` when the `Agent` call named no `subagent_type`. */
+const DEFAULT_SUBAGENT_TYPE = 'general-purpose'
+/** Spoor tools that only read; every other operation is counted as a write. */
+const SPOOR_READ_OPS = new Set(['context', 'get', 'search'])
+/** Event kinds the ring may drop, oldest first; every other kind is protected. */
+const RING_KINDS = ['tool', 'tool_end'] as const
+/** A request-log row matches a reported Spoor call within this many ms of its time. */
+const MATCH_WINDOW_MS = 5000
+/** Events a read-only match is attempted for in one go, and how old (ms) an unmatched event may be to be retried. */
+const MATCH_BATCH = 10
+const MATCH_RETRY_MS = 30_000
+/** Handles copied from the request-log row into the event. */
+const MATCH_HANDLES_MAX = 10
+/** 0.11: an inject whose session row does not exist yet is kept this long (ms), for this many sessions, and this many injects each. */
+const PENDING_INJECT_TTL_MS = 60_000
+const PENDING_INJECT_KEYS = 500
+const PENDING_INJECT_PER_KEY = 4
+/** Better model source wins: what the transcript says beats the tool result, the call, the session's own model. */
+const SOURCE_RANK: Record<string, number> = {
+  transcript: 4,
+  resolved: 3,
+  meta: 3,
+  requested: 2,
+  inherited: 1,
+}
+
+type Tx = Pick<ServerDeps['db'], 'execute'>
+
+/** An inject (`GET /context`, `GET /recall`) that arrived before its live session row existed. */
+interface PendingInject {
+  at: number
+  via: 'digest' | 'recall'
+  items: number
+  tokens: number
+}
+
+/** One row of `live_events` as the service builds it. */
+interface EventRow {
+  kind: LiveEventKind
+  ts: number
+  agentId: string | null
+  toolUseId: string | null
+  promptId: string | null
+  name: string | null
+  target: string | null
+  model: string | null
+  modelSource: LiveModelSource | null
+  durationMs: number | null
+  outcome: string | null
+  data: Record<string, unknown>
 }
 
 type BearerAuth = AuthContext & { project: NonNullable<AuthContext['project']> }
@@ -85,6 +164,29 @@ export function liveOwner(auth: Pick<AuthContext, 'user' | 'tokenId'>): string {
 
 const iso = (d: Date) => d.toISOString()
 
+/** A text[] literal from a list (drizzle writes a JS array in `sql` as a parenthesised list, not an array). */
+const textArray = (list: readonly (string | null)[]): SQL => {
+  const items = list.filter((x): x is string => x !== null)
+  return items.length === 0
+    ? sql`'{}'::text[]`
+    : sql`ARRAY[${sql.join(
+        items.map((x) => sql`${x}::text`),
+        sql`, `,
+      )}]::text[]`
+}
+
+/** The entry with a model, unless it already has one from a better source. */
+function withModel(
+  entry: LiveAgentEntry,
+  model: string | null,
+  source: LiveModelSource | null,
+): LiveAgentEntry {
+  if (model === null) return entry
+  const have = entry.model ? (SOURCE_RANK[entry.model_source ?? ''] ?? 0) : -1
+  if ((SOURCE_RANK[source ?? ''] ?? 0) < have) return entry
+  return { ...entry, model, model_source: source }
+}
+
 export class LiveService {
   private readonly now: () => number
   private readonly rate: RateWindow
@@ -111,7 +213,6 @@ export class LiveService {
     if (!this.rate.take(auth.tokenId ?? liveOwner(auth))) {
       throw new ApiError('rate_limited', { message: 'Too many live events from this token.' })
     }
-    const db = this.deps.db
     const L = LIVE_LIMITS
     const p = auth.project.id
     const owner = liveOwner(auth)
@@ -146,12 +247,16 @@ export class LiveService {
         ? { type: clip(ev.agent?.type, L.agent), tool: toolName, target: toolTarget, at: ts }
         : null
     const agentStop = event === 'agent_stop'
-    // what the subagent's entry becomes: its last tool call, or the marker of its stop
+    // what the subagent's entry becomes: its last tool call, or the marker of its stop; both are merged into the
+    // entry it has (started_at, parent and model stay), and a missing type is not written over a known one
     const agentJson = agentStop
-      ? JSON.stringify({ at: ts, stopped: true })
+      ? JSON.stringify({ at: ts, stopped: true, stopped_at: ts })
       : agent
-        ? JSON.stringify(agent)
+        ? JSON.stringify(
+            Object.fromEntries(Object.entries(agent).filter(([k, v]) => k !== 'type' || v !== null)),
+          )
         : null
+    const row = this.eventRow(ev, ts, agentId, toolName, toolTarget)
 
     // ---- the row as it is, seen from inside the statement (T = live_sessions) ----
     const T = sql.raw('live_sessions')
@@ -166,6 +271,10 @@ export class LiveService {
     const entryAt = sql`coalesce((${entry}->>'at')::bigint, 0)`
     const staleAgent = sql`(${entryAt} > ${ts}::bigint OR (
       NOT ${agentStop}::boolean AND coalesce((${entry}->>'stopped')::boolean, false) AND ${entryAt} >= ${ts}::bigint))`
+    // a stop marks the entry it has; a tool call (newer than the stop, or `staleAgent` held it back) revives it
+    const merged = agentStop
+      ? sql`(coalesce(${entry}, '{}'::jsonb) || ${agentJson}::jsonb)`
+      : sql`((coalesce(${entry}, '{}'::jsonb) - 'stopped' - 'stopped_at') || ${agentJson}::jsonb)`
     // the same skill name again within a few seconds is the same use (a typed skill can be reported twice)
     const counted = (spoor: boolean) => sql`(
       SELECT count(*)::int FROM jsonb_array_elements(${skills}::jsonb) AS e(v)
@@ -206,9 +315,10 @@ export class LiveService {
           SELECT coalesce(jsonb_object_agg(a.k, a.v), '{}'::jsonb) FROM (
             SELECT e.k, e.v
             FROM jsonb_each(
-              (${T}.agents - ${agentId}::text) || jsonb_build_object(${agentId}::text, ${agentJson}::jsonb)
+              (${T}.agents - ${agentId}::text) || jsonb_build_object(${agentId}::text, ${merged})
             ) AS e(k, v)
-            ORDER BY (e.v->>'at')::bigint DESC LIMIT ${LIVE_AGENTS_MAX}::int
+            ORDER BY (e.v->>'at')::bigint DESC
+            LIMIT ${LIVE_AGENTS_MAX}::int
           ) a)
         END,
       turns = ${T}.turns + ${turns}::int,
@@ -238,13 +348,16 @@ export class LiveService {
       SELECT 1 FROM projects WHERE id = ${p}::uuid AND ${LIVE_ENABLED_SQL} FOR SHARE)`
     const enabled = sql`EXISTS (SELECT 1 FROM on_project)`
     // the end of a session or of a subagent never creates a row
-    if (event === 'session_end' || event === 'agent_stop') {
-      const res = await db.execute(sql`${on} UPDATE live_sessions SET ${set} WHERE ${mine} AND ${enabled}`)
-      if ((res.rowCount ?? 0) === 0) await this.assertEnabled(p)
-      return
-    }
+    const never = event === 'session_end' || event === 'agent_stop'
     const spoorNames = names.filter(isSpoorSkill).length
-    const res = await db.execute<{ inserted: boolean }>(sql`
+    const outcome = await this.deps.db.transaction(async (tx) => {
+      type Written = { id: string; inserted: boolean; ended: boolean }
+      const res = never
+        ? await tx.execute<Written>(
+            sql`${on} UPDATE live_sessions SET ${set} WHERE ${mine} AND ${enabled}
+              RETURNING id, false AS inserted, (ended_at IS NOT NULL) AS ended`,
+          )
+        : await tx.execute<Written>(sql`
       ${on} INSERT INTO live_sessions (
         project_id, owner, session_key, user_id, token_id, token_name, client, model, effort, title, prompt,
         state, state_ts, detail, tool_name, tool_target, agents, turns, spoor_calls, skills_spoor, skills_other,
@@ -263,10 +376,581 @@ export class LiveService {
             WHERE project_id = ${p} AND owner = ${owner} AND ended_at IS NULL
               AND last_seen_at > now() - make_interval(secs => ${LIVE_TIMEOUT_S}::int)) < ${LIVE_OWNER_MAX}::int)
       ON CONFLICT ON CONSTRAINT live_sessions_owner_key DO UPDATE SET ${set}
-      RETURNING (xmax = 0) AS inserted`)
-    // nothing written: the project switched live sessions off (403), or the owner has too many (ignored)
-    if (res.rows.length === 0) await this.assertEnabled(p)
-    else if (res.rows[0]?.inserted === true) await this.prune(p)
+      RETURNING id, (xmax = 0) AS inserted, (ended_at IS NOT NULL) AS ended`)
+      const written = res.rows[0]
+      // nothing written: the project switched live sessions off (403), or the owner has too many (ignored)
+      if (!written) return null
+      const stored = await this.append(tx, written.id, p, row, { ended: written.ended, agentId })
+      // the digest of the session start is fetched before the first event: attribute what waited for the row
+      if (written.inserted) {
+        for (const pend of this.takePendingInjects(p, owner, key)) {
+          await this.append(tx, written.id, p, this.injectRow(pend), { ended: false, agentId: null })
+        }
+      }
+      // a Spoor call is matched to its request-log row at once (read-only); the end of a turn retries what was
+      // too early (the hook's event can arrive before the call's log row is written)
+      if ((stored !== null && row.kind === 'spoor') || event === 'turn_end') {
+        await this.matchRequests(tx, written.id, this.now())
+      }
+      return written
+    })
+    if (outcome === null) await this.assertEnabled(p)
+    else if (outcome.inserted) await this.prune(p)
+  }
+
+  /** The `live_events` row of an event (no prompt text: a `prompt` is a turn marker). */
+  private eventRow(
+    ev: LiveEvent,
+    ts: number,
+    agentId: string | null,
+    toolName: string | null,
+    toolTarget: string | null,
+  ): EventRow {
+    const L = LIVE_LIMITS
+    const event = ev.event
+    const spoor = event === 'tool_end' ? ev.spoor : undefined
+    const data: Record<string, unknown> = {}
+    if (spoor?.size !== undefined) data.size = spoor.size
+    const spawned = event === 'tool_end' ? clip(ev.spawned_agent_id, L.agent) : null
+    if (spawned !== null) data.spawned_agent_id = spawned
+    if (event === 'tool_end' && ev.background === true) data.background = true
+    // PreToolUse of an `Agent` call: the alias the call asked for, applied to the child when the spawn is linked
+    const requested = event === 'tool' ? clip(ev.requested_model, L.model) : null
+    if (requested !== null) data.requested_model = requested
+    // SubagentStart that read its meta file: the spawn call's id (an exact link at start) and the spawner's id
+    if (event === 'agent_start' && clip(ev.tool_use_id, L.tool_use_id) !== null) {
+      data.declared = true
+      const parent = clip(ev.agent?.parent_id, L.agent)
+      if (parent !== null) data.parent = parent
+    }
+    if (ev.background_tasks !== undefined && (event === 'turn_end' || event === 'agent_stop')) {
+      data.background_tasks = ev.background_tasks.map((t) => ({
+        type: clip(t.type, L.task_type),
+        status: clip(t.status, L.task_status),
+        ...(t.name === undefined ? {} : { name: clip(t.name, L.agent) }),
+      }))
+    }
+    const named = event === 'agent_start' || event === 'agent_stop' ? clip(ev.agent?.type, L.agent) : null
+    const model = clip(ev.agent?.model, L.model)
+    return {
+      kind: spoor ? 'spoor' : event,
+      ts,
+      // the result of an `Agent` call names the spawned agent as `agent`; the emitter (the spawner) is its
+      // `parent_id`, absent for the main agent
+      agentId: spawned !== null && agentId === spawned ? clip(ev.agent?.parent_id, L.agent) : agentId,
+      toolUseId: clip(ev.tool_use_id, L.tool_use_id),
+      promptId: clip(ev.prompt_id, L.prompt_id),
+      name: spoor ? spoor.op : event === 'tool' || event === 'tool_end' ? toolName : named,
+      target: event === 'tool' || (event === 'tool_end' && !spoor) ? toolTarget : null,
+      model,
+      modelSource: model === null ? null : (ev.agent?.model_source ?? null),
+      durationMs: ev.duration_ms ?? spoor?.duration_ms ?? null,
+      outcome: ev.outcome ?? spoor?.outcome ?? null,
+      data,
+    }
+  }
+
+  /**
+   * Append the event to the session's history, count it in `events_n` and `stats` in one statement, keep the ring
+   * within `LIVE_EVENTS_MAX`, then let the event settle the subagent entries and spawn links it touches.
+   */
+  private async append(
+    tx: Tx,
+    sessionId: string,
+    projectId: string,
+    row: EventRow,
+    more: { ended: boolean; agentId: string | null },
+  ): Promise<string | null> {
+    // counters of the Spoor calls (stats.ops.<op>, errors, writes, tokens_injected), summed as bigint: one event may
+    // add up to LIVE_SPOOR_SIZE_MAX tokens, and an int sum would overflow and fail every later event of the session
+    const S = sql.raw('live_sessions.stats')
+    const bump = (key: string, by: number) =>
+      sql`${key}::text, coalesce((${S}->>${key}::text)::bigint, 0) + ${by}::bigint`
+    const parts: SQL[] = []
+    const spoor = row.kind === 'spoor'
+    // a failed Spoor call; a failed `Agent` call is not a Spoor error
+    if (spoor && row.outcome === 'error') parts.push(bump('errors', 1))
+    if (spoor && row.outcome === 'ok' && row.name !== null && !SPOOR_READ_OPS.has(row.name)) {
+      parts.push(bump('writes', 1))
+    }
+    // tokens that reached the agent, by source: a Spoor tool result, the digest, a recall
+    const tokens = typeof row.data.size === 'number' ? row.data.size : 0
+    const injected = row.kind === 'inject' && typeof row.data.tokens === 'number' ? row.data.tokens : 0
+    const source = spoor ? 'tool' : row.kind === 'inject' && row.name !== null ? row.name : null
+    const by = spoor ? tokens : injected
+    if (source !== null && by > 0) {
+      parts.push(
+        sql`'tokens_injected'::text, coalesce(${S}->'tokens_injected', '{}'::jsonb) || jsonb_build_object(
+          ${source}::text, coalesce((${S}->'tokens_injected'->>${source}::text)::bigint, 0) + ${by}::bigint)`,
+      )
+    }
+    if (spoor && row.name !== null) {
+      parts.push(
+        sql`'ops'::text, coalesce(${S}->'ops', '{}'::jsonb) || jsonb_build_object(${row.name}::text,
+          coalesce((${S}->'ops'->>${row.name}::text)::bigint, 0) + 1)`,
+      )
+    }
+    const stats =
+      parts.length === 0 ? sql`${S}` : sql`${S} || jsonb_build_object(${sql.join(parts, sql`, `)})`
+    const res = await tx.execute<{ n: number; event_id: string }>(sql`
+      WITH ins AS (
+        INSERT INTO live_events (session_id, project_id, ts, kind, agent_id, tool_use_id, prompt_id, name, target,
+          model, model_source, duration_ms, outcome, data)
+        VALUES (${sessionId}::uuid, ${projectId}::uuid, ${new Date(row.ts).toISOString()}::timestamptz,
+          ${row.kind}::text, ${row.agentId}::text, ${row.toolUseId}::text, ${row.promptId}::text, ${row.name}::text,
+          ${row.target}::text, ${row.model}::text, ${row.modelSource}::text, ${row.durationMs}::int,
+          ${row.outcome}::text, ${JSON.stringify(row.data)}::jsonb)
+        RETURNING id)
+      UPDATE live_sessions SET events_n = events_n + 1, stats = ${stats}
+      WHERE id = ${sessionId}::uuid
+      RETURNING events_n AS n, (SELECT id FROM ins)::text AS event_id`)
+    const first = res.rows[0]
+    if (!first) return null
+    let kept = true
+    if (first.n > LIVE_EVENTS_MAX)
+      kept = await this.trim(tx, sessionId, first.n - LIVE_EVENTS_MAX, first.event_id)
+    if (!kept) return null
+    await this.settle(tx, sessionId, row, more)
+    return first.event_id
+  }
+
+  /**
+   * The ring: delete the `excess` oldest `tool` and `tool_end` rows. When there are not enough of them (the history
+   * is all protected kinds), the new event is refused instead, so a session never holds more than the cap. Both
+   * count in `stats.refused` (the dropped ones in `stats.dropped`). Returns whether the new event is still stored.
+   */
+  private async trim(tx: Tx, sessionId: string, excess: number, eventId: string): Promise<boolean> {
+    const kinds = sql.join(
+      RING_KINDS.map((k) => sql`${k}::text`),
+      sql`, `,
+    )
+    const res = await tx.execute<{ n: number; gone: number }>(sql`
+      WITH del AS (
+        DELETE FROM live_events WHERE id IN (
+          SELECT id FROM live_events WHERE session_id = ${sessionId}::uuid AND kind IN (${kinds})
+          ORDER BY ts, id LIMIT ${excess}::int)
+        RETURNING id)
+      UPDATE live_sessions SET
+        events_n = events_n - (SELECT count(*) FROM del)::int,
+        stats = stats || jsonb_build_object('dropped',
+          coalesce((stats->>'dropped')::int, 0) + (SELECT count(*) FROM del)::int)
+      WHERE id = ${sessionId}::uuid
+      RETURNING events_n AS n, (SELECT count(*) FROM del)::int AS gone`)
+    const n = res.rows[0]?.n ?? 0
+    if (n <= LIVE_EVENTS_MAX) return true
+    // only protected rows left: refuse the event that does not fit
+    const refused = await tx.execute<{ id: string }>(sql`
+      WITH del AS (DELETE FROM live_events WHERE id = ${eventId}::bigint RETURNING id)
+      UPDATE live_sessions SET events_n = events_n - (SELECT count(*) FROM del)::int,
+        stats = stats || jsonb_build_object('refused', coalesce((stats->>'refused')::int, 0) + 1)
+      WHERE id = ${sessionId}::uuid RETURNING id::text`)
+    return refused.rows.length === 0
+  }
+
+  /**
+   * What an appended event changes in the subagent entries: a `SubagentStart` creates or completes its entry, a
+   * model is applied by the rank of its source, and the spawn links are reconciled (late linking, whichever of the
+   * spawn call, the start and the call's result arrives last).
+   */
+  private async settle(
+    tx: Tx,
+    sessionId: string,
+    row: EventRow,
+    more: { ended: boolean; agentId: string | null },
+  ): Promise<void> {
+    const { agentId, ended } = more
+    const start = row.kind === 'agent_start' && agentId !== null
+    const spawn = row.kind === 'tool' && row.name === 'Agent' && row.toolUseId !== null
+    const result = row.kind === 'tool_end' && row.name === 'Agent' && row.data.spawned_agent_id !== undefined
+    const model = agentId !== null && row.model !== null && !ended
+    if (!(start || spawn || result || model)) return
+    if (!ended && (start || model) && agentId !== null) {
+      await this.mutateAgents(tx, sessionId, (agents) => {
+        const old = agents[agentId]
+        if (start) {
+          const next: LiveAgentEntry = { ...(old ?? { at: row.ts }) }
+          next.started_at = Math.min(old?.started_at ?? row.ts, row.ts)
+          next.at = Math.max(old?.at ?? 0, row.ts)
+          if (row.name !== null) next.type = row.name
+          // a start newer than the entry's stop is a restart; an older one only dates the entry
+          if (old?.stopped === true && (old.stopped_at ?? old.at) < row.ts) {
+            next.stopped = undefined
+            next.stopped_at = undefined
+          }
+          agents[agentId] = withModel(next, row.model, row.modelSource)
+        } else if (old) {
+          agents[agentId] = withModel(old, row.model, row.modelSource)
+        }
+      })
+    }
+    if (start || spawn || result) await this.reconcileSpawns(tx, sessionId, row, ended)
+  }
+
+  /** Read, change and write the `agents` map of a session (its row is locked by this transaction's upsert). */
+  private async mutateAgents(
+    tx: Tx,
+    sessionId: string,
+    fn: (agents: Record<string, LiveAgentEntry>) => void,
+  ): Promise<void> {
+    const res = await tx.execute<{ agents: Record<string, LiveAgentEntry> }>(
+      sql`SELECT agents FROM live_sessions WHERE id = ${sessionId}::uuid FOR UPDATE`,
+    )
+    const agents = res.rows[0]?.agents
+    if (!agents) return
+    fn(agents)
+    // the cap of the map: the newest by their last activity, stopped ones included
+    const kept = Object.entries(agents)
+      .sort(([, a], [, b]) => b.at - a.at)
+      .slice(0, LIVE_AGENTS_MAX)
+    const next = Object.fromEntries(
+      kept.map(([k, v]) => [k, Object.fromEntries(Object.entries(v).filter(([, x]) => x !== undefined))]),
+    )
+    await tx.execute(
+      sql`UPDATE live_sessions SET agents = ${JSON.stringify(next)}::jsonb WHERE id = ${sessionId}::uuid`,
+    )
+  }
+
+  /**
+   * Link a subagent to the `Agent` call that started it, from whichever side the last event came. Exact: the
+   * call's result (`tool_end` with `spawned_agent_id`, the same `tool_use_id` as the spawn) names the agent.
+   * Unique: in one turn (`prompt_id`) exactly one spawn and one start of a `subagent_type` are still unlinked.
+   * Anything else stays "origin unknown"; there is no guess between parallel spawns of one type.
+   */
+  private async reconcileSpawns(tx: Tx, sessionId: string, row: EventRow, ended: boolean): Promise<void> {
+    type R = {
+      id: string
+      kind: string
+      agent_id: string | null
+      tool_use_id: string | null
+      name: string | null
+      target: string | null
+      model: string | null
+      model_source: LiveModelSource | null
+      data: Record<string, unknown>
+    }
+    const cols = sql`id::text, kind, agent_id, tool_use_id, name, target, model, model_source, data`
+    const fetch = async (where: SQL) =>
+      (
+        await tx.execute<R>(
+          sql`SELECT ${cols} FROM live_events WHERE session_id = ${sessionId}::uuid AND ${where}`,
+        )
+      ).rows
+    const link = async (child: R, spawn: R, how: 'exact' | 'unique', result: R | undefined) => {
+      if (child.data.link === how && child.tool_use_id === spawn.tool_use_id) return
+      if (child.data.link === 'exact' && how === 'unique') return
+      await tx.execute(sql`
+        UPDATE live_events SET tool_use_id = ${spawn.tool_use_id}::text, parent_agent_id = ${spawn.agent_id}::text,
+          data = data || jsonb_build_object('link', ${how}::text)
+        WHERE id = ${child.id}::bigint`)
+      // an exact link settles the spawn: any other start that was only guessed unique onto it (its own event came
+      // first, before the call's result arrived) is unlinked again, or one call would have two children
+      const displaced =
+        how === 'exact'
+          ? (
+              await tx.execute<{ agent_id: string | null }>(sql`
+                UPDATE live_events SET tool_use_id = NULL, parent_agent_id = NULL, data = data - 'link'
+                WHERE session_id = ${sessionId}::uuid AND kind = 'agent_start' AND id <> ${child.id}::bigint
+                  AND tool_use_id = ${spawn.tool_use_id}::text AND data->>'link' = 'unique'
+                RETURNING agent_id`)
+            ).rows
+          : []
+      if (!ended && displaced.length > 0) {
+        const lost = new Set(displaced.map((r) => r.agent_id))
+        await this.mutateAgents(tx, sessionId, (agents) => {
+          for (const [id, e] of Object.entries(agents)) {
+            if (lost.has(id) && e.linked === 'unique')
+              agents[id] = { ...e, parent: undefined, linked: undefined }
+          }
+        })
+      }
+      if (child.agent_id === null || ended) return
+      const childId = child.agent_id
+      const requested = typeof spawn.data.requested_model === 'string' ? spawn.data.requested_model : null
+      // the spawner's model, for a child no source named: the main agent's is the session's
+      const sessionModel =
+        spawn.agent_id === null
+          ? ((
+              await tx.execute<{ model: string | null }>(
+                sql`SELECT model FROM live_sessions WHERE id = ${sessionId}::uuid`,
+              )
+            ).rows[0]?.model ?? null)
+          : null
+      await this.mutateAgents(tx, sessionId, (agents) => {
+        const old = agents[childId]
+        if (!old) return
+        let next: LiveAgentEntry = { ...old, parent: spawn.agent_id, linked: how }
+        if (result) next = withModel(next, result.model, result.model_source)
+        next = withModel(next, requested, 'requested')
+        if (!next.model) {
+          const spawner = spawn.agent_id === null ? sessionModel : (agents[spawn.agent_id]?.model ?? null)
+          next = withModel(next, spawner, 'inherited')
+        }
+        agents[childId] = next
+      })
+    }
+
+    // exact links: the results of the calls this event concerns
+    const starts = row.kind === 'agent_start' ? [row.agentId] : []
+    const exactBy = await fetch(
+      sql`kind = 'tool_end' AND name = 'Agent' AND (
+        tool_use_id = ${row.toolUseId}::text OR data->>'spawned_agent_id' = ANY(${textArray(starts)}))`,
+    )
+    for (const result of exactBy) {
+      const childId = result.data.spawned_agent_id
+      if (typeof childId !== 'string' || result.tool_use_id === null) continue
+      const [spawn] = await fetch(
+        sql`kind = 'tool' AND name = 'Agent' AND tool_use_id = ${result.tool_use_id}::text ORDER BY id DESC LIMIT 1`,
+      )
+      const [child] = await fetch(
+        sql`kind = 'agent_start' AND agent_id = ${childId}::text ORDER BY id DESC LIMIT 1`,
+      )
+      if (spawn && child) await link(child, spawn, 'exact', result)
+    }
+    // exact links at start: the start named the spawn call itself (meta file), whichever of the two came last
+    const declaredWhere =
+      row.kind === 'agent_start' && row.agentId !== null
+        ? sql`agent_id = ${row.agentId}::text`
+        : row.kind === 'tool' && row.toolUseId !== null
+          ? sql`tool_use_id = ${row.toolUseId}::text`
+          : undefined
+    if (declaredWhere) {
+      for (const child of await fetch(
+        sql`kind = 'agent_start' AND data->>'declared' = 'true' AND ${declaredWhere}`,
+      )) {
+        if (child.tool_use_id === null) continue
+        const [spawn] = await fetch(
+          sql`kind = 'tool' AND name = 'Agent' AND tool_use_id = ${child.tool_use_id}::text ORDER BY id DESC LIMIT 1`,
+        )
+        if (spawn) await link(child, spawn, 'exact', undefined)
+      }
+    }
+
+    // unique links within the turn
+    const turn = row.promptId ?? (await this.turnOf(tx, sessionId, row))
+    if (turn === null) return
+    const inTurn = await fetch(
+      sql`prompt_id = ${turn}::text AND (kind = 'agent_start' OR (name = 'Agent' AND kind IN ('tool', 'tool_end')))`,
+    )
+    const results = await fetch(
+      sql`kind = 'tool_end' AND name = 'Agent' AND data ? 'spawned_agent_id' AND (
+        tool_use_id = ANY(${textArray(inTurn.filter((r) => r.kind === 'tool').map((r) => r.tool_use_id))})
+        OR data->>'spawned_agent_id' = ANY(${textArray(inTurn.filter((r) => r.kind === 'agent_start').map((r) => r.agent_id))}))`,
+    )
+    const taken = new Set(results.map((r) => r.tool_use_id))
+    const named = new Set(results.map((r) => r.data.spawned_agent_id))
+    const starts_ = inTurn.filter((r) => r.kind === 'agent_start')
+    const spawns = inTurn.filter(
+      (r) => r.kind === 'tool' && r.tool_use_id !== null && !taken.has(r.tool_use_id),
+    )
+    const free = (r: R) =>
+      r.data.link === undefined &&
+      r.data.declared === undefined &&
+      !(r.agent_id !== null && named.has(r.agent_id)) &&
+      r.name !== null
+    const unlinked = (spawn: R) => !starts_.some((c) => c.tool_use_id === spawn.tool_use_id)
+    const types = new Set(starts_.filter(free).map((r) => r.name))
+    for (const type of types) {
+      const kids = starts_.filter((r) => free(r) && r.name === type)
+      const calls = spawns.filter((r) => unlinked(r) && (r.target ?? DEFAULT_SUBAGENT_TYPE) === type)
+      const [kid, call] = [kids[0], calls[0]]
+      if (kids.length === 1 && calls.length === 1 && kid && call) await link(kid, call, 'unique', undefined)
+    }
+  }
+
+  /** The turn of an event that carries no `prompt_id` itself: the one of the spawn it belongs to. */
+  private async turnOf(tx: Tx, sessionId: string, row: EventRow): Promise<string | null> {
+    if (row.toolUseId === null) return null
+    const res = await tx.execute<{ prompt_id: string | null }>(sql`
+      SELECT prompt_id FROM live_events WHERE session_id = ${sessionId}::uuid AND kind = 'tool'
+        AND tool_use_id = ${row.toolUseId}::text AND prompt_id IS NOT NULL ORDER BY id DESC LIMIT 1`)
+    return res.rows[0]?.prompt_id ?? null
+  }
+
+  /**
+   * The hook's own REST calls (`GET /context`, `GET /recall`) carry `Spoor-Session: <id>`. The header grants
+   * nothing and is never stored in `request_log`: it is used only when a live session row with that id exists for
+   * the same owner and project, is not ended and the project keeps live sessions. Then an `inject` event (via
+   * `digest` or `recall`, the number of items, the estimated tokens) is appended and `stats.tokens_injected` counts
+   * the tokens by source. Anything else is ignored without an error, and a failure never reaches the caller.
+   */
+  async inject(
+    auth: BearerAuth,
+    header: string | undefined,
+    via: 'digest' | 'recall',
+    items: number,
+    tokens: number,
+  ): Promise<void> {
+    if (header === undefined || !LIVE_SESSION_ID_RE.test(header) || tokens <= 0) return
+    const p = auth.project.id
+    try {
+      await this.deps.db.transaction(async (tx) => {
+        const found = await tx.execute<{ id: string | null; exists: boolean; on: boolean }>(sql`
+          WITH on_project AS (
+            SELECT 1 FROM projects WHERE id = ${p}::uuid AND ${LIVE_ENABLED_SQL} FOR SHARE)
+          SELECT (SELECT s.id FROM live_sessions s
+                  WHERE s.project_id = ${p}::uuid AND s.owner = ${liveOwner(auth)} AND s.session_key = ${header}
+                    AND s.ended_at IS NULL AND EXISTS (SELECT 1 FROM on_project)) AS id,
+            EXISTS (SELECT 1 FROM live_sessions s
+                    WHERE s.project_id = ${p}::uuid AND s.owner = ${liveOwner(auth)}
+                      AND s.session_key = ${header}) AS exists,
+            EXISTS (SELECT 1 FROM on_project) AS on`)
+        const r = found.rows[0]
+        const id = r?.id
+        if (!id) {
+          // the digest of the session start is fetched before the session's first event creates the row: keep
+          // the numbers (no text) briefly and attribute them when the row appears. Only for a session that does
+          // not exist yet; an ended one takes nothing.
+          if (r?.on === true && r.exists === false) {
+            this.keepPendingInject(p, liveOwner(auth), header, { at: this.now(), via, items, tokens })
+          }
+          return
+        }
+        await this.append(tx, id, p, this.injectRow({ at: this.now(), via, items, tokens }), {
+          ended: false,
+          agentId: null,
+        })
+      })
+    } catch (err) {
+      this.deps.logger.warn({ err: loggableError(err) }, 'live inject failed')
+    }
+  }
+
+  /** The `inject` event row: how many items and tokens reached the agent, no text. */
+  private injectRow(i: PendingInject): EventRow {
+    return {
+      kind: 'inject',
+      ts: i.at,
+      agentId: null,
+      toolUseId: null,
+      promptId: null,
+      name: i.via,
+      target: null,
+      model: null,
+      modelSource: null,
+      durationMs: null,
+      outcome: null,
+      data: { via: i.via, items: i.items, tokens: i.tokens },
+    }
+  }
+
+  /** In-memory and bounded (keys, entries per key, age); lost on a restart, which only loses an attribution. */
+  private readonly pendingInjects = new Map<string, PendingInject[]>()
+
+  private pendingKey = (p: string, owner: string, session: string) => `${p}\u0000${owner}\u0000${session}`
+
+  private keepPendingInject(p: string, owner: string, session: string, i: PendingInject): void {
+    const now = this.now()
+    for (const [k, list] of this.pendingInjects) {
+      const fresh = list.filter((x) => now - x.at <= PENDING_INJECT_TTL_MS)
+      if (fresh.length === 0) this.pendingInjects.delete(k)
+      else if (fresh.length !== list.length) this.pendingInjects.set(k, fresh)
+    }
+    const key = this.pendingKey(p, owner, session)
+    const list = this.pendingInjects.get(key) ?? []
+    if (list.length >= PENDING_INJECT_PER_KEY) return
+    if (!this.pendingInjects.has(key) && this.pendingInjects.size >= PENDING_INJECT_KEYS) {
+      const oldest = this.pendingInjects.keys().next().value
+      if (oldest !== undefined) this.pendingInjects.delete(oldest)
+    }
+    this.pendingInjects.set(key, [...list, i])
+  }
+
+  private takePendingInjects(p: string, owner: string, session: string): PendingInject[] {
+    const key = this.pendingKey(p, owner, session)
+    const list = this.pendingInjects.get(key)
+    if (list === undefined) return []
+    this.pendingInjects.delete(key)
+    const now = this.now()
+    return list.filter((x) => now - x.at <= PENDING_INJECT_TTL_MS)
+  }
+
+  /**
+   * Match the session's reported Spoor calls to their `request_log` rows, read-only: nothing is written to that
+   * table. A call is matched to the one row of the same token and operation within `MATCH_WINDOW_MS` of its time
+   * that no other live event has claimed, and only when the row could belong to no other unmatched Spoor event of
+   * that token and operation (unique from both sides); with none or several candidates it stays unmatched (no
+   * guessing; a later attempt may find the row, or the claim of a sibling may remove the ambiguity). A match stores
+   * `matched_request_id` on the event and copies `hits` (handles of a `search`), at most `MATCH_HANDLES_MAX`
+   * handles and the log's outcome into its `data`; `stats.hits` / `stats.handles_used` count the handles of
+   * searches and gets. Tries the newest `MATCH_BATCH` unmatched events younger than `MATCH_RETRY_MS`; costs two
+   * statements when there is nothing to match. Called when an event is reported and, for the session's events read
+   * later, by `enrichSession` (which locks the session row first, as `report` does). Returns how many events were matched.
+   */
+  private async matchRequests(tx: Tx, sessionId: string, now: number): Promise<number> {
+    const pending = await tx.execute<{
+      id: string
+      ts: Date
+      name: string
+      project_id: string
+      token_id: string | null
+    }>(sql`
+      SELECT e.id::text, e.ts, e.name, s.project_id::text, s.token_id::text
+      FROM live_events e JOIN live_sessions s ON s.id = e.session_id
+      WHERE e.session_id = ${sessionId}::uuid AND e.kind = 'spoor' AND e.matched_request_id IS NULL
+        AND e.name IS NOT NULL AND e.ts > ${new Date(now - MATCH_RETRY_MS).toISOString()}::timestamptz
+      ORDER BY e.id DESC LIMIT ${MATCH_BATCH}::int`)
+    const todo = pending.rows.filter((r) => r.token_id !== null)
+    const first = todo[0]
+    if (!first) return 0
+    // two sessions matching at once must not claim one row twice (the unique index would refuse the second)
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtextextended(${`live-match:${first.project_id}`}::text, 0))`,
+    )
+    let matched = 0
+    // oldest first: the earlier call takes the earlier row when the later one only becomes unique after it
+    for (const e of [...todo].reverse()) {
+      const at = new Date(e.ts).getTime()
+      const cand = await tx.execute<{ id: string; handles: string[]; outcome: string }>(sql`
+        SELECT r.id::text, r.handles, r.outcome FROM request_log r
+        WHERE r.project_id = ${e.project_id}::uuid AND r.token_id = ${e.token_id}::uuid AND r.surface = 'mcp'
+          AND r.operation = ${`spoor_${e.name}`}::text
+          AND r.at BETWEEN ${new Date(at - MATCH_WINDOW_MS).toISOString()}::timestamptz
+            AND ${new Date(at + MATCH_WINDOW_MS).toISOString()}::timestamptz
+          AND NOT EXISTS (SELECT 1 FROM live_events c WHERE c.matched_request_id = r.id)
+          -- unique from the event's side too: no other unmatched Spoor event of this token and operation could own
+          -- the row (a sibling whose own log row is not written yet would swap hits and handles with this one)
+          AND (SELECT count(*) FROM live_events o JOIN live_sessions os ON os.id = o.session_id
+               WHERE o.kind = 'spoor' AND o.matched_request_id IS NULL AND o.name = ${e.name}::text
+                 AND os.project_id = ${e.project_id}::uuid AND os.token_id = ${e.token_id}::uuid
+                 AND o.ts BETWEEN r.at - make_interval(secs => ${MATCH_WINDOW_MS / 1000}::int)
+                   AND r.at + make_interval(secs => ${MATCH_WINDOW_MS / 1000}::int)) = 1
+        LIMIT 2`)
+      const hit = cand.rows[0]
+      if (cand.rows.length !== 1 || !hit) continue
+      const handles = hit.handles.slice(0, MATCH_HANDLES_MAX)
+      const count = hit.handles.length
+      const stat = e.name === 'search' ? 'hits' : e.name === 'get' ? 'handles_used' : null
+      await tx.execute(sql`
+        WITH ev AS (
+          UPDATE live_events SET matched_request_id = ${hit.id}::bigint,
+            data = data || jsonb_build_object('hits', ${count}::int, 'handles', ${JSON.stringify(handles)}::jsonb,
+              'outcome', ${hit.outcome}::text)
+          WHERE id = ${e.id}::bigint AND matched_request_id IS NULL RETURNING 1)
+        UPDATE live_sessions SET stats = stats || ${
+          stat === null
+            ? sql`'{}'::jsonb`
+            : sql`jsonb_build_object(${stat}::text, coalesce((stats->>${stat}::text)::int, 0) + ${count}::int)`
+        }
+        WHERE id = ${sessionId}::uuid AND EXISTS (SELECT 1 FROM ev)`)
+      matched++
+    }
+    return matched
+  }
+
+  /**
+   * Retry the read-only request-log match for a session's recent unmatched Spoor calls (the events were reported
+   * before the call's log row existed). For the endpoint that reads a session's events; bounded as `matchRequests`.
+   */
+  async enrichSession(sessionId: string): Promise<number> {
+    return this.deps.db.transaction(async (tx) => {
+      // one lock order with `report` (session row first, then the project's advisory lock in `matchRequests`):
+      // taking the advisory lock first here would deadlock with a report of the same session
+      const locked = await tx.execute(
+        sql`SELECT 1 FROM live_sessions WHERE id = ${sessionId}::uuid FOR UPDATE`,
+      )
+      if (locked.rows.length === 0) return 0
+      return this.matchRequests(tx, sessionId, this.now())
+    })
   }
 
   /** 403 `live_disabled` unless the project exists and has live sessions on. */
@@ -386,6 +1070,90 @@ export class LiveService {
     }
   }
 
+  /**
+   * `GET /api/v1/projects/:slug/live/:sessionId/events?after=<id>`: the session in full (every subagent, the whole
+   * counters, the coarse lanes) and up to `LIVE_EVENTS_PAGE` of its events with an id above `after`, in id order.
+   * 404 for an id that is no session of this project (or no uuid). A session whose events came from no 0.11 CLI
+   * answers an empty page and `timeline: false`. Unmatched Spoor calls of the last seconds are matched first
+   * (`enrichSession`), so a reader sees their hits and handles as soon as the request-log row exists.
+   */
+  async readEvents(
+    project: LiveProject,
+    sessionId: string,
+    after: number | null,
+  ): Promise<LiveEventsResponse> {
+    const now = this.now()
+    const base = { now: new Date(now).toISOString() }
+    if (!this.enabled(project)) {
+      return {
+        enabled: false,
+        ...base,
+        session: null,
+        timeline: false,
+        events: [],
+        next_after: after,
+        truncated: false,
+      }
+    }
+    const notFound = () => new ApiError('not_found', { message: 'No such live session.' })
+    if (!UUID_RE.test(sessionId)) throw notFound()
+    const db = this.deps.db
+    const find = async () => {
+      const [r] = await db
+        .select({ s: liveSessions, userName: users.name })
+        .from(liveSessions)
+        .leftJoin(users, eq(users.id, liveSessions.userId))
+        .where(and(eq(liveSessions.id, sessionId), eq(liveSessions.projectId, project.id)))
+      return r
+    }
+    if (!(await find())) throw notFound()
+    // best effort: a failed match must not fail the read
+    await this.enrichSession(sessionId).catch((err) =>
+      this.deps.logger.warn({ err: loggableError(err) }, 'live match failed'),
+    )
+    const found = await find()
+    if (!found) throw notFound()
+    const [marked] = await db
+      .execute<{ ok: boolean }>(sql`
+      SELECT EXISTS (
+        SELECT 1 FROM live_events
+        WHERE session_id = ${sessionId}::uuid
+          AND (tool_use_id IS NOT NULL OR prompt_id IS NOT NULL OR kind IN ('agent_start', 'tool_end', 'spoor'))
+      ) AS ok`)
+      .then((r) => r.rows)
+    const timeline = marked?.ok === true
+    const [rows, laneRows] = timeline
+      ? await Promise.all([
+          db
+            .select()
+            .from(liveEvents)
+            .where(and(eq(liveEvents.sessionId, sessionId), gt(liveEvents.id, after ?? 0)))
+            .orderBy(asc(liveEvents.id))
+            .limit(LIVE_EVENTS_PAGE + 1),
+          db
+            .select({ ts: liveEvents.ts, tasks: sql<unknown>`${liveEvents.data}->'background_tasks'` })
+            .from(liveEvents)
+            .where(
+              and(
+                eq(liveEvents.sessionId, sessionId),
+                isNotNull(sql`${liveEvents.data}->'background_tasks'`),
+              ),
+            )
+            .orderBy(asc(liveEvents.id)),
+        ])
+      : [[], []]
+    const page = rows.slice(0, LIVE_EVENTS_PAGE)
+    return {
+      enabled: true,
+      ...base,
+      session: sessionDetailJson(found.s, found.userName, now, laneRows),
+      timeline,
+      events: page.map(eventJson),
+      next_after: page.at(-1)?.id ?? after,
+      truncated: rows.length > LIVE_EVENTS_PAGE,
+    }
+  }
+
   /** The two numbers of the dashboard tile. */
   async counts(project: LiveProject): Promise<{ sessions: number; working: number }> {
     const r = await this.read(project)
@@ -454,6 +1222,7 @@ export class LiveService {
         skills_spoor: r.skill_reads,
         skills_other: 0,
         skill_names: [],
+        spoor_line: null,
         started_at: iso(new Date(r.first_at)),
         last_seen_at: iso(new Date(r.last_at)),
         ended_at: null,
@@ -478,6 +1247,8 @@ export function sessionJson(s: LiveRow, userName: string | null, now: number): L
       tool: a.tool ?? null,
       target: a.target ?? null,
       at: new Date(a.at).toISOString(),
+      model: a.model ?? null,
+      model_source: a.model ? (a.model_source ?? null) : null,
     }))
   const status: LiveStatus = liveStatus(
     {
@@ -508,8 +1279,123 @@ export function sessionJson(s: LiveRow, userName: string | null, now: number): L
     skills_spoor: s.skillsSpoor,
     skills_other: s.skillsOther,
     skill_names: s.skillNames ?? [],
+    spoor_line: spoorLine(s.stats),
     started_at: iso(s.startedAt),
     last_seen_at: iso(s.lastSeenAt),
     ended_at: s.endedAt ? iso(s.endedAt) : null,
+  }
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+const num = (n: unknown): number => (typeof n === 'number' && Number.isFinite(n) ? n : 0)
+
+/** The compact Spoor line of a card; null while the session counted no Spoor call, write or injection. */
+function spoorLine(stats: LiveStats | null | undefined): LiveSpoorLineJson | null {
+  const t = stats?.tokens_injected
+  const line = {
+    search: num(stats?.ops?.search),
+    get: num(stats?.ops?.get),
+    writes: num(stats?.writes),
+    tokens: num(t?.tool) + num(t?.digest) + num(t?.recall),
+  }
+  return line.search + line.get + line.writes + line.tokens === 0 ? null : line
+}
+
+/** Every counter present (a missing key is 0), plus the events stored now. */
+function statsJson(s: LiveRow): LiveStatsJson {
+  const st = s.stats ?? {}
+  const t = st.tokens_injected
+  return {
+    ops: Object.fromEntries(Object.entries(st.ops ?? {}).map(([k, v]) => [k, num(v)])),
+    errors: num(st.errors),
+    writes: num(st.writes),
+    tokens_injected: { tool: num(t?.tool), digest: num(t?.digest), recall: num(t?.recall) },
+    hits: num(st.hits),
+    handles_used: num(st.handles_used),
+    dropped: num(st.dropped),
+    refused: num(st.refused),
+    events: s.eventsN,
+  }
+}
+
+/**
+ * The coarse lanes: workflow runs and other background tasks as the `background_tasks` lists of `turn_end` and
+ * `agent_stop` events name them (type and name only), oldest list first. One lane per type and name.
+ */
+function lanesJson(rows: readonly { ts: Date; tasks: unknown }[]): LiveLaneJson[] {
+  const lanes = new Map<string, LiveLaneJson>()
+  for (const r of rows) {
+    if (!Array.isArray(r.tasks)) continue
+    const at = iso(new Date(r.ts))
+    for (const t of r.tasks as { type?: unknown; status?: unknown; name?: unknown }[]) {
+      if (typeof t?.type !== 'string') continue
+      const name = typeof t.name === 'string' ? t.name : null
+      const key = `${t.type}\u0000${name ?? ''}`
+      const status = typeof t.status === 'string' ? t.status : ''
+      const lane = lanes.get(key)
+      if (lane) {
+        lane.status = status
+        lane.last_at = at
+      } else {
+        lanes.set(key, {
+          kind: t.type === 'workflow' ? 'workflow' : 'background',
+          type: t.type,
+          name,
+          status,
+          first_at: at,
+          last_at: at,
+        })
+      }
+    }
+  }
+  return [...lanes.values()]
+}
+
+/** The detail of a session: the card's JSON with every subagent entry (stopped ones too), full counters, lanes. */
+export function sessionDetailJson(
+  s: LiveRow,
+  userName: string | null,
+  now: number,
+  laneRows: readonly { ts: Date; tasks: unknown }[],
+): LiveSessionDetailJson {
+  const { agents: _cardAgents, spoor_line: _line, ...card } = sessionJson(s, userName, now)
+  const agents: LiveAgentDetailJson[] = Object.entries(s.agents ?? {})
+    .filter(([, a]) => typeof a?.at === 'number')
+    .sort(([ia, a], [ib, b]) => (a.started_at ?? a.at) - (b.started_at ?? b.at) || (ia < ib ? -1 : 1))
+    .map(([id, a]) => ({
+      id,
+      type: a.type ?? null,
+      model: a.model ?? null,
+      model_source: a.model ? (a.model_source ?? null) : null,
+      parent: a.linked ? (a.parent ?? null) : null,
+      linked: a.linked ?? null,
+      started_at: a.started_at === undefined ? null : new Date(a.started_at).toISOString(),
+      stopped_at: a.stopped_at === undefined ? null : new Date(a.stopped_at).toISOString(),
+      at: new Date(a.at).toISOString(),
+      tool: a.tool ?? null,
+      target: a.target ?? null,
+      running:
+        a.stopped !== true && liveAgentFresh(a.at, now) && card.status !== 'ended' && card.status !== 'lost',
+    }))
+  return { ...card, agents, stats: statsJson(s), lanes: lanesJson(laneRows) }
+}
+
+/** A stored event as the API shows it. */
+function eventJson(e: typeof liveEvents.$inferSelect): LiveEventJson {
+  return {
+    id: e.id,
+    ts: iso(e.ts),
+    kind: e.kind,
+    agent_id: e.agentId,
+    parent_agent_id: e.parentAgentId,
+    tool_use_id: e.toolUseId,
+    name: e.name,
+    target: e.target,
+    model: e.model,
+    model_source: e.modelSource,
+    duration_ms: e.durationMs,
+    outcome: e.outcome,
+    data: e.data ?? {},
   }
 }

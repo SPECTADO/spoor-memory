@@ -69,9 +69,11 @@ describe('spoor init', () => {
     expect(Object.keys(settings.hooks)).toEqual([
       'SessionStart',
       'PostToolUse',
+      'PostToolUseFailure',
       'Stop',
       'UserPromptSubmit',
       'PreToolUse',
+      'SubagentStart',
       'SubagentStop',
       'Notification',
       'SessionEnd',

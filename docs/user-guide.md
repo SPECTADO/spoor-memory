@@ -66,6 +66,13 @@ or written, the search or digest query (first 200 characters), the outcome and t
 actor/token/agent text and dates. Rows older than 14 days are deleted. Editors and viewers cannot open it; they see only the last
 read and write on the dashboard and the daily counts in Status. Web UI edits are not in it: they are in the **Audit log**.
 
+Above the list, the request log page shows **Statistics** for the same 14 days (UTC days): how many requests there were, how many
+failed, which share of searches found at least one item ("Searches with a hit"; it counts MCP `spoor_search` calls that succeeded and returned a
+handle), the split between MCP tools and hooks or CLI calls, a bar chart of requests per day by operation (search, get, context and
+recall, writes and other) and one by outcome (ok or failed), and tables by operation and by outcome (`ok` or the error code, for
+example `not_found` or `forbidden_role`). The numbers come from the request log, which does not know which session a call belonged
+to; for one session open it from Live. Who may read the log may read the statistics.
+
 ### Live: what agents do right now
 
 The **Live** page of a project (every member may open it) shows the agent sessions running on the project at this moment
@@ -89,6 +96,37 @@ does, and three counters: turns, calls into Spoor memory, and skills used, split
 - The data comes from Claude Code hooks that `spoor init` installs. A repo set up before 0.9 shows its sessions with
   "activity not reported" until someone runs `spoor init` again and commits `.claude/settings.json`. Clients without
   hooks appear with what the server knows by itself: the client name, how many Spoor calls they made, and the last one.
+- The timeline of a session (its sub-agents, their models and the Spoor calls) needs the 0.11 hooks: re-run `spoor init`
+  after updating and commit `.claude/settings.json`. Until then the session shows its card only ("The timeline needs
+  spoor init (0.11)"), and the session start asks the agent to tell you to run `spoor init`. `spoor init` adds its own
+  hooks only: your other hooks stay as they are, and running it again changes nothing.
+- **Session details.** The "Session details" link of a card opens the timeline of that session. One lane per agent, the
+  main agent on top and sub-agents below it by start (a sub-agent started by another sub-agent is indented under it),
+  each labelled with its type and model. Bars are tool calls with a known duration; a thin tick is a call without one,
+  and a tick with a dot is an agent started in the background (Claude Code reports how long the launch took, not the
+  run, so no bar is drawn). A line from a lane to the one below shows which call started the sub-agent; it is drawn
+  only when Spoor can tell for sure (dashed: it was the only possible one). Otherwise the lane says **origin unknown**.
+  A lane says **model not reported** when Claude Code gave no model, and shows **≈ model** in grey when the sub-agent
+  is assumed to use its spawner's model (the session's model for the main agent). A running sub-agent shows its model from
+  its start when Claude Code has written it by then, otherwise from the model the call asked for, then from the call's result
+  and, when it ends, from its own transcript, the best one wins. Dashed vertical lines mark where you sent a prompt (the text is not stored),
+  and a hatched span is time the session waited for you. Workflow runs and other background tasks appear as dotted
+  lanes under the agents: Claude Code reports them only when a turn ends, so they show a status but no model and no
+  exact times.
+- **Spoor calls** are the symbols on the agent's lane: circle search, square get, diamond context, triangle up write,
+  triangle down injected text (the digest at session start or a recall). Solid means it worked, hollow with a cross
+  means it failed, hollow dashed means it was interrupted. Hover or focus a symbol (Tab) for its operation, duration,
+  number of hits and handles; "hits not matched to the request log" means Spoor could not tie that call to its own log
+  with certainty, so it is left out of the hit rate rather than guessed. Zoom with the buttons, + and -, or Ctrl plus
+  the wheel; drag or use the arrow keys to move, 0 fits the whole session.
+- **Statistics** under the timeline: calls by operation, errors, the search hit rate (searches that found something,
+  counted only over the searches matched to the log, with how many that was), handles fetched after a search (a
+  `spoor_get` of a handle an earlier search of the same session returned), writes by kind, injected tokens split into
+  digest, recall and tool results, the median and 95th percentile duration of the calls, and how many events the ring
+  dropped. A session keeps at most 2,000 events; past that the oldest tool events go first and the page says the history
+  is truncated (agents, Spoor calls and turns are kept). Only when even those no longer fit, the page says the history
+  is incomplete and that some Spoor calls, sub-agents or turns are missing. The page refreshes every five seconds while the session runs
+  and stops when it ends.
 - What leaves the developer's machine: the first 160 characters of a prompt, tool names with a short target, skill
   names, the model, the effort and the session title. Never full prompts, command lines, file contents or tool output.
   What has the shape of a secret (tokens, API keys, long base64 strings, the password in a URL) is masked first; a short
@@ -98,6 +136,13 @@ does, and three counters: turns, calls into Spoor memory, and skills used, split
   doing", `live.enabled`): the server then refuses the reports, deletes what
   it stored, and the reporters stop sending; the dashboard then shows no "Agents live now" number. Live sessions are not
   in the audit log, exports or backups.
+- **What the timeline stores.** For each session at most 2,000 events: tool names with a short target, the Spoor call
+  (operation, outcome, duration, size, and from Spoor's own request log the number of hits and the handles), turn
+  markers without the prompt text, sub-agent starts and stops with their type and model, the numbers (never the text) of
+  the digest and recall that reached the agent. Never prompts, descriptions or prompts of sub-agents, tool results,
+  search queries or command lines. The events go with the session and are not in backups, exports or logs. Every
+  teammate who works in the repository runs `spoor init` once after updating (and commits `.claude/settings.json` if it
+  changed) for the timeline of their own sessions; sessions of an older setup keep showing their card.
 - **Live sessions, all projects** (`/live`, the **Live sessions** link in the sidebar outside a project or **Live** on the
   project list) shows the
   running sessions of every project you can see, grouped by project; the project name leads to that project's own

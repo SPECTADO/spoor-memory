@@ -65,6 +65,7 @@ export const DUMP_EXCLUDED_TABLE_DATA = [
   'request_log',
   'resource_samples',
   'live_sessions',
+  'live_events',
   'embedding_model_health',
   'embedding_provider_status',
   'ollama_pulls',

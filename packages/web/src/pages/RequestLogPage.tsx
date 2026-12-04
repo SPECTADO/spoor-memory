@@ -8,6 +8,7 @@ import { type FormEvent, useState } from 'react'
 import { Link } from 'react-router'
 import { flattenPages, useProjectRequests } from '../api/hooks'
 import type { RequestFilters, RequestRowJson } from '../api/types'
+import { RequestStats } from '../components/RequestStats'
 import { RequireRole } from '../components/RequireRole'
 import { dateTime } from '../lib/format'
 import { itemPath, useProjectSlug } from '../lib/paths'
@@ -67,6 +68,8 @@ function RequestLog() {
         title="Request log"
         description={`Every agent read and write over MCP and the spoor CLI, kept ${REQUEST_LOG_KEEP_DAYS} days. Visible to project admins only.`}
       />
+      <RequestStats slug={slug} />
+      <h2 className="text-base font-semibold">Requests</h2>
       <FilterForm onApply={setApplied} />
       <div className="mt-4">
         {requests.isPending ? (

@@ -655,6 +655,7 @@ CREATE TABLE request_log (              -- agent requests, kept 14 days (ADR-001
 CREATE INDEX request_log_project_idx ON request_log (project_id, id DESC);  -- also the dashboard's activity and 14-day stats
 CREATE INDEX request_log_project_kind_idx ON request_log (project_id, kind, id DESC);
 CREATE INDEX request_log_at_idx ON request_log (at);  -- purge-ephemeral, /admin/usage
+CREATE INDEX request_log_project_at_idx ON request_log (project_id, at);  -- the project request statistics (0.11, migration 0016)
 ```
 ```sql
 CREATE TABLE resource_samples (         -- host resources for /admin/usage, kept 14 days (ADR-0033, migration 0009)
@@ -696,8 +697,8 @@ CREATE TABLE live_sessions (            -- what agent sessions report right now 
   detail        boolean NOT NULL DEFAULT false,  -- the full hook block reports, not only start and turn end
   tool_name     text,
   tool_target   text,
-  agents        jsonb NOT NULL DEFAULT '{}',     -- {<agent id>: {type, tool, target, at}}, or {at, stopped: true}
-                                                 -- after the subagent's stop; at most 16
+  agents        jsonb NOT NULL DEFAULT '{}',     -- {<agent id>: {type, tool, target, at, started_at?, stopped?, stopped_at?,
+                                                 -- parent?, linked?, model?, model_source?}}; at most 16, the newest by `at`
   turns         integer NOT NULL DEFAULT 0,
   spoor_calls   integer NOT NULL DEFAULT 0,
   skills_spoor  integer NOT NULL DEFAULT 0,
@@ -709,6 +710,8 @@ CREATE TABLE live_sessions (            -- what agent sessions report right now 
   last_seen_at  timestamptz NOT NULL DEFAULT now(),
   ended_at      timestamptz,
   ended_ts      bigint,                          -- client clock (ms) of the end: only a later start or prompt reopens
+  stats         jsonb NOT NULL DEFAULT '{}',     -- 0.11: {ops:{<op>:n}, errors, writes, hits, handles_used, tokens_injected:{tool,digest,recall}, dropped, refused}; a missing key is 0
+  events_n      integer NOT NULL DEFAULT 0,      -- 0.11: rows of this session in live_events (the ring's counter)
   CONSTRAINT live_sessions_owner_key UNIQUE (project_id, owner, session_key)
 );
 CREATE INDEX live_sessions_project_idx ON live_sessions (project_id, last_seen_at DESC);
@@ -729,6 +732,75 @@ being reopened just then is kept. Switching `live.enabled` off deletes the proje
 any row of a project that has the setting off. The table's data is left out of backups (`--exclude-table-data`) and is
 never part of a project export; a full restore therefore starts with no live sessions. Sessions of MCP clients without
 hooks are not stored here: their cards are derived from `request_log` at read time.
+
+**Event history (0.11, migration 0016).** Each event of the reporter is also appended to `live_events`, in the same
+transaction as the session statement (so under the same share lock on the project row):
+```sql
+CREATE TABLE live_events (              -- the history of one live session: a bounded ring, owned by the session row
+  id                 bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,   -- arrival order (async hooks: not event order)
+  session_id         uuid NOT NULL REFERENCES live_sessions(id) ON DELETE CASCADE,
+  project_id         uuid NOT NULL,       -- denormalised for the live.enabled delete; no FK, the session's cascade removes the rows
+  ts                 timestamptz NOT NULL, -- the event clock, capped at the server's; readers sort by it
+  kind               text NOT NULL CHECK (kind IN ('session_start','prompt','tool','tool_end','agent_start','agent_stop',
+                                                   'waiting','turn_end','spoor','inject','session_end')),
+  agent_id           text,                -- the emitter, null = the main agent (an Agent call's result: the caller, from agent.parent_id)
+  parent_agent_id    text,                -- agent_start only, set when the spawn is known (data.link); null alone is not "main"
+  tool_use_id        text,                -- Claude Code's id; pairs tool and tool_end, and an agent_start with its spawn
+  prompt_id          text,                -- the turn
+  name               text,                -- tool name; subagent type (agent_*); Spoor operation (spoor)
+  target             text,                -- the same filtered target as live_sessions.tool_target (at most 120)
+  model              text,                -- the model of the agent the row is about (the spawned one on an Agent result)
+  model_source       text CHECK (model_source IN ('requested','resolved','transcript','inherited','meta')),
+  duration_ms        integer,
+  outcome            text CHECK (outcome IN ('ok','error','interrupted')),
+  data               jsonb NOT NULL DEFAULT '{}',  -- spoor: {size}, once matched also {hits, handles, outcome};
+                                                   -- Agent call: {requested_model}; its result: {spawned_agent_id, background?};
+                                                   -- agent_start: {link, declared, parent}; inject: {via, items, tokens};
+                                                   -- turn_end, agent_stop: {background_tasks:[{type,status,name?}]}
+  matched_request_id bigint                -- the request_log row a spoor event was matched to (read-only; never written there)
+);
+CREATE INDEX live_events_session_idx ON live_events (session_id, id);
+CREATE INDEX live_events_project_idx ON live_events (project_id);
+CREATE UNIQUE INDEX live_events_matched_idx ON live_events (matched_request_id) WHERE matched_request_id IS NOT NULL;
+```
+- **No prompt text.** A `prompt` row is a turn marker (`prompt_id`); the excerpt stays on the session row for the card.
+  No tool output and no search query. The hits and handles of a Spoor call are not reported by the hook: they are
+  copied from its request-log row by the read-only match (Attribution, below).
+- **The ring.** `events_n` counts the rows, so no event runs a `COUNT(*)`. When it passes `LIVE_EVENTS_MAX` (2000) the
+  oldest `tool` and `tool_end` rows of the session (by `ts`) are deleted in the same transaction and `stats.dropped`
+  counts them. Rows of kind `agent_start`, `agent_stop`, `spoor`, `inject`, `prompt`, `turn_end`, `waiting` and
+  `session_*` are never dropped; if only those are left and the cap is full, the new event is refused (and counted in
+  `stats.refused`), so a session never holds more than 2000 rows.
+- **Subagent entries.** `agents` entries gain `started_at` (SubagentStart), `stopped_at` (a stopped entry keeps what it
+  had and is marked `stopped`, up to the cap of 16 by `at`), `parent` and `linked`, and `model` with `model_source`. A
+  model replaces the entry's only from an equal or better source (`transcript` > `resolved` = `meta` > `requested` >
+  `inherited`). `meta` is the model of the sub-agent's `meta.json` read at SubagentStart. `requested` is the alias of the
+  spawn call (kept in the call row's `data.requested_model`), applied when the spawn is linked. `inherited` is set when a
+  child is linked and no source named a model: the spawner's model, for the main agent the session's `model`; a better
+  source replaces it later. An `agent_start` that carries a `tool_use_id` is marked `data.declared` (and `data.parent`
+  with the spawner's id) and is linked exactly to the `Agent` call with that id, never by the unique rule.
+- **Spawn matching.** A child (`agent_start`) is linked to the `Agent` call that spawned it only when that is certain,
+  from whichever event arrives last (the report hooks are async): *exact* when the call's result (`tool_end` with
+  `spawned_agent_id`, same `tool_use_id`) names the agent, and an exact link also corrects a unique one; *unique* when,
+  in the same `prompt_id`, exactly one spawn and one start of that type (`subagent_type`, or `general-purpose` when the
+  call named none) are still unlinked. Anything else is left "origin unknown": `parent_agent_id` stays null, `data.link`
+  and the entry's `linked` are absent. Background and workflow tasks are not agents with a start: they are only the
+  coarse `background_tasks` list on a `turn_end` or `agent_stop` row.
+- **Stats.** `live_sessions.stats` is updated in the statement that appends the event: `ops.<op>` per Spoor operation,
+  `errors` (failed Spoor calls; a failed `Agent` call is not counted), `writes` (successful Spoor calls other than `context`, `get`, `search`), `tokens_injected`
+  by source (`tool`: the hook's size estimates of Spoor results; `digest` and `recall`: `chars / 4` of what the hook's
+  own REST calls injected, from the `Spoor-Session` header), `hits` and `handles_used` (handles of the `search` and
+  `get` calls matched to the request log, below), `dropped` (tool events the ring deleted) and `refused` (protected events it could not store).
+  The sums are computed as bigint (one Spoor result may count up to `LIVE_SPOOR_SIZE_MAX` tokens).
+- **Attribution.** `live_events.matched_request_id` is the `request_log.id` a `spoor` event was matched to: read-only,
+  only when exactly one unclaimed row of the same token and operation lies within 5 s; unique among live events
+  (`live_events_matched_idx`, partial). The matched row's handle count, first 10 handles and outcome are copied into the
+  event's `data` (`hits`, `handles`, `outcome`). An `inject` event has `name` `digest` or `recall` and `data`
+  `{via, items, tokens}`. Nothing is written to `request_log`.
+- **Retention** is the session's: the rows go with the session (the prune, the project's deletion, and the
+  `live.enabled` switch, which deletes the sessions and so the events). The table is in `DUMP_EXCLUDED_TABLE_DATA` (its
+  data is not in a backup, so a project restore and a full restore start without it), is never in an export or a
+  transfer, and nothing about it is written to `request_log` or the audit log.
 ```sql
 CREATE TABLE embedding_model_health (   -- health per model tag (ADR-0075, migration 0014); ephemeral, not append-only
   tag                  text PRIMARY KEY,

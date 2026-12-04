@@ -15,6 +15,7 @@ import * as P from './pages'
 export const projectRoutes: RouteObject[] = [
   { index: true, lazy: page(() => import('./pages/DashboardPage'), 'DashboardPage') },
   { path: 'live', lazy: page(() => import('./pages/LivePage'), 'LivePage') },
+  { path: 'live/:sessionId', lazy: page(() => import('./pages/LiveSessionPage'), 'LiveSessionPage') },
   { path: 'memories', lazy: page(() => import('./pages/SpaceListPage'), 'SpaceListPage') },
   { path: 'decisions', lazy: page(() => import('./pages/SpaceListPage'), 'SpaceListPage') },
   { path: 'docs', lazy: page(() => import('./pages/SpaceListPage'), 'SpaceListPage') },

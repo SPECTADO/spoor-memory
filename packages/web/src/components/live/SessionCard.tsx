@@ -2,12 +2,18 @@
  * One live agent session as the Live pages show it (`/projects/:slug/live` and `/live`, web-ui.md §8): status,
  * who runs it, model and effort, what it does now, its subagents and counters. `useServerNow` gives the clock the
  * times are measured against: `now` of the server's answer, moved forward by the time passed here since.
+ *
+ * 0.11: a card whose session reported through the 0.11 hooks (it has a Spoor line, or a subagent with a model) also
+ * shows each running subagent's `type · model` and the compact Spoor line, and links to the session's detail page
+ * (given the project `slug`). A session of an older `spoor init` keeps the card as it was.
  */
 import { isLiveStatus } from '@spoor/shared'
 import { useId } from 'react'
+import { Link } from 'react-router'
 import { LIVE_REFRESH_MS } from '../../api/hooks'
-import type { LiveAgentJson, LiveSessionJson, LiveStatus } from '../../api/types'
+import type { LiveAgentJson, LiveSessionJson, LiveSpoorLineJson, LiveStatus } from '../../api/types'
 import { duration, fromNow } from '../../lib/format'
+import { projectPath } from '../../lib/paths'
 import { useNow } from '../../lib/useNow'
 import { Badge, type BadgeTone, cx } from '../../ui'
 
@@ -33,12 +39,24 @@ function who(s: LiveSessionJson): { name: string; via: string } {
 }
 
 /** `level` is the card heading's level: 3 under a page's h2, 4 under a group's h3 (the `/projects` live section). */
-export function SessionCard({ s, now, level = 3 }: { s: LiveSessionJson; now: number; level?: 3 | 4 }) {
+export function SessionCard({
+  s,
+  now,
+  level = 3,
+  slug,
+}: {
+  s: LiveSessionJson
+  now: number
+  level?: 3 | 4
+  /** The project the session belongs to: with it a hooks card links to the session's detail page. */
+  slug?: string
+}) {
   const Heading = level === 4 ? 'h4' : 'h3'
   const st = STATUS[s.status]
   const finished = !isLiveStatus(s.status)
   const { name, via } = who(s)
   const headingId = useId()
+  const timeline = hasTimeline(s)
   return (
     <li
       aria-labelledby={headingId}
@@ -82,11 +100,20 @@ export function SessionCard({ s, now, level = 3 }: { s: LiveSessionJson; now: nu
       {s.agents.length > 0 && !finished && (
         <ul aria-label="Subagents" className="mt-2 space-y-1 border-l-2 border-border pl-3 text-sm">
           {s.agents.map((a) => (
-            <AgentRow key={a.id} a={a} now={now} />
+            <AgentRow key={a.id} a={a} now={now} timeline={timeline} sessionModel={s.model} />
           ))}
         </ul>
       )}
       <Counters s={s} />
+      {timeline && s.spoor_line && <SpoorLine line={s.spoor_line} />}
+      {slug !== undefined && s.kind === 'hooks' && (
+        <p className="mt-2 text-sm">
+          <Link className="text-accent underline" to={projectPath(slug, `live/${encodeURIComponent(s.id)}`)}>
+            Session details
+            <span className="sr-only"> of {who(s).name}</span>
+          </Link>
+        </p>
+      )}
       <p className="mt-2 text-xs text-muted">
         {finished ? (
           <>
@@ -177,10 +204,51 @@ function Activity({ s, now }: { s: LiveSessionJson; now: number }) {
   )
 }
 
-function AgentRow({ a, now }: { a: LiveAgentJson; now: number }) {
+/** Whether the session reported through the 0.11 hooks: a Spoor line, or a subagent whose model is known. */
+export function hasTimeline(s: LiveSessionJson): boolean {
+  return s.kind === 'hooks' && (s.spoor_line !== null || s.agents.some((a) => a.model !== null))
+}
+
+/** `type · model` of a subagent: the model as reported; an inherited one muted with `≈`; "model not reported". */
+function AgentModel({ a, sessionModel }: { a: LiveAgentJson; sessionModel: string | null }) {
+  const model = a.model ?? (a.model_source === 'inherited' ? sessionModel : null)
+  if (model === null) return <span className="text-muted">model not reported</span>
+  if (a.model_source === 'inherited') {
+    return (
+      <span className="text-muted" title={`${model}: not reported by the subagent, the model of the session`}>
+        <span aria-hidden="true">≈ </span>
+        {model}
+        <span className="sr-only"> (inherited from the session, approximate)</span>
+      </span>
+    )
+  }
+  return (
+    <span className="inline-block max-w-full truncate align-bottom" title={model}>
+      {model}
+    </span>
+  )
+}
+
+function AgentRow({
+  a,
+  now,
+  timeline,
+  sessionModel,
+}: {
+  a: LiveAgentJson
+  now: number
+  timeline: boolean
+  sessionModel: string | null
+}) {
   return (
     <li className="break-words">
       <span className="font-medium">{a.type ?? 'subagent'}</span>
+      {timeline && (
+        <>
+          {' · '}
+          <AgentModel a={a} sessionModel={sessionModel} />
+        </>
+      )}
       {a.tool ? (
         <>
           {': '}
@@ -194,6 +262,25 @@ function AgentRow({ a, now }: { a: LiveAgentJson; now: number }) {
         <Ago at={a.at} now={now} />
       </span>
     </li>
+  )
+}
+
+/** 3100 → "3.1k", 850 → "850". */
+export function compactTokens(n: number): string {
+  return n < 1000 ? String(n) : `${(Math.round(n / 100) / 10).toString()}k`
+}
+
+/** "search 4 · get 7 · writes 2 · ~3.1k tok injected" */
+export function spoorLineText(l: LiveSpoorLineJson): string {
+  return `search ${l.search} · get ${l.get} · writes ${l.writes} · ~${compactTokens(l.tokens)} tok injected`
+}
+
+function SpoorLine({ line }: { line: LiveSpoorLineJson }) {
+  return (
+    <p className="mt-2 text-sm tabular-nums">
+      <span className="sr-only">Spoor: </span>
+      {spoorLineText(line)}
+    </p>
   )
 }
 

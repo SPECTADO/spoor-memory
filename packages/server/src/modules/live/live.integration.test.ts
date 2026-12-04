@@ -3,6 +3,7 @@
 import {
   type DashboardResponse,
   LIVE_AGENTS_MAX,
+  LIVE_EVENTS_MAX,
   LIVE_OWNER_MAX,
   LIVE_QUIET_S,
   LIVE_TIMEOUT_S,
@@ -21,7 +22,7 @@ import {
   DEFAULT_PASSWORD,
 } from '../../../test/factories.js'
 import { json, loginAs, TEST_ORIGIN, testApp } from '../../../test/http.js'
-import { liveSessions, requestLog } from '../../db/schema.js'
+import { liveEvents, liveSessions, requestLog } from '../../db/schema.js'
 import { DUMP_ARGS } from '../backup/index.js'
 import { runPurgeEphemeral } from '../jobs/index.js'
 import type { JobContext } from '../jobs/types.js'
@@ -115,6 +116,13 @@ const row = async (key = 's1') => {
   if (!r) throw new Error(`no live session ${key}`)
   return r
 }
+
+async function events(key = 's1') {
+  const r = await row(key)
+  return db().select().from(liveEvents).where(eq(liveEvents.sessionId, r.id)).orderBy(liveEvents.id)
+}
+const eventCount = async () =>
+  Number((await db().execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM live_events`)).rows[0]?.n)
 
 async function read(user: { email: string } = s.viewer) {
   const res = await (await s.login(user)).get(LIVE)
@@ -359,13 +367,20 @@ describe('reporting', () => {
           target: null,
           at: s.clock.now - 6000,
         },
-        b2: { type: null, tool: 'Read', target: 'src/a.ts', at: s.clock.now - 5000 },
+        b2: { tool: 'Read', target: 'src/a.ts', at: s.clock.now - 5000 },
       },
     })
     await send([ev('agent_stop', -4000, { agent }), ev('turn_end', -3000)])
     const r = await row()
-    // the stopped subagent leaves only the marker of its stop
-    expect(r.agents[agent.id]).toEqual({ at: s.clock.now - 4000, stopped: true })
+    // the stopped subagent keeps what it had, marked as stopped
+    expect(r.agents[agent.id]).toEqual({
+      type: 'general-purpose',
+      tool: 'mcp__spoor__spoor_search',
+      target: null,
+      at: s.clock.now - 4000,
+      stopped: true,
+      stopped_at: s.clock.now - 4000,
+    })
     expect(Object.keys(r.agents).sort()).toEqual([agent.id, 'b2'].sort())
     // the main session waits, a subagent still runs in the background: the session works
     const live = await read()
@@ -394,7 +409,16 @@ describe('reporting', () => {
       ev('tool', -7000, { agent: a1, tool: { name: 'Grep' } }),
       ev('tool', -6000, { agent: a1, tool: { name: 'Glob' } }),
     ])
-    expect((await row()).agents).toEqual({ a1: { at: s.clock.now - 6000, stopped: true } })
+    expect((await row()).agents).toEqual({
+      a1: {
+        type: 'Explore',
+        tool: 'Read',
+        target: null,
+        at: s.clock.now - 6000,
+        stopped: true,
+        stopped_at: s.clock.now - 6000,
+      },
+    })
     expect(await shown()).toEqual(['idle', []])
     // the late calls are still counted
     await send([ev('tool', -7000, { agent: a1, tool: { name: 'mcp__spoor__spoor_search' } })])
@@ -463,6 +487,20 @@ describe('reporting', () => {
 })
 
 describe('the endpoint is never in the way', () => {
+  it('validates a v:2 event, stores it, and refuses an unknown key', async () => {
+    const v2 = (event: string, over: Ev = {}) => ({ ...ev(event, 0, { session_id: 'v2s', ...over }), v: 2 })
+    for (const e of [
+      v2('tool_end', { tool_use_id: 'toolu_1', outcome: 'ok', duration_ms: 5 }),
+      v2('agent_start', { agent: { id: 'a1', model: 'm', model_source: 'inherited' } }),
+      v2('prompt', { prompt: 'hi', prompt_id: 'p1' }),
+    ]) {
+      expect((await post(e)).status).toBe(204)
+    }
+    expect((await post(v2('tool_end', { extra: 1 }))).status).toBe(400)
+    expect(await rows('v2s')).toHaveLength(1)
+    expect(await events('v2s')).toHaveLength(3)
+  })
+
   it('answers 400 for anything but one well-formed event, and stores every line cleaned', async () => {
     for (const bad of [
       { ...ev('tool'), extra: 1 },
@@ -698,6 +736,7 @@ describe('reading', () => {
         skills_spoor: 1,
         skills_other: 0,
         skill_names: ['spoor:deploy'],
+        spoor_line: null,
         started_at: r.startedAt.toISOString(),
         last_seen_at: r.lastSeenAt.toISOString(),
         ended_at: null,
@@ -1016,5 +1055,556 @@ describe('retention', () => {
       .where(and(eq(liveSessions.projectId, s.acme.id)))
     expect(r?.n).toBe(1)
     expect(DUMP_ARGS).toContain('--exclude-table-data=public.live_sessions')
+    expect(DUMP_ARGS).toContain('--exclude-table-data=public.live_events')
+  })
+})
+
+// ---- 0.11 the event history ---------------------------------------------------------------------
+
+/** A wire `v:2` event. */
+const v2 = (event: string, at = 0, over: Ev = {}): Ev => ({ ...ev(event, at, over), v: 2 })
+const A1 = { id: 'agent-1', type: 'Explore' }
+const A2 = { id: 'agent-2', type: 'Explore' }
+const spawn = (at: number, id: string, over: Ev = {}) =>
+  v2('tool', at, {
+    tool: { name: 'Agent', target: 'Explore' },
+    tool_use_id: id,
+    prompt_id: 'p1',
+    ...over,
+  })
+const start = (at: number, agent: { id: string; type: string }, over: Ev = {}) =>
+  v2('agent_start', at, { agent, prompt_id: 'p1', ...over })
+const result = (at: number, id: string, spawned: string, over: Ev = {}) =>
+  v2('tool_end', at, {
+    tool: { name: 'Agent' },
+    tool_use_id: id,
+    spawned_agent_id: spawned,
+    agent: { id: spawned, model: 'claude-sonnet-5-5', model_source: 'resolved' },
+    duration_ms: 1200,
+    outcome: 'ok',
+    ...over,
+  })
+/** Where each subagent stands: parent (undefined = origin unknown) and how it was linked. */
+async function links(key = 's1') {
+  const out: Record<string, unknown> = {}
+  for (const e of await events(key)) {
+    if (e.kind === 'agent_start' && e.agentId) {
+      out[e.agentId] = e.data.link
+        ? { parent: e.parentAgentId, link: e.data.link, use: e.toolUseId }
+        : 'unknown'
+    }
+  }
+  return out
+}
+
+describe('the event history', () => {
+  it('stores v:1 events as before, with a turn marker for a prompt and no text', async () => {
+    await send([
+      ev('session_start', -5000),
+      ev('prompt', -4000, { prompt: 'secret plan', skills: [{ name: 'x', by: 'user' }] }),
+      ev('tool', -3000, { tool: { name: 'Bash', target: 'Run tests' } }),
+      ev('waiting', -2000),
+      ev('turn_end', -1000),
+    ])
+    const list = await events()
+    expect(list.map((e) => [e.kind, e.name, e.target])).toEqual([
+      ['session_start', null, null],
+      ['prompt', null, null],
+      ['tool', 'Bash', 'Run tests'],
+      ['waiting', null, null],
+      ['turn_end', null, null],
+    ])
+    expect(JSON.stringify(list)).not.toContain('secret plan')
+    expect(list[2]?.ts.getTime()).toBe(s.clock.now - 3000)
+    expect(list.every((e) => e.projectId === s.acme.id && e.agentId === null)).toBe(true)
+    expect((await row()).eventsN).toBe(5)
+  })
+
+  it('stores what a v:2 event adds: ids, duration, outcome, model, background tasks', async () => {
+    await send([
+      v2('prompt', -3000, { prompt_id: 'p1' }),
+      v2('tool_end', -2000, {
+        tool: { name: 'Agent' },
+        tool_use_id: 'toolu_1',
+        duration_ms: 42,
+        outcome: 'interrupted',
+      }),
+      v2('turn_end', -1000, {
+        background_tasks: [{ type: 'local_workflow', status: 'running', name: 'review' }],
+      }),
+    ])
+    const [p, t, e] = await events()
+    expect(p).toMatchObject({ kind: 'prompt', promptId: 'p1' })
+    expect(t).toMatchObject({
+      kind: 'tool_end',
+      name: 'Agent',
+      toolUseId: 'toolu_1',
+      durationMs: 42,
+      outcome: 'interrupted',
+    })
+    expect(e?.data).toEqual({
+      background_tasks: [{ type: 'local_workflow', status: 'running', name: 'review' }],
+    })
+  })
+
+  it('marks the tool_end of a background launch, without a duration', async () => {
+    await send([
+      v2('tool_end', -2000, {
+        tool: { name: 'Agent' },
+        tool_use_id: 'toolu_1',
+        background: true,
+        outcome: 'ok',
+      }),
+    ])
+    const [t] = await events()
+    expect(t).toMatchObject({ kind: 'tool_end', durationMs: null, data: { background: true } })
+  })
+
+  it('a Spoor call is one event that counts in the stats; reads, writes, errors and tokens', async () => {
+    const call = (at: number, op: string, over: Ev = {}) =>
+      v2('tool_end', at, {
+        tool: { name: `mcp__spoor__spoor_${op}` },
+        spoor: { op, outcome: 'ok', duration_ms: 30, size: 100 },
+        ...over,
+      })
+    await send([
+      ev('tool', -9000, { tool: { name: 'mcp__spoor__spoor_search' } }),
+      call(-8900, 'search'),
+      call(-8000, 'search'),
+      call(-7000, 'get', { spoor: { op: 'get', outcome: 'error' } }),
+      call(-6000, 'remember', { spoor: { op: 'remember', outcome: 'ok', size: 20 } }),
+      call(-5000, 'decide', { spoor: { op: 'decide', outcome: 'error' } }),
+    ])
+    const r = await row()
+    expect(r.spoorCalls).toBe(1)
+    expect(r.stats).toEqual({
+      ops: { search: 2, get: 1, remember: 1, decide: 1 },
+      errors: 2,
+      writes: 1,
+      tokens_injected: { tool: 220 },
+    })
+    const kinds = (await events()).map((e) => e.kind)
+    expect(kinds).toEqual(['tool', 'spoor', 'spoor', 'spoor', 'spoor', 'spoor'])
+    expect((await events()).at(1)).toMatchObject({
+      name: 'search',
+      outcome: 'ok',
+      durationMs: 30,
+      data: { size: 100 },
+    })
+    expect(r.eventsN).toBe(6)
+  })
+
+  it('a subagent entry gets its start and stop time, its type and a model by the best source', async () => {
+    await send([
+      v2('prompt', -9000, { prompt_id: 'p1' }),
+      start(-8000, A1),
+      ev('tool', -7000, { agent: A1, tool: { name: 'Read', target: 'a.ts' } }),
+      v2('tool', -6500, {
+        agent: { ...A1, model: 'sonnet', model_source: 'requested' },
+        tool: { name: 'Grep' },
+      }),
+      v2('tool', -6400, {
+        agent: { ...A1, model: 'claude-x', model_source: 'transcript' },
+        tool: { name: 'Grep' },
+      }),
+      // a worse source does not replace a better one
+      v2('tool', -6300, {
+        agent: { ...A1, model: 'inherited-model', model_source: 'inherited' },
+        tool: { name: 'Grep' },
+      }),
+      v2('agent_stop', -2000, { agent: A1 }),
+    ])
+    expect((await row()).agents[A1.id]).toEqual({
+      type: 'Explore',
+      tool: 'Grep',
+      target: null,
+      at: s.clock.now - 2000,
+      started_at: s.clock.now - 8000,
+      stopped: true,
+      stopped_at: s.clock.now - 2000,
+      model: 'claude-x',
+      model_source: 'transcript',
+    })
+  })
+
+  it('a start that arrives after the first tool of its agent still dates the entry', async () => {
+    await send([ev('tool', -7000, { agent: A1, tool: { name: 'Read' } }), start(-8000, A1)])
+    expect((await row()).agents[A1.id]).toMatchObject({
+      started_at: s.clock.now - 8000,
+      at: s.clock.now - 7000,
+      tool: 'Read',
+    })
+  })
+
+  it('keeps stopped agents up to the cap, the newest by their last activity', async () => {
+    const ids = Array.from({ length: LIVE_AGENTS_MAX + 4 }, (_, i) => `ag${i}`)
+    await send([
+      v2('prompt', -90_000, {}),
+      ...ids.map((id, i) => start(-80_000 + i * 100, { id, type: 'T' })),
+      ...ids.slice(8, 12).map((id, i) => v2('agent_stop', -50_000 + i, { agent: { id, type: 'T' } })),
+    ])
+    const agents = (await row()).agents
+    expect(Object.keys(agents)).toHaveLength(LIVE_AGENTS_MAX)
+    // the four oldest starts went; the stopped ones stopped later than the others started, and are kept
+    expect(agents).not.toHaveProperty('ag0')
+    expect(agents).not.toHaveProperty('ag3')
+    expect(agents.ag8).toMatchObject({ stopped: true, type: 'T', started_at: s.clock.now - 80_000 + 800 })
+  })
+
+  it('is not written to the request log', async () => {
+    const before = (await db().select().from(requestLog)).length
+    await send([v2('prompt', 0, { prompt_id: 'p1' }), start(1, A1)])
+    expect((await db().select().from(requestLog)).length).toBe(before)
+  })
+})
+
+describe('the ring', () => {
+  /** A session with `n` rows of `kind` already in its history (older than the events the test sends). */
+  async function fill(n: number, kind: string, name: string) {
+    await send([ev('session_start', -60_000)])
+    const r = await row()
+    await db().execute(sql`
+      INSERT INTO live_events (session_id, project_id, ts, kind, name)
+      SELECT ${r.id}::uuid, ${r.projectId}::uuid, now() - interval '1 hour' + g * interval '1 second', ${kind}, ${name}
+      FROM generate_series(1, ${n}::int) AS g`)
+    await db().execute(sql`UPDATE live_sessions SET events_n = events_n + ${n}::int WHERE id = ${r.id}`)
+    return r
+  }
+
+  it('past the cap drops the oldest tool events first and counts them', async () => {
+    const r = await fill(LIVE_EVENTS_MAX - 1, 'tool', 'Old')
+    // protected rows older than every tool row survive any trimming
+    await db().execute(sql`
+      INSERT INTO live_events (session_id, project_id, ts, kind, name)
+      VALUES (${r.id}::uuid, ${r.projectId}::uuid, now() - interval '3 hours', 'agent_start', 'Explore'),
+             (${r.id}::uuid, ${r.projectId}::uuid, now() - interval '3 hours', 'spoor', 'search')`)
+    await db().execute(sql`UPDATE live_sessions SET events_n = events_n + 2 WHERE id = ${r.id}`)
+    await send([
+      ev('tool', -3000, { tool: { name: 'New1' } }),
+      v2('tool_end', -2000, { tool: { name: 'New2' }, spoor: { op: 'get', outcome: 'ok' } }),
+      ev('tool', -1000, { tool: { name: 'New3' } }),
+    ])
+    const list = await events()
+    expect(list).toHaveLength(LIVE_EVENTS_MAX)
+    const after = await row()
+    expect(after.eventsN).toBe(LIVE_EVENTS_MAX)
+    // 1 (session_start) + (cap - 1) + 2 + 3 new, minus the cap
+    expect(after.stats.dropped).toBe(1 + (LIVE_EVENTS_MAX - 1) + 2 + 3 - LIVE_EVENTS_MAX)
+    expect(list.filter((e) => e.name === 'New1' || e.name === 'New3')).toHaveLength(2)
+    expect(list.some((e) => e.kind === 'agent_start')).toBe(true)
+    expect(list.some((e) => e.kind === 'spoor' && e.name === 'search')).toBe(true)
+    expect(list.some((e) => e.kind === 'spoor' && e.name === 'get')).toBe(true)
+    expect(list.some((e) => e.kind === 'session_start')).toBe(true)
+    // the oldest tool rows went
+    expect(list.filter((e) => e.name === 'Old').length).toBe(LIVE_EVENTS_MAX - 6)
+    expect(await eventCount()).toBe(LIVE_EVENTS_MAX)
+  })
+
+  it('never drops a protected kind: when only those are left, the new event is refused', async () => {
+    const r = await fill(LIVE_EVENTS_MAX - 1, 'spoor', 'search')
+    await send([v2('prompt', -2000, {}), v2('prompt', -1000, {})])
+    expect((await row()).eventsN).toBe(LIVE_EVENTS_MAX)
+    expect(await eventCount()).toBe(LIVE_EVENTS_MAX)
+    expect((await row()).stats.refused).toBe(2)
+    expect((await row()).stats.dropped ?? 0).toBe(0)
+    // the session itself still works
+    expect((await row()).state).toBe('working')
+    expect(r.id).toBe((await row()).id)
+  })
+
+  it('counts events in events_n without a count per event', async () => {
+    await send([ev('prompt', -3000), ev('tool', -2000, { tool: { name: 'Bash' } }), ev('turn_end', -1000)])
+    expect((await row()).eventsN).toBe(3)
+    expect(await eventCount()).toBe(3)
+  })
+})
+
+describe('spawn matching', () => {
+  it('links a child to its spawn when exactly one unmatched spawn of the type exists, spawn first', async () => {
+    await send([spawn(-3000, 'toolu_a'), start(-2000, A1)])
+    expect(await links()).toEqual({ [A1.id]: { parent: null, link: 'unique', use: 'toolu_a' } })
+    expect((await row()).agents[A1.id]).toMatchObject({ parent: null, linked: 'unique' })
+  })
+
+  it('links it also when the start arrives first (the hooks are async): late linking', async () => {
+    await send([start(-3000, A1)])
+    expect(await links()).toEqual({ [A1.id]: 'unknown' })
+    await send([spawn(-2000, 'toolu_a')])
+    expect(await links()).toEqual({ [A1.id]: { parent: null, link: 'unique', use: 'toolu_a' } })
+    expect((await row()).agents[A1.id]).toMatchObject({ parent: null, linked: 'unique' })
+  })
+
+  it('an agent spawned by a subagent has that subagent as parent', async () => {
+    await send([
+      spawn(-4000, 'toolu_a'),
+      start(-3500, A1),
+      spawn(-3000, 'toolu_b', { agent: A1 }),
+      start(-2500, { id: 'agent-3', type: 'Explore' }),
+    ])
+    // two children of one type in the turn, but the first is linked: the second is the only one left
+    expect(await links()).toEqual({
+      [A1.id]: { parent: null, link: 'unique', use: 'toolu_a' },
+      'agent-3': { parent: A1.id, link: 'unique', use: 'toolu_b' },
+    })
+  })
+
+  it('two unmatched spawns of one type: no guess, origin unknown, in both arrival orders', async () => {
+    await send([spawn(-5000, 'toolu_a'), spawn(-4900, 'toolu_b'), start(-4000, A1), start(-3900, A2)])
+    expect(await links()).toEqual({ [A1.id]: 'unknown', [A2.id]: 'unknown' })
+    await send([
+      v2('prompt', -3000, { prompt_id: 'p2' }),
+      start(-2900, { id: 'agent-3', type: 'Explore' }, { prompt_id: 'p2' }),
+      start(-2800, { id: 'agent-4', type: 'Explore' }, { prompt_id: 'p2' }),
+      spawn(-2700, 'toolu_c', { prompt_id: 'p2' }),
+      spawn(-2600, 'toolu_d', { prompt_id: 'p2' }),
+    ])
+    const l = await links()
+    expect(l['agent-3']).toBe('unknown')
+    expect(l['agent-4']).toBe('unknown')
+  })
+
+  it('one spawn but two children (or the reverse) is ambiguous too', async () => {
+    await send([spawn(-5000, 'toolu_a'), start(-4000, A1), start(-3900, A2)])
+    // the first start found a unique spawn and one child; the second makes the spawn taken, so it stays unknown
+    const l = await links()
+    expect(l[A1.id]).toMatchObject({ link: 'unique' })
+    expect(l[A2.id]).toBe('unknown')
+  })
+
+  it('a spawn and a start of different turns, or of different types, are not linked', async () => {
+    await send([
+      spawn(-5000, 'toolu_a', { prompt_id: 'p1' }),
+      start(-4000, A1, { prompt_id: 'p2' }),
+      start(-3900, { id: 'agent-9', type: 'Plan' }, { prompt_id: 'p1' }),
+      start(-3800, { id: 'agent-10', type: 'workflow-subagent' }, { prompt_id: 'p1' }),
+    ])
+    expect(await links()).toEqual({ [A1.id]: 'unknown', 'agent-9': 'unknown', 'agent-10': 'unknown' })
+  })
+
+  it('a start without a prompt_id is never linked by type', async () => {
+    await send([spawn(-3000, 'toolu_a'), v2('agent_start', -2000, { agent: A1 })])
+    expect(await links()).toEqual({ [A1.id]: 'unknown' })
+  })
+
+  it('a call without subagent_type is general-purpose, as SubagentStart reports it', async () => {
+    await send([
+      spawn(-3000, 'toolu_a', { tool: { name: 'Agent' } }),
+      start(-2000, { id: 'agent-g', type: 'general-purpose' }),
+    ])
+    expect(await links()).toEqual({ 'agent-g': { parent: null, link: 'unique', use: 'toolu_a' } })
+  })
+
+  it('the call result names its agent: exact, also between parallel spawns, in any arrival order', async () => {
+    await send([spawn(-5000, 'toolu_a'), spawn(-4900, 'toolu_b'), start(-4000, A1), start(-3900, A2)])
+    expect(await links()).toEqual({ [A1.id]: 'unknown', [A2.id]: 'unknown' })
+    // the result arrives after both starts (a foreground agent) ...
+    await send([result(-3000, 'toolu_b', A2.id)])
+    expect(await links()).toEqual({
+      [A1.id]: { parent: null, link: 'unique', use: 'toolu_a' },
+      [A2.id]: { parent: null, link: 'exact', use: 'toolu_b' },
+    })
+    // ... and the model of the result reaches the entry
+    expect((await row()).agents[A2.id]).toMatchObject({
+      parent: null,
+      linked: 'exact',
+      model: 'claude-sonnet-5-5',
+      model_source: 'resolved',
+    })
+  })
+
+  it('a result that arrives before its start (a background launch) links when the start comes', async () => {
+    await send([spawn(-5000, 'toolu_a'), spawn(-4900, 'toolu_b'), result(-4500, 'toolu_b', A2.id)])
+    await send([start(-4000, A2)])
+    expect(await links()).toEqual({ [A2.id]: { parent: null, link: 'exact', use: 'toolu_b' } })
+    expect((await row()).agents[A2.id]).toMatchObject({ model: 'claude-sonnet-5-5', linked: 'exact' })
+  })
+
+  it('the exact link corrects a unique one, and the spawn of a nested agent keeps its emitter', async () => {
+    await send([
+      spawn(-6000, 'toolu_a'),
+      start(-5500, A1),
+      // a second spawn by A1, and a start whose result says it belongs to that one
+      spawn(-5000, 'toolu_b', { agent: A1 }),
+      start(-4500, A2),
+      result(-4000, 'toolu_b', A2.id),
+    ])
+    expect((await links())[A2.id]).toEqual({ parent: A1.id, link: 'exact', use: 'toolu_b' })
+  })
+
+  it('a stopped subagent keeps its link in the entry', async () => {
+    await send([spawn(-3000, 'toolu_a'), start(-2000, A1), v2('agent_stop', -1000, { agent: A1 })])
+    expect((await row()).agents[A1.id]).toMatchObject({ stopped: true, linked: 'unique', parent: null })
+  })
+})
+
+describe('sub-agent models while they run (meta, requested, inherited)', () => {
+  const model = async (id: string) => {
+    const e = (await row()).agents[id]
+    return e ? [e.model ?? null, e.model_source ?? null] : undefined
+  }
+  const withMeta = (at: number, agent: { id: string; type: string }, id: string, over: Ev = {}) =>
+    start(at, agent, {
+      tool_use_id: id,
+      agent: { ...agent, model: 'claude-haiku-5-5', model_source: 'meta' },
+      ...over,
+    })
+
+  it('a start that read its meta file has the model at once and an exact link, between parallel spawns', async () => {
+    await send([spawn(-5000, 'toolu_a'), spawn(-4900, 'toolu_b'), withMeta(-4000, A2, 'toolu_b')])
+    expect(await links()).toEqual({ [A2.id]: { parent: null, link: 'exact', use: 'toolu_b' } })
+    expect((await row()).agents[A2.id]).toMatchObject({
+      linked: 'exact',
+      model: 'claude-haiku-5-5',
+      model_source: 'meta',
+    })
+    // the other spawn is not guessed onto a second start: one unlinked start of the same type stays unlinked
+    await send([start(-3900, A1)])
+    expect((await links())[A1.id]).toEqual({ parent: null, link: 'unique', use: 'toolu_a' })
+  })
+
+  it('the parent id of the meta file does not decide: the spawn call does; a spawn that arrives later links then', async () => {
+    await send([
+      withMeta(-4000, A1, 'toolu_a', {
+        agent: { ...A1, parent_id: 'agent-x', model: 'm', model_source: 'meta' },
+      }),
+    ])
+    expect(await links()).toEqual({ [A1.id]: 'unknown' })
+    await send([spawn(-3000, 'toolu_a', { agent: A2 })])
+    expect(await links()).toEqual({ [A1.id]: { parent: A2.id, link: 'exact', use: 'toolu_a' } })
+    const decl = (await events()).find((e) => e.kind === 'agent_start')
+    expect(decl?.data).toMatchObject({ declared: true, parent: 'agent-x' })
+  })
+
+  it('a declared start is never guessed onto another spawn of its type', async () => {
+    await send([spawn(-5000, 'toolu_a'), withMeta(-4000, A1, 'toolu_gone')])
+    expect(await links()).toEqual({ [A1.id]: 'unknown' })
+  })
+
+  it('the requested alias of the spawn call reaches the child once linked, and a better source replaces it', async () => {
+    await send([spawn(-5000, 'toolu_a', { requested_model: 'sonnet' }), start(-4000, A1)])
+    expect(await model(A1.id)).toEqual(['sonnet', 'requested'])
+    // the spawn row keeps the alias as data, not as its own model
+    expect((await events()).find((e) => e.kind === 'tool')?.data).toMatchObject({ requested_model: 'sonnet' })
+    await send([result(-3000, 'toolu_a', A1.id)])
+    expect(await model(A1.id)).toEqual(['claude-sonnet-5-5', 'resolved'])
+    // the alias never replaces a better model
+    await send([spawn(-2900, 'toolu_c', { requested_model: 'opus' }), withMeta(-2800, A2, 'toolu_c')])
+    expect(await model(A2.id)).toEqual(['claude-haiku-5-5', 'meta'])
+  })
+
+  it('the alias of a spawn that arrives after its start applies when the exact link is made', async () => {
+    await send([withMeta(-4000, A1, 'toolu_a', { agent: { ...A1 } })])
+    await send([spawn(-3000, 'toolu_a', { requested_model: 'haiku' })])
+    expect(await model(A1.id)).toEqual(['haiku', 'requested'])
+  })
+
+  it("a linked child with no model from any source shows the session model as inherited; a nested one the parent's", async () => {
+    await send([ev('session_start', -9000, { model: 'claude-opus-4-8' })])
+    await send([spawn(-5000, 'toolu_a'), start(-4000, A1)])
+    expect(await model(A1.id)).toEqual(['claude-opus-4-8', 'inherited'])
+    // the nested child inherits from the agent that spawned it (here a model reported by its transcript)
+    await send([
+      v2('agent_stop', -3500, { agent: { ...A1, model: 'claude-sonnet-5-5', model_source: 'transcript' } }),
+    ])
+    await send([spawn(-3000, 'toolu_n', { agent: A1 }), start(-2000, A2)])
+    expect(await model(A2.id)).toEqual(['claude-sonnet-5-5', 'inherited'])
+    // a real source replaces the approximation
+    await send([
+      v2('agent_stop', -1000, { agent: { ...A2, model: 'claude-haiku-5-5', model_source: 'transcript' } }),
+    ])
+    expect(await model(A2.id)).toEqual(['claude-haiku-5-5', 'transcript'])
+  })
+
+  it('no model anywhere (the session has none) leaves it unreported, and an unlinked child is not guessed', async () => {
+    await send([spawn(-5000, 'toolu_a'), start(-4000, A1), start(-3900, A2)])
+    expect(await model(A1.id)).toEqual([null, null])
+    expect(await model(A2.id)).toEqual([null, null])
+  })
+
+  it('a background launch: the resolved model of the launch result is on the running lane', async () => {
+    await send([ev('session_start', -9000, { model: 'claude-opus-4-8' })])
+    await send([
+      spawn(-5000, 'toolu_bg', { tool: { name: 'Agent', target: 'general-purpose' } }),
+      start(-4000, { id: 'agent-bg', type: 'general-purpose' }),
+    ])
+    expect(await model('agent-bg')).toEqual(['claude-opus-4-8', 'inherited'])
+    await send([
+      result(-3900, 'toolu_bg', 'agent-bg', {
+        background: true,
+        duration_ms: undefined,
+        agent: { id: 'agent-bg', model: 'claude-haiku-5-5', model_source: 'resolved' },
+      }),
+    ])
+    const e = (await row()).agents['agent-bg']
+    expect(e).toMatchObject({ model: 'claude-haiku-5-5', model_source: 'resolved', linked: 'exact' })
+    expect(e?.stopped).toBeUndefined()
+    // ... and on the card and the detail the running agent reports it
+    const c = await s.login(s.ann)
+    const live = await json<LiveResponse>(await c.get(LIVE))
+    expect(live.sessions[0]?.agents[0]).toMatchObject({
+      id: 'agent-bg',
+      model: 'claude-haiku-5-5',
+      model_source: 'resolved',
+    })
+  })
+})
+
+describe('retention of the history', () => {
+  it('a pruned session takes its events with it', async () => {
+    for (let i = 0; i < 7; i++) {
+      const id = `e${i}`
+      await send([
+        ev('prompt', -9000 + i, { session_id: id }),
+        ev('tool', -8000 + i, { session_id: id, tool: { name: 'Bash' } }),
+        ev('session_end', -7000 + i, { session_id: id }),
+      ])
+      await age(id, 60 * (10 - i), 'ended_at')
+    }
+    // the first events of a new session prune; do it for the ones above
+    await send([ev('prompt', 0, { session_id: 'live1' })])
+    const left = (await rows()).map((r) => r.sessionKey)
+    expect(left.length).toBeLessThan(8)
+    const orphans = await db().execute<{ n: number }>(
+      sql`SELECT count(*)::int AS n FROM live_events e WHERE NOT EXISTS (SELECT 1 FROM live_sessions s WHERE s.id = e.session_id)`,
+    )
+    expect(Number(orphans.rows[0]?.n)).toBe(0)
+    expect(await eventCount()).toBe((await rows()).reduce((n, r) => n + r.eventsN, 0))
+  })
+
+  it('switching live.enabled off deletes the events, and nothing is stored while it is off', async () => {
+    await send([ev('prompt', -1000), v2('tool', -500, { tool: { name: 'Bash' } })])
+    expect(await eventCount()).toBe(2)
+    const c = await s.login(s.ann)
+    expect((await c.patch('/api/v1/projects/acme', { settings: { live: { enabled: false } } })).status).toBe(
+      200,
+    )
+    expect(await eventCount()).toBe(0)
+    expect((await post(ev('prompt'))).status).toBe(403)
+    expect(await eventCount()).toBe(0)
+    await c.patch('/api/v1/projects/acme', { settings: { live: { enabled: true } } })
+    await send([ev('prompt')])
+    expect(await eventCount()).toBe(1)
+  })
+
+  it('the prune of a project that has it off deletes the events too', async () => {
+    await send([ev('prompt', -1000)])
+    await db().execute(
+      sql`UPDATE projects SET settings = settings || '{"live":{"enabled":false}}'::jsonb WHERE id = ${s.acme.id}`,
+    )
+    expect(await s.modules.live.service.prune(s.acme.id)).toBe(1)
+    expect(await eventCount()).toBe(0)
+  })
+
+  it('deleting the project deletes the sessions and so the events', async () => {
+    await send([ev('prompt')])
+    await db().execute(sql`DELETE FROM projects WHERE id = ${s.acme.id}`)
+    expect(await eventCount()).toBe(0)
+  })
+
+  it('an event of another owner never lands in this session', async () => {
+    await send([ev('prompt', -2000)])
+    await send([ev('tool', -1000, { tool: { name: 'Bash' } })], s.tokenB)
+    expect((await events()).length).toBe(1)
+    expect(await eventCount()).toBe(2)
   })
 })

@@ -5,14 +5,25 @@
  * writes `.spoor/live-pause-until`, and events are skipped until that time (the rare events that change what the
  * page says about a session, `URGENT_EVENTS`, are still tried through a short pause). Only short excerpts leave
  * the machine (section 5.5 lists them); what looks like a secret is masked here, before anything is sent.
+ *
+ * 0.11 (wire `v:2`): the same process also reports `SubagentStart`, `PostToolUse` and `PostToolUseFailure` (of `Agent`
+ * and Spoor MCP tools), ids (`tool_use_id`, `prompt_id`), a sub-agent's model and the coarse `background_tasks`.
+ * Every `spoor hook report` is its own process, so whether the server takes `v:2` is read from two small files in
+ * `.spoor/session/` (the server version `GET /context` named, and a per-session fallback marker), never from the
+ * network; a 400 from the server writes the marker and the event is sent again as `v:1`.
  */
-import { closeSync, fstatSync, openSync, readSync, unlinkSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, openSync, readSync, unlinkSync } from 'node:fs'
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import {
   cleanLine,
+  LIVE_BACKGROUND_TASKS_MAX,
+  LIVE_DURATION_MAX_MS,
   LIVE_EVENT_SKILLS_MAX,
   LIVE_LIMITS,
+  LIVE_SESSION_HEADER,
   LIVE_SESSION_ID_RE,
+  LIVE_SPOOR_OP_RE,
+  LIVE_SPOOR_SIZE_MAX,
   type LiveEvent,
   type LiveEventName,
   looksLikeToken,
@@ -33,7 +44,11 @@ export const LIVE_SEND_TIMEOUT_MS = 1000
 export const LIVE_PAUSE_SHORT_MS = 15_000
 /** After 404 (a server older than live sessions) or `live_disabled` (the project switched it off). */
 export const LIVE_PAUSE_LONG_MS = 3600_000
+/** How long the server version `GET /context` named stays good for choosing the wire version (a session can outlive it). */
+export const LIVE_SERVER_VERSION_TTL_MS = 7 * 24 * 3600_000
 const TRANSCRIPT_TAIL_BYTES = 64 * 1024
+/** A sub-agent's `meta.json` is a few hundred bytes; a bigger file is not read. */
+const META_MAX_BYTES = 32 * 1024
 const CLIENT = 'claude-code'
 
 type Input = Record<string, unknown>
@@ -220,7 +235,7 @@ export function toolSkills(name: string, ti: Input): Skill[] {
     const skill = shortLine(ti.skill, LIVE_LIMITS.skill)
     return skill ? [{ name: skill, by: 'model' }] : []
   }
-  if (name === 'mcp__spoor__spoor_get' && Array.isArray(ti.ids)) {
+  if (spoorOp(name) === 'get' && Array.isArray(ti.ids)) {
     const handles = ti.ids.filter((h): h is string => typeof h === 'string' && SKILL_HANDLE_RE.test(h))
     return [...new Set(handles)]
       .slice(0, LIVE_EVENT_SKILLS_MAX)
@@ -264,10 +279,14 @@ function rememberModel(ctx: Ctx, sessionId: string, model: string | undefined): 
 }
 
 /**
- * The newest `message.model` of a main-session assistant line in the last 64 KB of the transcript. Only the model id
- * is taken; the format is Claude Code's own and undocumented, so anything unexpected gives undefined.
+ * The newest `message.model` of a main-session assistant line in the last 64 KB of the transcript (with `subagent`,
+ * of an `agent-<id>.jsonl`, whose lines are all sidechain ones). Only the model id is taken; the format is Claude
+ * Code's own and undocumented, so anything unexpected gives undefined.
  */
-export function transcriptModel(path: string | undefined): string | undefined {
+export function transcriptModel(
+  path: string | undefined,
+  opts: { subagent?: boolean } = {},
+): string | undefined {
   if (!path) return undefined
   let text: string
   try {
@@ -292,7 +311,8 @@ export function transcriptModel(path: string | undefined): string | undefined {
     if (!l.includes('"model"') || !l.includes('"assistant"')) continue
     try {
       const o = obj(JSON.parse(l))
-      if (o.type !== 'assistant' || o.isSidechain === true) continue
+      // a sub-agent's own transcript is all sidechain lines; the main transcript's sidechain lines are the agents'
+      if (o.type !== 'assistant' || (o.isSidechain === true && opts.subagent !== true)) continue
       const model = inputModel(obj(o.message).model)
       if (model && !model.startsWith('<')) return model
     } catch {
@@ -302,13 +322,191 @@ export function transcriptModel(path: string | undefined): string | undefined {
   return undefined
 }
 
+/** What the meta file of a sub-agent gives: its model, the id of the agent that spawned it and the spawn call's id. */
+export interface SubagentMeta {
+  model?: string
+  parentAgentId?: string
+  toolUseId?: string
+}
+
+/**
+ * `<session>/subagents/agent-<id>.meta.json` next to the (parent) session transcript (docs/research/claude-code-harness.md
+ * section 9): read once, small and bounded, when a sub-agent starts. Only `model`, `parentAgentId` and `toolUseId` are
+ * taken: never `description` or the prompt. The file may not exist yet, may be too big or may not parse (the format is
+ * Claude Code's own): then nothing is returned and the model comes later from the spawn call's result or the transcript.
+ */
+export function readSubagentMeta(
+  transcriptPath: string | undefined,
+  agentId: string,
+): SubagentMeta | undefined {
+  if (!transcriptPath?.endsWith('.jsonl') || !/^[A-Za-z0-9_-]{1,64}$/.test(agentId)) return undefined
+  const path = `${transcriptPath.slice(0, -'.jsonl'.length)}/subagents/agent-${agentId}.meta.json`
+  let text: string
+  try {
+    const fd = openSync(path, 'r')
+    try {
+      const size = fstatSync(fd).size
+      if (size === 0 || size > META_MAX_BYTES) return undefined
+      const buf = Buffer.alloc(size)
+      readSync(fd, buf, 0, size, 0)
+      text = buf.toString('utf8')
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return undefined
+  }
+  try {
+    const o = obj(JSON.parse(text))
+    const model = inputModel(o.model)
+    const parent = shortLine(o.parentAgentId, LIVE_LIMITS.agent)
+    const toolUse = shortLine(o.toolUseId, LIVE_LIMITS.tool_use_id)
+    if (!model && !parent && !toolUse) return undefined
+    return {
+      ...(model ? { model } : {}),
+      ...(parent ? { parentAgentId: parent } : {}),
+      ...(toolUse ? { toolUseId: toolUse } : {}),
+    }
+  } catch {
+    return undefined
+  }
+}
+
+// ---- wire version ----------------------------------------------------------------------------------
+
+const sessionDir = (ctx: Ctx) => join(spoorDir(ctx.root), 'session')
+const serverVersionPath = (ctx: Ctx) => join(sessionDir(ctx), 'server-version.json')
+const v1MarkerPath = (ctx: Ctx, sessionId: string) =>
+  join(sessionDir(ctx), `live-v1-${sessionId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 100)}`)
+
+/** Whether a server of this version takes wire `v:2` (0.11 or later; a `0.0.0` source build is the newest code). */
+export function serverTakesV2(version: string): boolean {
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(version.trim())
+  if (!m) return false
+  const [major, minor, patch] = [Number(m[1]), Number(m[2]), Number(m[3])]
+  if (major === 0 && minor === 0 && patch === 0) return true
+  return major > 0 || minor >= 11
+}
+
+/**
+ * Keep what `GET /context` said about the server (its `Spoor-Server-Version` header; none from an older server) for
+ * the reporter processes of this checkout, and forget an earlier fallback of this session: it may have met an older
+ * server. Never throws.
+ */
+export function rememberServerVersion(
+  ctx: Ctx,
+  version: string | null | undefined,
+  sessionId?: string,
+): void {
+  try {
+    if (version) writeAtomic(serverVersionPath(ctx), `${JSON.stringify({ version, at: ctx.rt.now() })}\n`)
+    else unlinkSync(serverVersionPath(ctx))
+  } catch {
+    // no cache: the reporter sends v:1
+  }
+  if (!sessionId) return
+  try {
+    unlinkSync(v1MarkerPath(ctx, sessionId))
+  } catch {
+    // no marker
+  }
+}
+
+/**
+ * Whether `.claude/settings.json` holds the 0.11 reporter entries (`SubagentStart` and a `PostToolUse` group that run
+ * `spoor hook report`). The CLI and the committed hook block are upgraded separately: an upgraded CLI under an older
+ * block must not report as if the timeline hooks ran, or the page would draw a timeline without sub-agent starts,
+ * spawn links and Spoor calls instead of asking for `spoor init`.
+ */
+export function timelineHooksInstalled(root: string): boolean {
+  try {
+    const hooks = obj(readJsonObject(join(root, '.claude', 'settings.json')).hooks)
+    const reports = (event: string) =>
+      Array.isArray(hooks[event]) &&
+      (hooks[event] as unknown[]).some(
+        (g) =>
+          Array.isArray(obj(g).hooks) &&
+          (obj(g).hooks as unknown[]).some((h) => (str(obj(h).command) ?? '').includes('spoor hook report')),
+      )
+    return reports('SubagentStart') && reports('PostToolUse')
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The wire version for this session's events: 2 only when a server of 0.11 or later was seen within
+ * `LIVE_SERVER_VERSION_TTL_MS`, this session has not been refused a `v:2` event and `spoor init` of 0.11 wrote the
+ * timeline hooks (`timelineHooksInstalled`); anything unknown is 1. Under an older hook block the card keeps working
+ * on `v:1` and the session page asks for `spoor init`.
+ */
+export function liveWireVersion(ctx: Ctx, sessionId: string): 1 | 2 {
+  try {
+    if (existsSync(v1MarkerPath(ctx, sessionId))) return 1
+    if (!timelineHooksInstalled(ctx.root)) return 1
+    const c = readJsonObject(serverVersionPath(ctx))
+    const age = ctx.rt.now() - Number(c.at)
+    if (
+      typeof c.version !== 'string' ||
+      !Number.isFinite(age) ||
+      age > LIVE_SERVER_VERSION_TTL_MS ||
+      age < -60_000
+    )
+      return 1
+    return serverTakesV2(c.version) ? 2 : 1
+  } catch {
+    return 1
+  }
+}
+
+/** The server refused a `v:2` event: `v:1` for the rest of this session (the checkout-wide cached version stays, other sessions are unaffected). */
+function fallBackToV1(ctx: Ctx, sessionId: string): void {
+  try {
+    writeAtomic(v1MarkerPath(ctx, sessionId), `${ctx.rt.now()}\n`)
+  } catch {
+    // the next event meets the same 400 and falls back again
+  }
+}
+
+/** The `v:1` form of an event, or undefined when it has none (`agent_start`, `tool_end`). */
+export function toV1(ev: LiveEvent): LiveEvent | undefined {
+  if (ev.event === 'agent_start' || ev.event === 'tool_end') return undefined
+  const {
+    tool_use_id: _a,
+    prompt_id: _b,
+    spawned_agent_id: _c,
+    duration_ms: _d,
+    outcome: _e,
+    spoor: _f,
+    background_tasks: _g,
+    background: _h,
+    requested_model: _i,
+    agent,
+    ...rest
+  } = ev
+  return {
+    ...rest,
+    v: 1,
+    ...(agent ? { agent: { id: agent.id, ...(agent.type ? { type: agent.type } : {}) } } : {}),
+  }
+}
+
 // ---- events ----------------------------------------------------------------------------------------
 
 /** The session id as the server takes it (Claude Code uses uuids; anything else is hashed). */
-function liveSessionId(input: Input): string | undefined {
+export function liveSessionId(input: Input): string | undefined {
   const id = str(input.session_id)
   if (!id) return undefined
   return LIVE_SESSION_ID_RE.test(id) ? id : sha256(id).slice(0, 32)
+}
+
+/**
+ * The header of the hook's own REST calls (session-start digest, prompt recall): the live session id they belong
+ * to, so the server can count what they injected. It names no one and grants nothing.
+ */
+export function liveSessionHeaders(input: Input): Record<string, string> | undefined {
+  const id = liveSessionId(input)
+  return id ? { [LIVE_SESSION_HEADER]: id } : undefined
 }
 
 function baseEvent(ctx: Ctx, input: Input, event: LiveEventName, detail: boolean): LiveEvent | undefined {
@@ -328,6 +526,126 @@ function agentOf(input: Input): LiveEvent['agent'] | undefined {
   if (!id) return undefined
   const type = shortLine(input.agent_type, LIVE_LIMITS.agent)
   return type ? { id, type } : { id }
+}
+
+/** Wire `v:2` fields every event of a turn carries; the event becomes `v:2` when the server takes it. */
+function asV2(ctx: Ctx, ev: LiveEvent, input: Input): LiveEvent {
+  if (liveWireVersion(ctx, ev.session_id) !== 2) return ev
+  ev.v = 2
+  const promptId = shortLine(input.prompt_id, LIVE_LIMITS.prompt_id)
+  if (promptId) ev.prompt_id = promptId
+  return ev
+}
+
+/**
+ * The coarse `background_tasks` of a Stop or SubagentStop: type, status and a name (a workflow's `name`, a
+ * subagent's `agent_type`) only. Never the id, the description or the command of a task. An empty list is sent too:
+ * it says the tasks of the earlier lists are gone.
+ */
+export function backgroundTasks(input: Input): LiveEvent['background_tasks'] {
+  if (!Array.isArray(input.background_tasks)) return undefined
+  const out: NonNullable<LiveEvent['background_tasks']> = []
+  for (const t of input.background_tasks) {
+    const e = obj(t)
+    const type = shortLine(e.type, LIVE_LIMITS.task_type)
+    const status = shortLine(e.status, LIVE_LIMITS.task_status)
+    if (!type || !status) continue
+    const name = shortLine(e.name ?? e.agent_type, LIVE_LIMITS.agent)
+    out.push(name ? { type, status, name } : { type, status })
+    if (out.length >= LIVE_BACKGROUND_TASKS_MAX) break
+  }
+  return out
+}
+
+/** `mcp__spoor__spoor_search` and the plugin form `mcp__plugin_<plugin>_spoor__spoor_search`: the operation. */
+const SPOOR_CALL_RE = /^mcp__(?:plugin_.+_)?spoor__(?:spoor_)?([a-z][a-z0-9_]*)$/
+export function spoorOp(toolName: string): string | undefined {
+  const op = SPOOR_CALL_RE.exec(toolName)?.[1]
+  return op && LIVE_SPOOR_OP_RE.test(op) ? op : undefined
+}
+
+/**
+ * The size of a tool result in tokens (characters / 4): the text of its content blocks (an MCP result is the bare
+ * content array), else its JSON. Only the length leaves; the content never does.
+ */
+export function resultSize(response: unknown): number | undefined {
+  if (response === undefined || response === null) return undefined
+  let chars: number
+  if (typeof response === 'string') chars = response.length
+  else if (
+    Array.isArray(response) &&
+    response.every((b) => typeof obj(b).text === 'string' || obj(b).type !== 'text')
+  )
+    chars = response.reduce(
+      (n: number, b) => n + (typeof obj(b).text === 'string' ? (obj(b).text as string).length : 0),
+      0,
+    )
+  else chars = JSON.stringify(response).length
+  return Math.min(Math.ceil(chars / 4), LIVE_SPOOR_SIZE_MAX)
+}
+
+/** The `tool_end` of a finished `Agent` call or Spoor call (PostToolUse, PostToolUseFailure), `v:2` only. */
+function toolEndEvent(
+  ctx: Ctx,
+  input: Input,
+  agent: LiveEvent['agent'] | undefined,
+  failed: boolean,
+): LiveEvent | undefined {
+  const name = shortLine(input.tool_name, LIVE_LIMITS.tool_name)
+  if (!name) return undefined
+  const isAgent = name === 'Agent' || name === 'Task'
+  const op = isAgent ? undefined : spoorOp(name)
+  if (!isAgent && op === undefined) return undefined
+  const ev = baseEvent(ctx, input, 'tool_end', true)
+  if (!ev || liveWireVersion(ctx, ev.session_id) !== 2) return undefined
+  ev.v = 2
+  const promptId = shortLine(input.prompt_id, LIVE_LIMITS.prompt_id)
+  if (promptId) ev.prompt_id = promptId
+  const toolUseId = shortLine(input.tool_use_id, LIVE_LIMITS.tool_use_id)
+  if (toolUseId) ev.tool_use_id = toolUseId
+  const outcome = failed ? (input.is_interrupt === true ? 'interrupted' : 'error') : 'ok'
+  const duration =
+    typeof input.duration_ms === 'number' && Number.isFinite(input.duration_ms) && input.duration_ms >= 0
+      ? Math.min(Math.round(input.duration_ms), LIVE_DURATION_MAX_MS)
+      : undefined
+  if (agent) ev.agent = agent
+  if (op !== undefined) {
+    // a Spoor call: operation, outcome, duration and size; hits and handles come from the server's own log
+    const size = failed ? undefined : resultSize(input.tool_response)
+    ev.spoor = {
+      op,
+      outcome,
+      ...(duration === undefined ? {} : { duration_ms: duration }),
+      ...(size === undefined ? {} : { size }),
+    }
+    return ev
+  }
+  const ti = obj(input.tool_input)
+  const target = toolTarget(name, ti, ctx.root, str(input.cwd) ?? ctx.root)
+  ev.tool = target ? { name, target } : { name }
+  ev.outcome = outcome
+  const res = obj(input.tool_response)
+  // a background launch returns at once: its duration is the launch, and the run is the agent's own events
+  const background = !failed && (res.isAsync === true || res.status === 'async_launched')
+  if (background) ev.background = true
+  else if (duration !== undefined) ev.duration_ms = duration
+  const spawned = failed ? undefined : shortLine(res.agentId, LIVE_LIMITS.agent)
+  if (spawned) {
+    // the result names the spawned agent as `agent` (with its model); the emitter, the spawner, is its `parent_id`
+    // (absent: the main agent), so the server records the call's end under the agent that made the call
+    ev.spawned_agent_id = spawned
+    const type = shortLine(res.agentType ?? ti.subagent_type, LIVE_LIMITS.agent)
+    const resolved = shortLine(res.resolvedModel, LIVE_LIMITS.model)
+    const requested = shortLine(ti.model, LIVE_LIMITS.model)
+    const model = resolved ?? requested
+    ev.agent = {
+      id: spawned,
+      ...(type ? { type } : {}),
+      ...(model ? { model, model_source: resolved ? 'resolved' : 'requested' } : {}),
+      ...(agent && agent.id !== spawned ? { parent_id: agent.id } : {}),
+    } satisfies NonNullable<LiveEvent['agent']>
+  }
+  return ev
 }
 
 /**
@@ -351,8 +669,9 @@ export function reportEvent(ctx: Ctx, input: Input): LiveEvent | undefined {
   switch (str(input.hook_event_name)) {
     case 'UserPromptSubmit': {
       if (agent) return undefined
-      const ev = baseEvent(ctx, input, 'prompt', true)
-      if (!ev) return undefined
+      const ev0 = baseEvent(ctx, input, 'prompt', true)
+      if (!ev0) return undefined
+      const ev = asV2(ctx, ev0, input)
       const prompt = (str(input.prompt) ?? '').trimStart()
       const excerpt = promptExcerpt(prompt)
       if (excerpt) ev.prompt = excerpt
@@ -363,12 +682,21 @@ export function reportEvent(ctx: Ctx, input: Input): LiveEvent | undefined {
     }
     case 'PreToolUse': {
       const name = shortLine(input.tool_name, LIVE_LIMITS.tool_name)
-      const ev = name ? baseEvent(ctx, input, 'tool', true) : undefined
-      if (!ev || !name) return undefined
+      const ev0 = name ? baseEvent(ctx, input, 'tool', true) : undefined
+      if (!ev0 || !name) return undefined
+      const ev = asV2(ctx, ev0, input)
       const ti = obj(input.tool_input)
       const target = toolTarget(name, ti, ctx.root, str(input.cwd) ?? ctx.root)
       ev.tool = target ? { name, target } : { name }
       if (agent) ev.agent = agent
+      if (ev.v === 2) {
+        const toolUseId = shortLine(input.tool_use_id, LIVE_LIMITS.tool_use_id)
+        if (toolUseId) ev.tool_use_id = toolUseId
+        // the alias an Agent call asks for: the server gives it to the child once the spawn is linked
+        const requested =
+          name === 'Agent' || name === 'Task' ? shortLine(ti.model, LIVE_LIMITS.model) : undefined
+        if (requested) ev.requested_model = requested
+      }
       const skills = toolSkills(name, ti)
       if (skills.length > 0) ev.skills = skills
       // SessionStart rarely names the model: until one is known, the first tool calls look for it in the transcript
@@ -381,12 +709,39 @@ export function reportEvent(ctx: Ctx, input: Input): LiveEvent | undefined {
       }
       return ev
     }
-    case 'SubagentStop': {
-      const ev = agent ? baseEvent(ctx, input, 'agent_stop', true) : undefined
-      if (!ev || !agent) return undefined
+    case 'SubagentStart': {
+      // v:2 only: an older server has no agent_start
+      const ev0 = agent ? baseEvent(ctx, input, 'agent_start', true) : undefined
+      if (!ev0 || !agent || liveWireVersion(ctx, ev0.session_id) !== 2) return undefined
+      const ev = asV2(ctx, ev0, input)
       ev.agent = agent
+      // the meta file may already name the model and the exact spawn (it may also not exist yet: then nothing more)
+      const meta = readSubagentMeta(str(input.transcript_path), agent.id)
+      if (meta) {
+        if (meta.model) ev.agent = { ...agent, model: meta.model, model_source: 'meta' }
+        if (meta.parentAgentId) ev.agent = { ...ev.agent, parent_id: meta.parentAgentId }
+        if (meta.toolUseId) ev.tool_use_id = meta.toolUseId
+      }
       return ev
     }
+    case 'SubagentStop': {
+      const ev0 = agent ? baseEvent(ctx, input, 'agent_stop', true) : undefined
+      if (!ev0 || !agent) return undefined
+      const ev = asV2(ctx, ev0, input)
+      ev.agent = agent
+      if (ev.v === 2) {
+        // the model the sub-agent really ran on: its own transcript is complete when SubagentStop runs
+        const model = transcriptModel(str(input.agent_transcript_path), { subagent: true })
+        if (model) ev.agent = { ...agent, model, model_source: 'transcript' }
+        const tasks = backgroundTasks(input)
+        if (tasks) ev.background_tasks = tasks
+      }
+      return ev
+    }
+    case 'PostToolUse':
+      return toolEndEvent(ctx, input, agent, false)
+    case 'PostToolUseFailure':
+      return toolEndEvent(ctx, input, agent, true)
     case 'SessionEnd':
       return baseEvent(ctx, input, 'session_end', true)
     case 'Notification':
@@ -412,8 +767,13 @@ export function sessionStartEvent(ctx: Ctx, input: Input): LiveEvent | undefined
 
 /** The Stop hook's own event: the turn ended; the transcript's newest model also catches a `/model` switch. */
 export function turnEndEvent(ctx: Ctx, input: Input): LiveEvent | undefined {
-  const ev = baseEvent(ctx, input, 'turn_end', false)
-  if (!ev) return undefined
+  const ev0 = baseEvent(ctx, input, 'turn_end', false)
+  if (!ev0) return undefined
+  const ev = asV2(ctx, ev0, input)
+  if (ev.v === 2) {
+    const tasks = backgroundTasks(input)
+    if (tasks) ev.background_tasks = tasks
+  }
   const known = knownModel(ctx, ev.session_id)
   const model = transcriptModel(str(input.transcript_path)) ?? known
   if (model && model !== known) rememberModel(ctx, ev.session_id, model)
@@ -442,7 +802,16 @@ export async function sendLive(ctx: Ctx, ev: LiveEvent, timeoutMs = LIVE_SEND_TI
       breaker: 'off',
       ...(ctx.token ? { token: ctx.token } : {}),
     })
-    const r = await api<unknown>(client, 'POST', projectPath(ctx, '/api/live'), { body: ev, timeoutMs })
+    const post = (body: LiveEvent, ms: number) =>
+      api<unknown>(client, 'POST', projectPath(ctx, '/api/live'), { body, timeoutMs: ms })
+    let r = await post(ev, timeoutMs)
+    if (r.kind === 'error' && r.status === 400 && ev.v === 2) {
+      // a server that does not know v:2 (or refuses this event): v:1 for the rest of the session, no pause
+      fallBackToV1(ctx, ev.session_id)
+      const old = toV1(ev)
+      if (!old) return
+      r = await post(old, Math.max(200, timeoutMs - (ctx.rt.now() - now)))
+    }
     if (r.kind === 'ok') return
     if (r.kind === 'error') {
       if (r.status === 404 || r.code === 'live_disabled') pauseLive(ctx.root, now + LIVE_PAUSE_LONG_MS)

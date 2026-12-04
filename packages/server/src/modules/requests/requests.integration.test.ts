@@ -2,7 +2,7 @@
 // recorded with actor, token, agent, operation, space, type, handles, query and outcome; admins read the log,
 // other members get 403; every member sees the last read and write on the dashboard.
 import { Client as McpClient, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
-import type { DashboardResponse, RequestRowJson } from '@spoor/shared'
+import type { DashboardResponse, RequestRowJson, RequestStatsJson } from '@spoor/shared'
 import { and, eq } from 'drizzle-orm'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { testDb } from '../../../test/db.js'
@@ -16,7 +16,7 @@ import {
   DEFAULT_PASSWORD,
 } from '../../../test/factories.js'
 import { json, loginAs, TEST_ORIGIN, testApp } from '../../../test/http.js'
-import { memberships } from '../../db/schema.js'
+import { memberships, requestLog } from '../../db/schema.js'
 
 const db = () => testDb()
 const P = '/api/v1/projects/acme'
@@ -247,5 +247,166 @@ describe('dashboard last_requests', () => {
       actor: { label: 'dev@example.com', client_name: 'claude-code/2.1.303' },
     })
     expect(d.last_requests.write).toMatchObject({ operation: 'spoor_remember' })
+  })
+})
+
+describe('GET /api/v1/projects/:slug/requests/stats', () => {
+  const day = (back: number, hour = 12) => {
+    const d = new Date()
+    d.setUTCDate(d.getUTCDate() - back)
+    d.setUTCHours(hour, 0, 0, 0)
+    return d
+  }
+  const iso = (back: number) => day(back).toISOString().slice(0, 10)
+  async function seedRows() {
+    const base = {
+      projectId: s.acme.id,
+      actorLabel: 'dev@example.com',
+      durationMs: 5,
+    } as const
+    const row = (
+      at: Date,
+      operation: string,
+      o: Partial<typeof requestLog.$inferInsert> = {},
+    ): typeof requestLog.$inferInsert => ({
+      ...base,
+      at,
+      operation,
+      kind: operation === 'spoor_remember' || operation.startsWith('POST') ? 'write' : 'read',
+      surface: operation.includes(' /') ? 'cli' : 'mcp',
+      outcome: 'ok',
+      ...o,
+    })
+    await db()
+      .insert(requestLog)
+      .values([
+        row(day(0), 'spoor_search', { handles: ['m1', 'm2'] }),
+        row(day(0), 'spoor_search', { handles: [] }),
+        row(day(0), 'spoor_search', { outcome: 'internal' }),
+        row(day(0), 'spoor_remember', { handles: ['m3'] }),
+        row(day(1), 'spoor_get', { handles: ['m1'] }),
+        row(day(1), 'spoor_get', { outcome: 'not_found' }),
+        row(day(1), 'GET /context'),
+        row(day(1), 'GET /recall', { handles: ['m1'] }),
+        row(day(3), 'spoor_search', { handles: ['m9'] }),
+        row(day(20), 'spoor_search', { handles: ['m9'] }), // outside the 14 days
+      ])
+    // another project's rows are not counted
+    const other = await createProject(db(), { slug: 'other' })
+    await db()
+      .insert(requestLog)
+      .values(row(day(0), 'spoor_search', { projectId: other.id, handles: ['m1'] }))
+  }
+  const get = async (u: { email: string }) => (await s.login(u)).get(`${P}/requests/stats`)
+
+  it('aggregates per operation, outcome, day and surface from the log', async () => {
+    await seedRows()
+    const res = await get(s.projectAdmin)
+    expect(res.status).toBe(200)
+    expect(res.headers.get('cache-control')).toBe('no-store')
+    const st = await json<RequestStatsJson>(res)
+    expect(st.window).toMatchObject({ days: 14, to: iso(0) })
+    expect(st.totals).toEqual({ requests: 9, reads: 8, writes: 1, errors: 2 })
+    expect(st.by_operation[0]).toEqual({
+      operation: 'spoor_search',
+      surface: 'mcp',
+      kind: 'read',
+      requests: 4,
+      errors: 1,
+    })
+    expect(st.by_operation.map((o) => o.operation).sort()).toEqual([
+      'GET /context',
+      'GET /recall',
+      'spoor_get',
+      'spoor_remember',
+      'spoor_search',
+    ])
+    expect(st.by_outcome).toEqual([
+      { outcome: 'ok', requests: 7 },
+      { outcome: 'internal', requests: 1 },
+      { outcome: 'not_found', requests: 1 },
+    ])
+    expect(st.by_surface).toEqual([
+      { surface: 'cli', requests: 2, errors: 0 },
+      { surface: 'mcp', requests: 7, errors: 2 },
+    ])
+    expect(st.per_day).toHaveLength(14)
+    expect(st.per_day.at(-1)).toMatchObject({
+      day: iso(0),
+      requests: 4,
+      errors: 1,
+      operations: { spoor_search: 3, spoor_remember: 1 },
+      groups: { search: 3, get: 0, context: 0, other: 1 },
+      outcomes: { ok: 3, internal: 1 },
+    })
+    expect(st.per_day.find((d) => d.day === iso(1))).toMatchObject({ requests: 4, errors: 1 })
+    expect(st.per_day.find((d) => d.day === iso(2))).toMatchObject({ requests: 0, operations: {} })
+    expect(st.series).toEqual(['spoor_search', 'spoor_get', 'GET /context', 'GET /recall', 'spoor_remember'])
+    // only successful searches count; one of three has no handles
+    expect(st.searches).toEqual({ total: 3, with_hits: 2, hit_rate: 2 / 3 })
+  })
+
+  it('folds operations past the series limit into other and reports no hit rate without searches', async () => {
+    const at = day(0)
+    await db()
+      .insert(requestLog)
+      .values(
+        Array.from({ length: 10 }, (_, i) => ({
+          projectId: s.acme.id,
+          at,
+          kind: 'read' as const,
+          surface: 'mcp' as const,
+          operation: `spoor_op${i}`,
+          actorLabel: 'x',
+          outcome: 'ok',
+          durationMs: 1,
+        })),
+      )
+    const st = await json<RequestStatsJson>(await get(s.admin))
+    expect(st.series).toHaveLength(9)
+    expect(st.series.at(-1)).toBe('other')
+    expect(st.per_day.at(-1)?.operations.other).toBe(2)
+    expect(st.searches).toEqual({ total: 0, with_hits: 0, hit_rate: null })
+  })
+
+  it('the four chart groups are counted over every operation, not after the fold into other', async () => {
+    const at = day(0)
+    const row = (operation: string, n: number) =>
+      Array.from({ length: n }, () => ({
+        projectId: s.acme.id,
+        at,
+        kind: 'read' as const,
+        surface: 'mcp' as const,
+        operation,
+        actorLabel: 'x',
+        outcome: 'ok',
+        durationMs: 1,
+      }))
+    // ten busy write operations push the rarer reads out of the 8 named series
+    await db()
+      .insert(requestLog)
+      .values([
+        ...Array.from({ length: 10 }, (_, i) => row(`spoor_w${i}`, 5)).flat(),
+        ...row('spoor_search', 2),
+        ...row('spoor_get', 1),
+        ...row('GET /recall', 1),
+        ...row('spoor_context', 1),
+      ])
+    const st = await json<RequestStatsJson>(await get(s.admin))
+    const today = st.per_day.at(-1)
+    expect(st.series).not.toContain('spoor_get')
+    expect(today?.operations).not.toHaveProperty('spoor_get')
+    expect(today?.groups).toEqual({ search: 2, get: 1, context: 2, other: 50 })
+    // the series and the groups add up to the same total
+    expect(Object.values(today?.operations ?? {}).reduce((a, b) => a + b, 0)).toBe(today?.requests)
+    expect(Object.values(today?.groups ?? {}).reduce((a, b) => a + b, 0)).toBe(today?.requests)
+  })
+
+  it('is for project and instance admins only, and not for _shared', async () => {
+    expect((await get(s.admin)).status).toBe(200)
+    for (const u of [s.editor, s.viewer]) expect((await get(u)).status).toBe(403)
+    expect((await get(s.outsider)).status).toBe(404)
+    expect((await (await s.login(s.admin)).get('/api/v1/projects/_shared/requests/stats')).status).toBe(403)
+    expect((await (await s.login(s.admin)).get(`${P}/requests/stats?x=1`)).status).toBe(400)
   })
 })

@@ -361,7 +361,7 @@ export function createApp({ config, logger, state, ports, pingDb, modules: m }: 
 
   // ---- /p/:slug/api: bearer surface for the CLI and hooks (cookies ignored) ----
   const bearerApi = new Hono<AppEnv>()
-  bearerApi.use('*', ...m.auth.bearerApiGuards, m.requests.bearerMiddleware)
+  bearerApi.use('*', ...m.auth.bearerApiGuards, m.requests.bearerMiddleware, m.live.attribution)
   bearerApi.route('/', m.tokens.bearerRoutes)
   bearerApi.route('/', m.items.bearerRoutes)
   bearerApi.route('/', m.search.bearerRoutes)

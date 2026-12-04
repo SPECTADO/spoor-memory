@@ -3,6 +3,10 @@ import { liveEventSchema } from './api/live.js'
 import {
   isSpoorSkill,
   isSpoorTool,
+  LIVE_BACKGROUND_TASKS_MAX,
+  LIVE_BODY_MAX,
+  LIVE_EVENTS_MAX,
+  LIVE_LIMITS,
   LIVE_QUIET_S,
   LIVE_SESSION_ID_RE,
   LIVE_TIMEOUT_S,
@@ -17,7 +21,8 @@ describe('live name rules', () => {
   it('a Spoor tool is a tool of the `spoor` MCP server', () => {
     expect(isSpoorTool('mcp__spoor__spoor_search')).toBe(true)
     expect(isSpoorTool('mcp__spoorx__search')).toBe(false)
-    expect(isSpoorTool('mcp__plugin_x_spoor__spoor_get')).toBe(false)
+    expect(isSpoorTool('mcp__plugin_x_spoor__spoor_get')).toBe(true)
+    expect(isSpoorTool('mcp__plugin_x_other__spoor_get')).toBe(false)
     expect(isSpoorTool('Bash')).toBe(false)
   })
 
@@ -111,12 +116,180 @@ describe('liveEventSchema', () => {
     expect(liveEventSchema.safeParse(full).success).toBe(true)
     expect(liveEventSchema.safeParse({ ...base, extra: 1 }).success).toBe(false)
     expect(liveEventSchema.safeParse({ ...base, tool: { name: 'Bash', input: {} } }).success).toBe(false)
-    expect(liveEventSchema.safeParse({ ...base, v: 2 }).success).toBe(false)
+    expect(liveEventSchema.safeParse({ ...base, v: 3 }).success).toBe(false)
     expect(liveEventSchema.safeParse({ ...base, event: 'boom' }).success).toBe(false)
     expect(liveEventSchema.safeParse({ ...base, session_id: 'a/b' }).success).toBe(false)
     expect(liveEventSchema.safeParse({ ...base, prompt: 'x'.repeat(161) }).success).toBe(false)
     expect(liveEventSchema.safeParse({ ...base, model: 'x'.repeat(81) }).success).toBe(false)
     const six = Array.from({ length: 6 }, (_, i) => ({ name: `s${i}`, by: 'user' }))
     expect(liveEventSchema.safeParse({ ...base, skills: six }).success).toBe(false)
+  })
+})
+
+describe('liveEventSchema v2', () => {
+  const base = { v: 2, session_id: 's1', event: 'tool_end', ts: 1, client: 'claude-code', detail: true }
+  const ok = (e: unknown) => liveEventSchema.safeParse(e).success
+
+  it('keeps the history ring at 2000 events', () => {
+    expect(LIVE_EVENTS_MAX).toBe(2000)
+  })
+
+  it('v:1 stays as it was: no new events, no new fields', () => {
+    const v1 = { ...base, v: 1, event: 'tool' }
+    expect(ok(v1)).toBe(true)
+    expect(ok({ ...v1, event: 'tool_end' })).toBe(false)
+    expect(ok({ ...v1, event: 'agent_start' })).toBe(false)
+    for (const extra of [
+      { tool_use_id: 'toolu_1' },
+      { prompt_id: 'p1' },
+      { duration_ms: 5 },
+      { outcome: 'ok' },
+      { spoor: { op: 'search', outcome: 'ok' } },
+      { background_tasks: [] },
+      { spawned_agent_id: 'a1' },
+      { agent: { id: 'a1', model: 'sonnet' } },
+    ])
+      expect(ok({ ...v1, ...extra }), JSON.stringify(extra)).toBe(false)
+  })
+
+  it('v:2 takes every v:1 field and event, and the two new events', () => {
+    for (const event of [
+      'session_start',
+      'prompt',
+      'tool',
+      'turn_end',
+      'waiting',
+      'agent_stop',
+      'session_end',
+      'agent_start',
+      'tool_end',
+    ])
+      expect(ok({ ...base, event }), event).toBe(true)
+    expect(ok({ ...base, event: 'boom' })).toBe(false)
+    expect(
+      ok({
+        ...base,
+        event: 'tool',
+        model: 'claude-haiku-5-5',
+        effort: 'high',
+        title: 't',
+        prompt: 'fix it',
+        agent: { id: 'a1', type: 'general-purpose' },
+        tool: { name: 'Bash', target: 'ls' },
+        skills: [{ name: 'spoor:K5', by: 'model' }],
+        continued: true,
+      }),
+    ).toBe(true)
+  })
+
+  it('v:2 new optional fields', () => {
+    const full = {
+      ...base,
+      tool_use_id: 'toolu_01ABC',
+      prompt_id: 'prompt-1',
+      agent: { id: 'a1', type: 'workflow-subagent', model: 'claude-sonnet-5-5', model_source: 'resolved' },
+      spawned_agent_id: 'a2',
+      tool: { name: 'Agent' },
+      duration_ms: 1234,
+      outcome: 'interrupted',
+      spoor: { op: 'search', outcome: 'error', duration_ms: 80, size: 900 },
+      background_tasks: [
+        { type: 'workflow', status: 'running', name: 'review' },
+        { type: 'subagent', status: 'running', name: 'general-purpose' },
+        { type: 'shell', status: 'running' },
+      ],
+    }
+    expect(ok(full)).toBe(true)
+    // a background launch says so (and carries no duration)
+    expect(ok({ ...base, event: 'tool_end', background: true })).toBe(true)
+    expect(ok({ ...base, event: 'tool_end', background: false })).toBe(false)
+    for (const source of ['requested', 'resolved', 'transcript', 'inherited'])
+      expect(ok({ ...base, agent: { id: 'a1', model: 'sonnet', model_source: source } }), source).toBe(true)
+    expect(ok({ ...base, agent: { id: 'a1', model_source: 'guess' } })).toBe(false)
+  })
+
+  it('v:2 refuses unknown fields, also nested, and anything that would carry content', () => {
+    for (const extra of [
+      { extra: 1 },
+      { spoor: { op: 'search', outcome: 'ok', hits: 3 } },
+      { spoor: { op: 'get', outcome: 'ok', handles: ['m1'] } },
+      { spoor: { op: 'search', outcome: 'ok', query: 'secret' } },
+      { agent: { id: 'a1', parent: 'a0' } },
+      { agent: { id: 'a1', description: 'do it' } },
+      { background_tasks: [{ type: 'shell', status: 'running', command: 'rm -rf /' }] },
+      { background_tasks: [{ type: 'shell', status: 'running', description: 'x' }] },
+      { tool_response: {} },
+      { prompt_text: 'x' },
+    ])
+      expect(ok({ ...base, ...extra }), JSON.stringify(extra)).toBe(false)
+  })
+
+  it('v:2 refuses bad values and oversize fields', () => {
+    const L = LIVE_LIMITS
+    const bad: Record<string, unknown>[] = [
+      { tool_use_id: 'x'.repeat(L.tool_use_id + 1) },
+      { tool_use_id: '' },
+      { prompt_id: 'x'.repeat(L.prompt_id + 1) },
+      { spawned_agent_id: 'x'.repeat(L.agent + 1) },
+      { agent: { id: 'a1', model: 'x'.repeat(L.model + 1) } },
+      { duration_ms: -1 },
+      { duration_ms: 1.5 },
+      { duration_ms: 86_400_001 },
+      { outcome: 'maybe' },
+      { spoor: { op: 'Search', outcome: 'ok' } },
+      { spoor: { op: 'x'.repeat(33), outcome: 'ok' } },
+      { spoor: { op: 'search' } },
+      { spoor: { op: 'search', outcome: 'ok', size: -1 } },
+      { spoor: { op: 'search', outcome: 'ok', size: 10_000_001 } },
+      {
+        background_tasks: Array.from({ length: LIVE_BACKGROUND_TASKS_MAX + 1 }, () => ({
+          type: 'shell',
+          status: 'running',
+        })),
+      },
+      { background_tasks: [{ type: 'x'.repeat(L.task_type + 1), status: 'running' }] },
+      { background_tasks: [{ type: 'shell', status: 'x'.repeat(L.task_status + 1) }] },
+      { background_tasks: [{ type: 'workflow', status: 'running', name: 'x'.repeat(L.agent + 1) }] },
+      { prompt: 'x'.repeat(L.prompt + 1) },
+    ]
+    for (const b of bad) expect(ok({ ...base, ...b }), JSON.stringify(b)).toBe(false)
+  })
+
+  it('a v:2 event with every field at its limit still fits the body limit', () => {
+    const L = LIVE_LIMITS
+    const full = {
+      v: 2,
+      session_id: 's'.repeat(128),
+      event: 'session_start',
+      ts: 1_800_000_000_000,
+      client: 'c'.repeat(40),
+      detail: true,
+      model: 'm'.repeat(L.model),
+      effort: 'e'.repeat(L.effort),
+      title: 't'.repeat(L.title),
+      agent: {
+        id: 'a'.repeat(L.agent),
+        type: 'a'.repeat(L.agent),
+        model: 'm'.repeat(L.model),
+        model_source: 'transcript',
+      },
+      prompt: 'p'.repeat(L.prompt),
+      tool: { name: 'n'.repeat(L.tool_name), target: 't'.repeat(L.target) },
+      skills: Array.from({ length: 5 }, () => ({ name: 's'.repeat(L.skill), by: 'model' })),
+      continued: true,
+      tool_use_id: 'u'.repeat(L.tool_use_id),
+      prompt_id: 'p'.repeat(L.prompt_id),
+      spawned_agent_id: 'a'.repeat(L.agent),
+      duration_ms: 86_400_000,
+      outcome: 'interrupted',
+      spoor: { op: 'o'.repeat(32), outcome: 'error', duration_ms: 86_400_000, size: 10_000_000 },
+      background_tasks: Array.from({ length: LIVE_BACKGROUND_TASKS_MAX }, () => ({
+        type: 't'.repeat(L.task_type),
+        status: 's'.repeat(L.task_status),
+        name: 'n'.repeat(L.agent),
+      })),
+    }
+    expect(ok(full)).toBe(true)
+    expect(Buffer.byteLength(JSON.stringify(full))).toBeLessThanOrEqual(LIVE_BODY_MAX)
   })
 })
