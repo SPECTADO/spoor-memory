@@ -433,8 +433,10 @@ set up only installs the CLI and runs `spoor login`.
 > Set up Spoor memory by following `https://spoor.example.com/p/acme/install.md`
 
 **Updates.** The CLI does not update itself. After a server upgrade, the session digest names the new version: run
-`npm i -g spoor-memory@<server version>`, then `spoor init` in each repo. A repo whose committed hook settings come from
-an older `spoor init` is named in the digest too, so the agent asks you to run it (or runs it when you agree).
+`npm i -g spoor-memory@<server version>`. That is all: at the next session start in each repo the hook sees that the
+committed hook settings come from an older `spoor init`, runs it itself with the defaults, and tells you which files to
+commit (new hooks take effect in the session after that). If init has a question, the agent asks you. Set
+`SPOOR_AUTO_INIT=0` to be asked to run `spoor init` yourself instead; in CI it never runs by itself.
 
 All commands and options: [packages/cli/README.md](packages/cli/README.md).
 
@@ -513,9 +515,10 @@ startup error.
 |---|---|
 | `SPOOR_URL`, `SPOOR_PROJECT`, `SPOOR_TOKEN` | server URL, project slug and token. They override the stored values |
 | `SPOOR_DISABLE=1` | every hook and `spoor adr draft` do nothing |
+| `SPOOR_AUTO_INIT=0` | the session start asks you to run `spoor init` after an update and does not run it itself |
 | `SPOOR_DRAFT_CMD` | shell command that drafts an ADR, in place of the default `claude -p --model haiku` |
 | `SPOOR_IMPORT_TIMEOUT_MS` | fixed per-request timeout of `adr import` and `docs import` (100 to 600000) |
-| `CI` | when set, ADR drafting is skipped unless `spoor.config.json` sets `draft.in_ci: true` |
+| `CI` | when set, ADR drafting is skipped unless `spoor.config.json` sets `draft.in_ci: true`, and the session start never runs `spoor init` itself |
 
 ## Architecture
 

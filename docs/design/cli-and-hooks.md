@@ -84,7 +84,8 @@ Every key is optional; the values shown are the defaults (except `server` and `p
 `draft.command` may also be overridden by `SPOOR_DRAFT_COMMAND` (alias `SPOOR_DRAFT_CMD`; a shell command line, for one-off
 tests; its stdout is read as Markdown unless the line contains `--output-format json`).
 
-Escape hatches: `SPOOR_DISABLE=1` makes every hook a no-op; `SPOOR_DRAFTING=1` (set by the CLI on the drafting
+Escape hatches: `SPOOR_AUTO_INIT=0` keeps the SessionStart hook from running `spoor init` itself (§5.1 step 9c; it asks
+for it instead); `SPOOR_DISABLE=1` makes every hook a no-op; `SPOOR_DRAFTING=1` (set by the CLI on the drafting
 child) does the same, which is what stops recursion (D2). `draft.in_ci:false` (default) skips drafting when `CI` is
 set, because headless `claude -p` runs in CI load project hooks too.
 
@@ -515,20 +516,44 @@ m12 [proc] Run `pnpm db:migrate` before integration tests
    `Spoor: until then: <MEMORY_RULE>`. The hook never writes `AGENTS.md` or `CLAUDE.md`.
 9. **CLI version check**, only when the digest loaded. The context response carries `Spoor-Server-Version: <server version>`.
    When it differs from the CLI's own version, it prints, after the AGENTS.md lines and before the digest, `Spoor: the spoor CLI is
-   <cli> but the server is <server>; ask the user to run npm i -g spoor-memory@<server>, then spoor init (it updates the version the
-   hooks pin).` The global CLI never updates itself, so this line is how it learns of a server upgrade; `spoor init` also moves
-   the `npx` fallback pin of §7.2. Silent when the header is missing (a server before this check) or either side is not a
+   <cli> but the server is <server>; ask the user to run npm i -g spoor-memory@<server>; the next session then runs spoor init by
+   itself (it updates the version the hooks pin).` (with the automatic init of step 9c switched off, the old ending: `, then spoor
+   init (it updates the version the hooks pin).`). The global CLI never updates itself, so this line is how it learns of a server
+   upgrade; `spoor init` also moves the `npx` fallback pin of §7.2. Silent when the header is missing (a server before this check) or either side is not a
    release version (`0.0.0`).
    **Older init.** When the CLI and the server run the same release, the hook also renders the blocks `spoor init` would
    write (§7.1, §7.2; from `SPOOR_URL`, the project, that version and `recall.enabled`) and merges them in memory into the
    existing `.claude/settings.json` and `.mcp.json`. When a merge would change a file (compared with keys in any order), the
    committed files are from an older init: hooks added in a later release are missing, or the `npx` fallback pins an older
-   version. It prints, right after the version line, `Spoor: <files> is|are from an older spoor init (hooks or settings of
-   <version> are missing); ask the user to run spoor init to update it|them (it takes effect in the next session).` on every
-   session until the files are current. A file that is missing or not valid JSON is skipped. Read-only: the hook never runs
-   `init` itself, because init rewrites committed files and Claude Code reads hooks only at session start.
+   version. Since 0.11.1 the hook then runs init itself (step 9c). Where it does not, it prints, right after the version line,
+   `Spoor: <files> is|are from an older spoor init (hooks or settings of <version> are missing); ask the user to run spoor init
+   to update it|them (it takes effect in the next session).` on every session until the files are current. A file that is
+   missing or not valid JSON is skipped by this check.
    No version marker is compared, only the rendered blocks, so the 0.11 entries (SubagentStart, the matcher-limited PostToolUse
    group, PostToolUseFailure) make a 0.10 file "older" and an install without them keeps working with cards only.
+   **9c. Automatic init** (0.11.1; it replaces the rule of ADR-0063 that the hook never runs init). When step 8 or the
+   older-init check found something out of date, and the CLI and the server run the same release, the hook writes what
+   `spoor init` (§4.9) would, with the same planner (`planInit` in `cmd/setup.ts`): `.mcp.json`, `.claude/settings.json`,
+   `.gitignore`, the `AGENTS.md` block, the `CLAUDE.md` import, `autoMemoryEnabled` in an untracked `settings.local.json`, and
+   `spoor.config.json` when it is missing. It makes no request: the version and the memory mode init reads from install.json
+   are the `Spoor-Server-Version` and `Spoor-Memory-Mode` headers of the digest answer; `recall.enabled` is the stored one. It
+   then prints, in place of the lines that ask for init, `Spoor: spoor init ran by itself for spoor <version> and updated
+   <files>. Tell the user to commit the change; hooks that are new take effect in the next session.` (without `to commit the
+   change` when only `settings.local.json` changed).
+   - *It asks nothing.* Init's only question, what happens to memory files from before Spoor (§4.11), is not settled here: the
+     line of step 5b still has the agent ask the user, and the hook never syncs, imports or deletes those files.
+   - *When it does not run:* the CLI and the server differ (the version line asks for the matching CLI first; an exact match
+     also keeps two teammates on different CLI versions from rewriting the files in turn), either version is not a release,
+     `CI` is set, `SPOOR_AUTO_INIT` is `0`, `off`, `false` or `no` (an environment switch, because a new key in
+     `spoor.config.json` would be an error for a teammate on an older CLI), `spoor.config.json` is invalid, or an existing JSON
+     file does not parse (then nothing at all is written). In each case the lines of steps 8 and 9 ask for `spoor init` as
+     before. A missing `.claude/settings.json` or `.mcp.json` is not a reason to run by itself (the hooks may come from a
+     plugin), but once it runs it writes every file init writes.
+   - *This session.* Claude Code has read the hook block before the hook rewrote it. When the timeline hooks of 0.11 were
+     written in this run, the session is kept on wire `v:1` (the marker of §5.5), so it has a card and no half-drawn timeline;
+     the next session reports `v:2`.
+   - *Cost.* Committed files change in a checkout without a command of the user, in each teammate's checkout and each worktree
+     until someone commits them. The result is deterministic, so every checkout gets the same change.
    **Newer release.** When the response also carries `Spoor-Latest-Version` (the server's update check knows a newer stable
    release; operations.md "Update check") and it is newer than `Spoor-Server-Version`, the hook prints, after the version line
    and before the digest, `Spoor <latest> is available; this server runs <server>. Ask your instance admin to update.` At most

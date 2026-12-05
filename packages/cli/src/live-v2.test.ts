@@ -15,6 +15,7 @@ import {
   spoorOp,
   toV1,
 } from './cmd/live.js'
+import { VERSION } from './ctx.js'
 import { type FakeServer, fakeServer, localEnv, makeRepo, run, writeFile } from './testing/harness.js'
 import {
   HOOK_AGENT,
@@ -120,6 +121,23 @@ describe('wire version gating', () => {
         expect(sent()[1]).not.toHaveProperty('prompt_id')
       }
     }
+  })
+
+  it('the session whose SessionStart hook ran spoor init itself stays v:1 (its hooks were read before); the next is v:2', async () => {
+    const block = settingsJsonBlock({ server: 'https://spoor.example.com', slug: 'acme', version: '0.10.1' })
+    const { SubagentStart: _s, PostToolUseFailure: _f, ...hooks } = block.hooks
+    const old = { ...block, hooks: { ...hooks, PostToolUse: [hooks.PostToolUse[0]] } }
+    // the CLI and the server on the same release: the hook writes the 0.11 block during this session's start
+    const { repo, inputs } = await repoOf(VERSION, JSON.stringify(old))
+    expect(readFileSync(join(repo, '.claude/settings.json'), 'utf8')).toContain('SubagentStart')
+    expect(existsSync(markerFile(repo))).toBe(true)
+    await report(repo, inputs.preToolUseBash)
+    expect(sent().map((b) => b.v)).toEqual([1])
+    const next = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    await hook('session-start', repo, { ...inputs.sessionStart, session_id: next })
+    srv.requests.length = 0
+    await report(repo, { ...inputs.preToolUseBash, session_id: next })
+    expect(sent().map((b) => b.v)).toEqual([2])
   })
 
   it('no cached version at all (a resumed session on a fresh checkout, no SessionStart yet) is v:1', async () => {

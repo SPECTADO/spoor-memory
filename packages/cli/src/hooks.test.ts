@@ -352,6 +352,19 @@ describe('hook session-start: the CLI version check', () => {
     const repo = makeRepo({ local: localEnv(srv.url), agents: true })
     srv.on('GET /p/acme/api/context', { text: DIGEST, headers: { 'Spoor-Server-Version': '9.0.0' } })
     expect((await start(repo)).out).toBe(
+      `Spoor: the spoor CLI is ${VERSION} but the server is 9.0.0; ask the user to run npm i -g spoor-memory@9.0.0; the next session then runs spoor init by itself (it updates the version the hooks pin).\n${DIGEST}`,
+    )
+    // with the hook's own init switched off the line asks for init as before
+    expect(
+      (
+        await hook(
+          'session-start',
+          repo,
+          { session_id: 's', source: 'startup' },
+          { cwd: repo, env: { SPOOR_AUTO_INIT: '0' } },
+        )
+      ).out,
+    ).toBe(
       `Spoor: the spoor CLI is ${VERSION} but the server is 9.0.0; ask the user to run npm i -g spoor-memory@9.0.0, then spoor init (it updates the version the hooks pin).\n${DIGEST}`,
     )
     const cases: Record<string, string>[] = [
@@ -365,9 +378,8 @@ describe('hook session-start: the CLI version check', () => {
     }
   })
 
-  it('asks for spoor init when the committed settings are from an older init, and not once they are current', async () => {
-    const repo = makeRepo({ local: localEnv(srv.url), agents: true })
-    const old = (fallback: string) => ({
+  const oldSettings = (fallback: string) =>
+    JSON.stringify({
       permissions: { allow: ['mcp__spoor'] },
       hooks: {
         SessionStart: [
@@ -383,35 +395,45 @@ describe('hook session-start: the CLI version check', () => {
         ],
       },
     })
-    writeFile(
-      repo,
-      '.claude/settings.json',
-      JSON.stringify(old('exec npx --yes --prefer-offline spoor-memory@0.7.1 hook session-start')),
-    )
+  const OLD = oldSettings('exec npx --yes --prefer-offline spoor-memory@0.7.1 hook session-start')
+  const ASK = `Spoor: .claude/settings.json is from an older spoor init (hooks or settings of ${VERSION} are missing); ask the user to run spoor init to update it (it takes effect in the next session).`
+  const ranLine = (files: string) =>
+    `Spoor: spoor init ran by itself for spoor ${VERSION} and updated ${files}. Tell the user to commit the change; hooks that are new take effect in the next session.`
+  const settingsOf = (repo: string) =>
+    JSON.parse(readFileSync(join(repo, '.claude/settings.json'), 'utf8')) as {
+      hooks: Record<string, unknown[]>
+      permissions: unknown
+    }
+
+  it('runs spoor init itself when the committed settings are from an older init, without a request of its own', async () => {
+    const repo = makeRepo({ local: localEnv(srv.url), agents: true, git: true })
+    writeFile(repo, '.claude/settings.json', OLD)
     srv.on('GET /p/acme/api/context', { text: DIGEST, headers: { 'Spoor-Server-Version': VERSION } })
-    const line = `Spoor: .claude/settings.json is from an older spoor init (hooks or settings of ${VERSION} are missing); ask the user to run spoor init to update it (it takes effect in the next session).`
-    expect((await start(repo)).out).toBe(`${line}\n${DIGEST}`)
-    // a CLI that differs from the server gets only the version line, which already asks for init
-    srv.on('GET /p/acme/api/context', { text: DIGEST, headers: { 'Spoor-Server-Version': '9.0.0' } })
-    expect((await start(repo)).out).not.toContain('older spoor init')
-    // after spoor init the same check is silent (keys in any order count as equal)
-    srv.on('GET /p/acme/install.json', {
-      body: { project: 'acme', version: VERSION },
-    })
-    expect((await run(['init'], { cwd: repo })).code).toBe(0)
-    const current = JSON.parse(readFileSync(join(repo, '.claude/settings.json'), 'utf8')) as Record<
-      string,
-      unknown
-    >
+    const r = await start(repo)
+    // what init writes: the hooks, the MCP server, the ignore lines and (logged in, exclusive) autoMemoryEnabled
+    expect(r.out).toBe(
+      `${ranLine('.mcp.json, .claude/settings.json, .gitignore, .claude/settings.local.json')}\n${DIGEST}`,
+    )
+    expect(srv.count('GET /p/acme/install.json')).toBe(0)
+    const hooks = settingsOf(repo).hooks
+    expect(JSON.stringify(hooks.SessionStart)).toContain(`spoor-memory@${VERSION} hook session-start`)
+    expect(hooks.SubagentStart).toBeDefined()
+    expect(readFileSync(join(repo, '.mcp.json'), 'utf8')).toContain(`${srv.url}/p/acme/mcp`)
+    // the same files as the command: a spoor init after it changes nothing
+    srv.on('GET /p/acme/install.json', { body: { project: 'acme', version: VERSION } })
+    const init = await run(['init'], { cwd: repo })
+    expect(init.code).toBe(0)
+    expect(init.out).not.toMatch(/^(created|updated) /m)
+    // and the next session is silent, with keys in any order
+    const current = settingsOf(repo)
     writeFile(
       repo,
       '.claude/settings.json',
       JSON.stringify({ hooks: current.hooks, permissions: current.permissions }),
     )
-    srv.on('GET /p/acme/api/context', { text: DIGEST, headers: { 'Spoor-Server-Version': VERSION } })
     expect((await start(repo)).out).toBe(DIGEST)
     // a file from 0.10 (no SubagentStart, no PostToolUseFailure, no Agent/Spoor PostToolUse group) is older again
-    const h = { ...(current.hooks as Record<string, unknown[]>) }
+    const h = { ...current.hooks }
     h.SubagentStart = undefined as never
     h.PostToolUseFailure = undefined as never
     h.PostToolUse = (h.PostToolUse as unknown[]).slice(0, 1)
@@ -420,7 +442,63 @@ describe('hook session-start: the CLI version check', () => {
       '.claude/settings.json',
       JSON.stringify({ hooks: JSON.parse(JSON.stringify(h)), permissions: current.permissions }),
     )
-    expect((await start(repo)).out).toBe(`${line}\n${DIGEST}`)
+    expect((await start(repo)).out).toBe(`${ranLine('.claude/settings.json')}\n${DIGEST}`)
+    expect(settingsOf(repo).hooks.SubagentStart).toBeDefined()
+  })
+
+  it('writes the AGENTS.md block and the CLAUDE.md import too, and keeps other hooks and keys', async () => {
+    const repo = makeRepo({ local: localEnv(srv.url) })
+    writeFile(
+      repo,
+      '.claude/settings.json',
+      JSON.stringify({
+        model: 'x',
+        hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo mine' }] }] },
+      }),
+    )
+    srv.on('GET /p/acme/api/context', { text: DIGEST, headers: { 'Spoor-Server-Version': VERSION } })
+    const r = await start(repo)
+    expect(r.out).toContain('Spoor: spoor init ran by itself')
+    expect(r.out).toContain('AGENTS.md, CLAUDE.md')
+    expect(r.out).not.toContain('ask the user to run spoor init')
+    expect(readFileSync(join(repo, 'AGENTS.md'), 'utf8')).toBe(agentsFiles()['AGENTS.md'])
+    expect(readFileSync(join(repo, 'CLAUDE.md'), 'utf8')).toContain('@AGENTS.md')
+    const after = JSON.parse(readFileSync(join(repo, '.claude/settings.json'), 'utf8'))
+    expect(after.model).toBe('x')
+    expect(JSON.stringify(after.hooks.Stop)).toContain('echo mine')
+    expect((await start(repo)).out).toBe(DIGEST)
+  })
+
+  it('only asks, and writes nothing, in CI, with SPOOR_AUTO_INIT=0, on another server version or with a broken file', async () => {
+    const repo = makeRepo({ local: localEnv(srv.url), agents: true })
+    writeFile(repo, '.claude/settings.json', OLD)
+    const at = (env: NodeJS.ProcessEnv) =>
+      hook('session-start', repo, { session_id: 's', source: 'startup' }, { cwd: repo, env })
+    srv.on('GET /p/acme/api/context', { text: DIGEST, headers: { 'Spoor-Server-Version': VERSION } })
+    for (const env of [{ CI: 'true' }, { SPOOR_AUTO_INIT: '0' }, { SPOOR_AUTO_INIT: 'off' }])
+      expect((await at(env)).out).toBe(`${ASK}\n${DIGEST}`)
+    // an invalid .mcp.json: init would refuse, so the hook writes no file at all and keeps asking
+    writeFile(repo, '.mcp.json', '{broken')
+    expect((await start(repo)).out).toBe(`${ASK}\n${DIGEST}`)
+    writeFile(repo, '.mcp.json', '{}')
+    // a CLI that differs from the server gets only the version line; two CLI versions never rewrite the files in turn
+    srv.on('GET /p/acme/api/context', { text: DIGEST, headers: { 'Spoor-Server-Version': '9.0.0' } })
+    const other = await start(repo)
+    expect(other.out).not.toContain('older spoor init')
+    expect(other.out).not.toContain('ran by itself')
+    expect(readFileSync(join(repo, '.claude/settings.json'), 'utf8')).toBe(OLD)
+    expect(existsSync(join(repo, '.gitignore'))).toBe(false)
+  })
+
+  it('never settles the memory files from before Spoor: that question still goes to the user', async () => {
+    const repo = makeRepo({ local: localEnv(srv.url), agents: true, files: { 'MEMORY.md': '# notes\n' } })
+    writeFile(repo, '.claude/settings.json', OLD)
+    srv.on('GET /p/acme/api/context', { text: DIGEST, headers: { 'Spoor-Server-Version': VERSION } })
+    const r = await start(repo)
+    expect(r.out).toContain('Spoor: spoor init ran by itself')
+    expect(r.out).toContain('Ask the user whether to delete it')
+    expect(readFileSync(join(repo, 'MEMORY.md'), 'utf8')).toBe('# notes\n')
+    expect(readFileSync(join(repo, 'spoor.config.json'), 'utf8')).toBe('{}\n')
   })
 
   it('passes on a newer release the server reports, once a day, and never for an older or unknown one', async () => {

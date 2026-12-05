@@ -95,9 +95,10 @@ Commit `spoor.config.json`, `.mcp.json`, `.claude/settings.json`, `AGENTS.md`, `
 | `SPOOR_URL`, `SPOOR_PROJECT`, `SPOOR_TOKEN` | override `.claude/settings.local.json` (flags `--server`, `--project`, `--token` override both) |
 | `SPOOR_DRAFT_CMD` (or `SPOOR_DRAFT_COMMAND`) | shell command that drafts an ADR: gets the instruction as its last argument and the note on stdin, prints Markdown (or `claude --output-format json`) |
 | `SPOOR_DISABLE=1` | every hook and `adr draft` do nothing |
+| `SPOOR_AUTO_INIT=0` (or `off`, `false`, `no`) | the SessionStart hook asks for `spoor init` when the committed files are out of date and does not run it itself |
 | `SPOOR_IMPORT_TIMEOUT_MS` | fixed per-request timeout of `adr import` / `docs import` (integer 100..600000), replacing the size-based one (30 s + 250 ms per KiB, at most 120 s); invalid values are ignored |
 | `SPOOR_DRAFTING=1` | set by the CLI for the drafting child, so its own hooks do nothing |
-| `CI` | drafting is skipped unless `spoor.config.json` sets `draft.in_ci: true` |
+| `CI` | drafting is skipped unless `spoor.config.json` sets `draft.in_ci: true`; the SessionStart hook never runs `spoor init` itself |
 
 `spoor.config.json` (committed; `spoor init` creates it; every key optional): `server`, `project` (never the token), `adr_dir`
 (default `docs/adr`), `docs.{include, exclude, write_back}`, `draft.{enabled, command, timeout_s, max_per_run, deadline_s,

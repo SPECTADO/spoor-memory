@@ -2,6 +2,39 @@
 
 All notable changes. Format after Keep a Changelog; versions follow semver.
 
+## [0.11.1] - 2026-12-05
+
+A CLI release: `spoor init` runs by itself after an update. The server, the web UI and the database are as in 0.11.0 (no
+migration); they carry the same version number because the CLI is matched against the server's.
+
+### Upgrade notes
+
+- Update the server to 0.11.1 and install the matching CLI (`npm i -g spoor-memory@0.11.1`). **You no longer run
+  `spoor init` in every repository:** the next session start in each one does it and names the changed files. Commit them.
+- A session start now may change committed files (`.claude/settings.json`, `.mcp.json`, `.gitignore`, `AGENTS.md`,
+  `CLAUDE.md`). Every checkout and worktree gets the same change until one of them commits it. To keep the old behaviour,
+  where the session only asks for `spoor init`, set `SPOOR_AUTO_INIT=0` in the environment (for a whole team: in the `env`
+  block of the committed `.claude/settings.json`). It never runs when `CI` is set.
+
+### Added
+
+- **Automatic `spoor init`** (cli-and-hooks.md §5.1 step 9c). When the CLI and the server run the same release and the
+  SessionStart hook finds the committed integration files out of date (hooks or the pinned `npx` fallback of an older
+  init, no current `AGENTS.md` block, no `CLAUDE.md` import), it writes what `spoor init` would, without a request of
+  its own, and prints `Spoor: spoor init ran by itself for spoor <version> and updated <files>. Tell the user to commit the
+  change; hooks that are new take effect in the next session.` It takes init's defaults and asks nothing. The one question
+  init has, what to do with memory files from before Spoor, still reaches you through the agent, and the hook never
+  syncs or deletes those files. When it cannot run (another CLI version than the server, `CI`, `SPOOR_AUTO_INIT=0`, a
+  JSON file that does not parse) the session asks for `spoor init` as before.
+
+### Changed
+
+- The CLI version line of the session start ends with "the next session then runs spoor init by itself" instead of
+  "then spoor init".
+- The session in which the hook installed the 0.11 timeline hooks keeps its card without a timeline (Claude Code had
+  already read the older hooks); the timeline starts with the next session.
+- This replaces the rule of ADR-0063 that the hook never runs init; its detection of an older init is unchanged.
+
 ## [0.11.0] - 2026-12-05
 
 One feature release (ADR-0077 (0.11 scope)): linked projects, with read access, search and digest across them,

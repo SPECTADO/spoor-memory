@@ -332,8 +332,9 @@ than this server", below). CLI users install the version
 that matches the server (`npm i -g spoor-memory@<server version>`, as install.md says); the pinned `npx` fallback in the hooks follows
 the server after `spoor init` is rerun and the changed `.claude/settings.json` is committed. Users do not have to watch for
 releases: after the upgrade, every session start whose CLI differs from the server says so in the digest and names both commands,
-and once the CLI matches, every session start in a repo whose committed `.claude/settings.json` or `.mcp.json` is from an older
-`spoor init` asks for `spoor init` again.
+and once the CLI matches, the session start in a repo whose committed `.claude/settings.json` or `.mcp.json` is from an older
+`spoor init` runs `spoor init` itself (0.11.1) and names the files to commit; new hooks take effect in the session after that.
+With `SPOOR_AUTO_INIT=0`, in CI, and with a CLI before 0.11.1 it asks for `spoor init` instead.
 
 **Upgrading to 0.11 (linked projects, proposals, link suggestions, the AI judge; ADR-0077 (0.11 scope)).** Back up first, as
 always (the one-click update makes a `pre-update` backup itself). Nothing else is required, but check one thing before you start.

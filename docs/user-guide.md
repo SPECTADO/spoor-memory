@@ -98,7 +98,8 @@ does, and three counters: turns, calls into Spoor memory, and skills used, split
   hooks appear with what the server knows by itself: the client name, how many Spoor calls they made, and the last one.
 - The timeline of a session (its sub-agents, their models and the Spoor calls) needs the 0.11 hooks: re-run `spoor init`
   after updating and commit `.claude/settings.json`. Until then the session shows its card only ("The timeline needs
-  spoor init (0.11)"), and the session start asks the agent to tell you to run `spoor init`. `spoor init` adds its own
+  spoor init (0.11)"). With CLI 0.11.1 the session start runs `spoor init` itself once the CLI matches the server, and
+  the agent tells you which files to commit; the timeline starts with the session after that one. `spoor init` adds its own
   hooks only: your other hooks stay as they are, and running it again changes nothing.
 - **Session details.** The "Session details" link of a card opens the timeline of that session. One lane per agent, the
   main agent on top and sub-agents below it by start (a sub-agent started by another sub-agent is indented under it),
@@ -141,8 +142,8 @@ does, and three counters: turns, calls into Spoor memory, and skills used, split
   markers without the prompt text, sub-agent starts and stops with their type and model, the numbers (never the text) of
   the digest and recall that reached the agent. Never prompts, descriptions or prompts of sub-agents, tool results,
   search queries or command lines. The events go with the session and are not in backups, exports or logs. Every
-  teammate who works in the repository runs `spoor init` once after updating (and commits `.claude/settings.json` if it
-  changed) for the timeline of their own sessions; sessions of an older setup keep showing their card.
+  teammate who works in the repository updates the CLI (`spoor init` then runs by itself at the next session start; commit
+  `.claude/settings.json` if it changed) for the timeline of their own sessions; sessions of an older setup keep showing their card.
 - **Live sessions, all projects** (`/live`, the **Live sessions** link in the sidebar outside a project or **Live** on the
   project list) shows the
   running sessions of every project you can see, grouped by project; the project name leads to that project's own

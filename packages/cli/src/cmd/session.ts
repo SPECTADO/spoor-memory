@@ -62,11 +62,14 @@ import { padAdr } from '../writeback.js'
 import { contextQuery, latestLines } from './info.js'
 import {
   applyLiveHeader,
+  fallBackToV1,
   liveSessionHeaders,
   liveSessionId,
   rememberServerVersion,
   reportInProcess,
+  timelineHooksInstalled,
 } from './live.js'
+import { autoInit, autoInitEnabled } from './setup.js'
 
 export const SESSION_START_DEADLINE_MS = 7000
 export const STOP_DEADLINE_MS = 6000
@@ -248,10 +251,13 @@ export function agentsLines(ctx: Ctx, exclusive: boolean): string[] {
  * differs from the server's (the version install.md pins). Silent for an older server without the header and for a
  * source build (`0.0.0`) on either side.
  */
-export function versionLines(cli: string, server: string | null | undefined): string[] {
+export function versionLines(cli: string, server: string | null | undefined, auto = false): string[] {
   if (!server || server === cli || !isReleaseVersion(server) || !isReleaseVersion(cli)) return []
+  const then = auto
+    ? '; the next session then runs spoor init by itself (it updates the version the hooks pin).'
+    : ', then spoor init (it updates the version the hooks pin).'
   return [
-    `Spoor: the spoor CLI is ${cli} but the server is ${server}; ask the user to run npm i -g spoor-memory@${server}, then spoor init (it updates the version the hooks pin).`,
+    `Spoor: the spoor CLI is ${cli} but the server is ${server}; ask the user to run npm i -g spoor-memory@${server}${then}`,
   ]
 }
 
@@ -385,14 +391,32 @@ export async function sessionStart(ctx: Ctx, input: HookInput, deadline: Deadlin
     if (r.kind === 'ok') {
       answered = true
       // an older server sends no header: its projects are exclusive by default
-      agents = agentsLines(ctx, r.headers?.get(MEMORY_MODE_HEADER) !== 'shared')
-      version = versionLines(VERSION, r.headers?.get(SERVER_VERSION_HEADER))
-      version.push(...initLines(ctx, VERSION, r.headers?.get(SERVER_VERSION_HEADER)))
+      const exclusive = r.headers?.get(MEMORY_MODE_HEADER) !== 'shared'
+      const serverVersion = r.headers?.get(SERVER_VERSION_HEADER)
+      agents = agentsLines(ctx, exclusive)
+      version = versionLines(VERSION, serverVersion, autoInitEnabled(ctx.rt.env))
+      let older = initLines(ctx, VERSION, serverVersion)
+      // 9c. what these lines would ask for, the hook does itself; they stay when it could not
+      let lateHooks = false
+      if (agents.length > 0 || older.length > 0) {
+        const hadTimeline = timelineHooksInstalled(ctx.root)
+        const ran = await autoInit(ctx, VERSION, serverVersion, exclusive)
+        if (ran.length > 0) {
+          lateHooks = !hadTimeline && timelineHooksInstalled(ctx.root)
+          agents = agentsLines(ctx, exclusive)
+          older = initLines(ctx, VERSION, serverVersion)
+          version.push(...ran)
+        }
+      }
+      version.push(...older)
       update = latestLines(r.headers?.get(SERVER_VERSION_HEADER), r.headers?.get(LATEST_VERSION_HEADER))
       // `live.enabled` of the project: off pauses the reporter for an hour, on ends a pause (older servers: no header)
       // (a pause that held this session's start back is over: send it now)
       // and the server version, which tells the reporter processes whether the server takes wire v:2 (0.11)
-      rememberServerVersion(ctx, r.headers?.get(SERVER_VERSION_HEADER), liveSessionId(input))
+      rememberServerVersion(ctx, serverVersion, liveSessionId(input))
+      // Claude Code read the hooks before init wrote the timeline ones: this session has a card, the next a timeline
+      const sid = liveSessionId(input)
+      if (lateHooks && sid) fallBackToV1(ctx, sid)
       if (applyLiveHeader(ctx, r.headers?.get(LIVE_HEADER))) reportInProcess(ctx, 'session_start', input)
       if (update.length > 0 && !oncePerDay(ctx.root, 'update', ctx.rt.now())) update = []
       const text = typeof r.body === 'string' ? r.body : JSON.stringify(r.body)

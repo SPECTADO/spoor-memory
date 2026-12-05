@@ -459,8 +459,12 @@ export function liveWireVersion(ctx: Ctx, sessionId: string): 1 | 2 {
   }
 }
 
-/** The server refused a `v:2` event: `v:1` for the rest of this session (the checkout-wide cached version stays, other sessions are unaffected). */
-function fallBackToV1(ctx: Ctx, sessionId: string): void {
+/**
+ * `v:1` for the rest of this session (the checkout-wide cached version stays, other sessions are unaffected): the
+ * server refused a `v:2` event, or the SessionStart hook's own `spoor init` wrote the timeline hooks after Claude Code
+ * had read the older block, so this session runs without them.
+ */
+export function fallBackToV1(ctx: Ctx, sessionId: string): void {
   try {
     writeAtomic(v1MarkerPath(ctx, sessionId), `${ctx.rt.now()}\n`)
   } catch {

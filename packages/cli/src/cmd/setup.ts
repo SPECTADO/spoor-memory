@@ -6,6 +6,7 @@ import {
   INSTALL_GITIGNORE_LINES,
   INSTALL_VERSION_RE,
   type InstallBlockValues,
+  isReleaseVersion,
   mcpJsonBlock,
   mergeAgentsMd,
   mergeClaudeMd,
@@ -13,7 +14,7 @@ import {
 } from '@spoor/shared'
 import { normalizeServer, PROJECT_MARKER } from '../config.js'
 import { api, type Ctx, clientFor, makeCtx, notInitialized, USER_AGENT, VERSION } from '../ctx.js'
-import { InvalidJsonFile, readJsonObject, readText, repoFileTarget, writeAtomic } from '../fsutil.js'
+import { InvalidJsonFile, logRun, readJsonObject, readText, repoFileTarget, writeAtomic } from '../fsutil.js'
 import { git, gitPrefix, gitTopLevel, isTracked } from '../git.js'
 import {
   deleteLocalMemory,
@@ -162,31 +163,9 @@ export async function cmdInit(
     )
     return 1
   }
-  const writes: PlannedWrite[] = []
+  let writes: PlannedWrite[]
   try {
-    // the marker first: with it the project counts as set up, and teammates' `spoor login` needs no flags
-    const markerPath = join(ctx.root, PROJECT_MARKER)
-    const markerBefore = readText(markerPath) ?? ''
-    writes.push({
-      path: markerPath,
-      rel: PROJECT_MARKER,
-      before: markerBefore,
-      after: markerAfter(markerPath, markerBefore, values, recall, ctx.repo.recall.enabled),
-    })
-    const mcpPath = join(ctx.root, '.mcp.json')
-    const mcpBefore = readText(mcpPath) ?? ''
-    const mcpAfter = mergeMcpJson(readJsonObject(mcpPath), mcpJsonBlock(values))
-    writes.push({ path: mcpPath, rel: '.mcp.json', before: mcpBefore, after: sameJson(mcpBefore, mcpAfter) })
-
-    const setPath = join(ctx.root, '.claude', 'settings.json')
-    const setBefore = readText(setPath) ?? ''
-    const setAfter = mergeSettingsJson(readJsonObject(setPath), settingsJsonBlock(values, { recall }))
-    writes.push({
-      path: setPath,
-      rel: '.claude/settings.json',
-      before: setBefore,
-      after: sameJson(setBefore, setAfter),
-    })
+    writes = await planInit(ctx, values, { exclusive: installExclusive(r.body), recall }, ctx.rt)
   } catch (e) {
     if (e instanceof InvalidJsonFile) {
       ctx.rt.err(`spoor: ${e.message}\n`)
@@ -194,6 +173,52 @@ export async function cmdInit(
     }
     throw e
   }
+  applyWrites(ctx, writes, o.dryRun)
+  return localMemoryStep(ctx, o)
+}
+
+/** Where the notes of planning go: the terminal for `spoor init`, nowhere for the SessionStart hook. */
+interface Say {
+  out: (s: string) => void
+  err: (s: string) => void
+}
+
+/**
+ * Every file `spoor init` writes, read and merged but not written: `spoor.config.json`, `.mcp.json`,
+ * `.claude/settings.json`, `.gitignore`, the `AGENTS.md` block, the `CLAUDE.md` import and (logged-in users)
+ * `autoMemoryEnabled` in `settings.local.json`. No network: the caller brings the values. Throws InvalidJsonFile for
+ * an existing file that does not parse, before anything is written.
+ */
+async function planInit(
+  ctx: Ctx,
+  values: InstallBlockValues,
+  o: { exclusive: boolean; recall: boolean },
+  say: Say,
+): Promise<PlannedWrite[]> {
+  const writes: PlannedWrite[] = []
+  // the marker first: with it the project counts as set up, and teammates' `spoor login` needs no flags
+  const markerPath = join(ctx.root, PROJECT_MARKER)
+  const markerBefore = readText(markerPath) ?? ''
+  writes.push({
+    path: markerPath,
+    rel: PROJECT_MARKER,
+    before: markerBefore,
+    after: markerAfter(markerPath, markerBefore, values, o.recall, ctx.repo.recall.enabled),
+  })
+  const mcpPath = join(ctx.root, '.mcp.json')
+  const mcpBefore = readText(mcpPath) ?? ''
+  const mcpAfter = mergeMcpJson(readJsonObject(mcpPath), mcpJsonBlock(values))
+  writes.push({ path: mcpPath, rel: '.mcp.json', before: mcpBefore, after: sameJson(mcpBefore, mcpAfter) })
+
+  const setPath = join(ctx.root, '.claude', 'settings.json')
+  const setBefore = readText(setPath) ?? ''
+  const setAfter = mergeSettingsJson(readJsonObject(setPath), settingsJsonBlock(values, { recall: o.recall }))
+  writes.push({
+    path: setPath,
+    rel: '.claude/settings.json',
+    before: setBefore,
+    after: sameJson(setBefore, setAfter),
+  })
   const gi = await gitignorePath(ctx)
   const giBefore = readText(gi.path) ?? ''
   writes.push({
@@ -202,13 +227,60 @@ export async function cmdInit(
     before: giBefore,
     after: mergeGitignore(giBefore, ignoreLinesAt(GITIGNORE_LINES, gi.prefix)),
   })
-  const exclusive = installExclusive(r.body)
-  writes.push(...agentsWrites(ctx, exclusive))
-  const local = await autoMemoryWrite(ctx, exclusive)
-  if (local === 'invalid') return 1
+  writes.push(...agentsWrites(ctx, o.exclusive, say))
+  const local = await autoMemoryWrite(ctx, o.exclusive, say)
   if (local) writes.push(local)
-  applyWrites(ctx, writes, o.dryRun)
-  return localMemoryStep(ctx, o)
+  return writes
+}
+
+const LOCAL_SETTINGS = '.claude/settings.local.json'
+
+/** `SPOOR_AUTO_INIT=0` (or `off`, `false`, `no`) keeps the SessionStart hook from running init; so does `CI`. */
+export function autoInitEnabled(env: NodeJS.ProcessEnv): boolean {
+  if (env.CI) return false
+  return !['0', 'off', 'false', 'no'].includes((env.SPOOR_AUTO_INIT ?? '').trim().toLowerCase())
+}
+
+/**
+ * The SessionStart hook's own `spoor init` (cli-and-hooks.md section 5.1 step 9c): when the CLI and the
+ * server run the same release and the hook found the committed files out of date, it writes what `spoor init` would,
+ * instead of asking for it. From the digest answer it has what init fetches (`version`, the memory mode), so it makes
+ * no request; it asks nothing and never touches the memory files from before Spoor (that question stays with
+ * `localMemoryLines`). Returns the line for the agent, or nothing when it did not run or changed no file: the caller
+ * then keeps the lines that ask for `spoor init`.
+ */
+export async function autoInit(
+  ctx: Ctx,
+  cli: string,
+  server: string | null | undefined,
+  exclusive: boolean,
+): Promise<string[]> {
+  if (!autoInitEnabled(ctx.rt.env)) return []
+  if (!server || server !== cli || !isReleaseVersion(server)) return []
+  // an invalid spoor.config.json: recall.enabled is unknown, and init would refuse too
+  if (ctx.home || ctx.repoError || !ctx.server || !ctx.project) return []
+  const silent: Say = { out: () => {}, err: () => {} }
+  const done: string[] = []
+  try {
+    const values = checkInstallBlockValues({
+      server: normalizeServer(ctx.server),
+      slug: ctx.project,
+      version: server,
+    })
+    const writes = await planInit(ctx, values, { exclusive, recall: ctx.repo.recall.enabled }, silent)
+    for (const w of writes) {
+      if (w.before === w.after) continue
+      writeAtomic(w.path, w.after, w.mode)
+      done.push(w.rel)
+    }
+  } catch (e) {
+    logRun(ctx.root, `session-start: spoor init not run (${(e as Error).message})`, ctx.rt.now())
+  }
+  if (done.length === 0) return []
+  const commit = done.some((rel) => rel !== LOCAL_SETTINGS)
+  return [
+    `Spoor: spoor init ran by itself for spoor ${server} and updated ${done.join(', ')}. Tell the user${commit ? ' to commit the change' : ''}; hooks that are new take effect in the next session.`,
+  ]
 }
 
 /**
@@ -300,16 +372,16 @@ async function localMemoryStep(ctx: Ctx, o: { dryRun?: boolean; localMemory?: st
  * The Spoor block in `AGENTS.md` and the `@AGENTS.md` import in `CLAUDE.md` (ADR-0015). A symlink is written through
  * when it stays in the repo; `CLAUDE.md` linked to `AGENTS.md` needs no import.
  */
-function agentsWrites(ctx: Ctx, exclusive: boolean): PlannedWrite[] {
+function agentsWrites(ctx: Ctx, exclusive: boolean, say: Say): PlannedWrite[] {
   const writes: PlannedWrite[] = []
   const agents = repoFileTarget(ctx.root, 'AGENTS.md')
-  if (!agents) ctx.rt.err('spoor: AGENTS.md links outside the repo; not written\n')
+  if (!agents) say.err('spoor: AGENTS.md links outside the repo; not written\n')
   else {
     const before = readText(agents) ?? ''
     writes.push({ path: agents, rel: 'AGENTS.md', before, after: mergeAgentsMd(before, exclusive) })
   }
   const claude = repoFileTarget(ctx.root, 'CLAUDE.md')
-  if (!claude) ctx.rt.err('spoor: CLAUDE.md links outside the repo; not written\n')
+  if (!claude) say.err('spoor: CLAUDE.md links outside the repo; not written\n')
   else if (claude !== agents) {
     const before = readText(claude) ?? ''
     writes.push({ path: claude, rel: 'CLAUDE.md', before, after: mergeClaudeMd(before) })
@@ -322,26 +394,20 @@ function agentsWrites(ctx: Ctx, exclusive: boolean): PlannedWrite[] {
  * Only a logged-in user has that file; a tracked one is never touched (login refuses it for the same reason). When the
  * project is not exclusive the key is left alone, with a hint if it is still off.
  */
-async function autoMemoryWrite(ctx: Ctx, exclusive: boolean): Promise<PlannedWrite | 'invalid' | undefined> {
+async function autoMemoryWrite(ctx: Ctx, exclusive: boolean, say: Say): Promise<PlannedWrite | undefined> {
   const path = join(ctx.root, '.claude', 'settings.local.json')
-  if (!existsSync(path) || (await isTracked(ctx.root, '.claude/settings.local.json'))) return undefined
-  let local: Obj
-  try {
-    local = readJsonObject(path)
-  } catch (e) {
-    ctx.rt.err(`spoor: ${(e as Error).message}\n`)
-    return 'invalid'
-  }
+  if (!existsSync(path) || (await isTracked(ctx.root, LOCAL_SETTINGS))) return undefined
+  const local = readJsonObject(path)
   if (!exclusive) {
     if (local.autoMemoryEnabled === false)
-      ctx.rt.out(
+      say.out(
         'note: autoMemoryEnabled is false in .claude/settings.local.json; remove it to use Claude Code auto-memory again\n',
       )
     return undefined
   }
   const before = readText(path) ?? ''
   const after = local.autoMemoryEnabled === false ? before : jsonOut({ ...local, autoMemoryEnabled: false })
-  return { path, rel: '.claude/settings.local.json', before, after, mode: 0o600 }
+  return { path, rel: LOCAL_SETTINGS, before, after, mode: 0o600 }
 }
 
 /** Keep the existing text when it already parses to the same value (no reformatting churn). */
