@@ -1,0 +1,130 @@
+# Spoor Memory -- self-contained deployment (spoor-memory): published images, no bind mounts, no checkout needed.
+# deploy/install.sh writes this file and a .env with every secret next to it. Without the script, set these in .env:
+#   POSTGRES_PASSWORD, POSTGRES_APP_PASSWORD   two different random URL-safe values (openssl rand -hex 24)
+#   SPOOR_ADMIN_EMAIL, SPOOR_ADMIN_PASSWORD    the first admin (password at least 12 characters)
+#   SPOOR_PUBLIC_URL                           the URL people will type (http://localhost:3000)
+# Optional: SPOOR_SECRETS_KEY (openssl rand -hex 32), SPOOR_IMAGE_TAG (default latest), SPOOR_HTTP_BIND/SPOOR_HTTP_PORT,
+#   COMPOSE_PROFILES=caddy + SPOOR_DOMAIN for automatic HTTPS, COMPOSE_PROFILES=updater + SPOOR_UPDATER_SECRET for the
+#   one-click update. Every other option: the README, "Environment variables"; add it under `environment:` of `app`.
+name: spoor
+
+services:
+  db:
+    image: pgvector/pgvector:0.8.7-pg17@sha256:ac08538c6f8b9904c33c8224c5e5706dbe760aca29db1d096972b4052c22a75d
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: spoor
+      POSTGRES_DB: spoor
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env}
+    volumes:
+      - spoor-pgdata:/var/lib/postgresql/data
+    configs:
+      - source: app-role
+        target: /docker-entrypoint-initdb.d/01-app-role.sh
+    shm_size: 256mb # HNSW index builds during re-embed
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U spoor -d spoor"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  app:
+    image: ghcr.io/spectado/spoor-memory:${SPOOR_IMAGE_TAG:-latest} # one-click update needs latest
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 40s
+    mem_limit: 2g
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://spoor_app:${POSTGRES_APP_PASSWORD}@db:5432/spoor
+      DATABASE_MIGRATE_URL: postgres://spoor:${POSTGRES_PASSWORD}@db:5432/spoor # superuser, startup only
+      SPOOR_PUBLIC_URL: ${SPOOR_PUBLIC_URL:-http://localhost:3000}
+      SPOOR_ADMIN_EMAIL: ${SPOOR_ADMIN_EMAIL:?set SPOOR_ADMIN_EMAIL in .env}
+      SPOOR_ADMIN_PASSWORD: ${SPOOR_ADMIN_PASSWORD:?set SPOOR_ADMIN_PASSWORD in .env}
+      SPOOR_TRUST_PROXY: ${SPOOR_TRUST_PROXY:-}
+      SPOOR_SECRETS_KEY: ${SPOOR_SECRETS_KEY:-} # encrypts provider API keys stored in the database (ADR-0067)
+      SPOOR_BACKUP_DIR: /var/lib/spoor/backups
+      SPOOR_UPDATER_SECRET: ${SPOOR_UPDATER_SECRET:-} # one-click update: empty = off
+    networks: [default, updater]
+    volumes:
+      - spoor-backups:/var/lib/spoor/backups
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      start_period: 120s
+      retries: 5
+    ports:
+      - "${SPOOR_HTTP_BIND:-0.0.0.0}:${SPOOR_HTTP_PORT:-3000}:3000"
+
+  # Optional: automatic Let's Encrypt HTTPS. COMPOSE_PROFILES=caddy and SPOOR_DOMAIN (DNS -> this host, ports 80/443).
+  caddy:
+    profiles: ["caddy"]
+    image: caddy:2.11.7-alpine
+    restart: unless-stopped
+    depends_on: [app]
+    environment:
+      SPOOR_DOMAIN: ${SPOOR_DOMAIN:-localhost}
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+
+  # Optional, off by default: one-click update from /admin/status. COMPOSE_PROFILES=updater and SPOOR_UPDATER_SECRET.
+  # The only service that holds the Docker socket (root-equivalent on the host). See docs/operations.md, section 7.
+  updater:
+    profiles: ["updater"]
+    image: ghcr.io/spectado/spoor-memory:${SPOOR_IMAGE_TAG:-latest} # the same image as app
+    command: ["node", "dist/updater.js"]
+    restart: unless-stopped
+    init: true
+    user: "0:0" # owner of the socket; all capabilities dropped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    environment:
+      SPOOR_UPDATER_SECRET: ${SPOOR_UPDATER_SECRET:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - spoor-updater-state:/state
+    networks: [updater]
+    healthcheck: { disable: true }
+
+networks:
+  updater: { internal: true } # app <-> updater only
+
+configs:
+  app-role: # runs once, on an empty volume: creates the runtime database role (no superuser)
+    content: |
+      psql -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" <<SQL
+      CREATE ROLE spoor_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD '$$POSTGRES_APP_PASSWORD';
+      GRANT CONNECT, TEMPORARY ON DATABASE $$POSTGRES_DB TO spoor_app;
+      GRANT USAGE, CREATE ON SCHEMA public TO spoor_app;
+      SQL
+  caddyfile:
+    content: |
+      {$$SPOOR_DOMAIN} {
+        encode zstd gzip
+        reverse_proxy app:3000
+      }
+
+volumes:
+  spoor-pgdata:
+  spoor-backups:
+  spoor-updater-state:
+  caddy-data:
+  caddy-config:

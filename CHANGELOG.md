@@ -2,6 +2,15 @@
 
 All notable changes. Format after Keep a Changelog; versions follow semver.
 
+## [Unreleased]
+
+### Added
+
+- **Quick install.** `deploy/install.sh` (`curl -fsSL .../deploy/install.sh | sh`) asks a few questions, generates every
+  secret and writes a ready-to-run `docker-compose.yml` and `.env`; optional Caddy HTTPS (`--domain`), one-click update
+  (`--updater`) and a single-file variant for Portainer (`--single-file`). Re-running it upgrades and keeps `.env`. The
+  compose file it uses is the new self-contained `deploy/docker-compose.yml`.
+
 ## [0.11.1] - 2026-12-05
 
 A CLI release: `spoor init` runs by itself after an update. The server, the web UI and the database are as in 0.11.0 (no
