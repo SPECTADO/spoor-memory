@@ -12,8 +12,42 @@ you turn on an external embedding provider.
 
 ![Project dashboard](docs/screenshots/dashboard.png)
 
+## Quick install
+
+You only need Docker (with the Compose plugin 2.23.1 or later) -- no checkout of this repository. One command downloads
+the install script, which asks a few questions, generates every secret and writes a ready-to-run `docker-compose.yml` +
+`.env` into a directory of your choice:
+
+**macOS / Linux**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/SPECTADO/spoor-memory/main/deploy/install.sh | sh
+```
+
+With options instead of questions (`sh -s -- --help` lists them all):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/SPECTADO/spoor-memory/main/deploy/install.sh \
+  | sh -s -- --dir /opt/spoor --domain spoor.example.com --admin-email you@example.com --start
+```
+
+`--domain` adds Caddy with an automatic Let's Encrypt certificate; `--updater` turns on the one-click update;
+`--single-file` inlines every value into the compose file for Portainer. Re-running the script in the same directory
+upgrades the compose file and keeps every value in `.env`.
+
+**Windows**
+
+The script is a POSIX shell script, so run the same command inside **WSL 2** (which Docker Desktop uses anyway) or
+**Git Bash** -- it does not run in PowerShell or `cmd`. Alternatively skip the script on any system: download
+[`deploy/docker-compose.yml`](deploy/docker-compose.yml) and set the variables listed at its top.
+
+Then `cd <dir> && docker compose up -d`, open the URL you chose and log in as the admin. Connecting repositories:
+[Install the CLI](#install-the-cli-and-connect-a-repository); details, HTTPS and updates:
+[Install the server](#install-the-server-docker-compose).
+
 ## Contents
 
+- [Quick install](#quick-install)
 - [What you get](#what-you-get)
 - [AI tool integration](#ai-tool-integration)
 - [The web UI](#the-web-ui)
@@ -218,6 +252,8 @@ Full tour: [docs/user-guide.md](docs/user-guide.md).
 
 You need Docker with the compose plugin (Compose 2.23.1 or later), 2 CPUs and about 2 GB of memory for the app container.
 Spoor is published as a ready-made image, `ghcr.io/spectado/spoor-memory`; you do not need this repository to run it.
+[Quick install](#quick-install) does steps 1 and 2 for you (its compose file is
+[`deploy/docker-compose.yml`](deploy/docker-compose.yml)); the steps below are the same by hand.
 
 **1. Create a folder with a `docker-compose.yml`:**
 
