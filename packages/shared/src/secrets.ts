@@ -104,12 +104,16 @@ function urlPasswordOk(m: RegExpExecArray): boolean {
  * and all whitespace go.
  */
 function pemBody(s: string): string {
-  return s
-    .replace(/\\+[nr]/g, '\n')
-    .replace(/\\+\//g, '/')
-    .replace(/^[\s>"']+/gm, '')
-    .replace(/^[A-Za-z-]+:.*$/gm, '')
-    .replace(/\s+/g, '')
+  return (
+    s
+      // a run of backslashes counts as one, collapsed first so every pattern here is linear in the input
+      .replace(/\\{2,}/g, '\\')
+      .replace(/\\[nr]/g, '\n')
+      .replace(/\\\//g, '/')
+      .replace(/^[\s>"']+/gm, '')
+      .replace(/^[A-Za-z-]+:.*$/gm, '')
+      .replace(/\s+/g, '')
+  )
 }
 
 const RULES: Rule[] = [
