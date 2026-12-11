@@ -336,6 +336,18 @@ and once the CLI matches, the session start in a repo whose committed `.claude/s
 `spoor init` runs `spoor init` itself (0.11.1) and names the files to commit; new hooks take effect in the session after that.
 With `SPOOR_AUTO_INIT=0`, in CI, and with a CLI before 0.11.1 it asks for `spoor init` instead.
 
+**Upgrading to 0.12 (secret guard on writes, same-text check, recall eval; ADR-0084, ADR-0085).** Back up first, as always
+(the one-click update makes a `pre-update` backup itself). Nothing else is required.
+
+- *Secret guard.* From this version an MCP write whose title, body or extras hold a credential is refused with
+  `ERR secret_detected`, in every project and without a setting change; web, push and import writes are saved with a warning
+  (auth-and-security.md section 19). The project setting `write_guard.secrets` (`off`, `warn`, `block`; Settings, Secret guard)
+  changes it. Items stored before the upgrade are not scanned.
+- *Migrations 0023 and 0024* run at startup. 0023 builds the index `items_same_text_idx` (one pass over `items`),
+  0024 replaces the function of the edge scope trigger. Both are one-way: rolling back to 0.11
+  means restoring the backup taken before the upgrade.
+- *CLI.* Install `spoor-memory@0.12.0`; the session start refreshes the committed hook files itself (0.11.1).
+
 **Upgrading to 0.11 (linked projects, proposals, link suggestions, the AI judge; ADR-0077 (0.11 scope)).** Back up first, as
 always (the one-click update makes a `pre-update` backup itself). Nothing else is required, but check one thing before you start.
 

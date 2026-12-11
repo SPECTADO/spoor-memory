@@ -4,6 +4,25 @@ All notable changes. Format after Keep a Changelog; versions follow semver.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-11
+
+Write-path guards and a recall eval: a secret guard on writes, a same-text refusal of MCP creates that holds under
+parallel writers and embedding outages, a fix of the edge scope trigger, a quick install script, and a frozen eval set
+for search. Migrations 0023 and 0024 are one-way.
+
+### Upgrade notes
+
+Full notes: operations.md §7, "Upgrading to 0.12". In short:
+
+- **MCP writes that hold a credential are now refused** (`ERR secret_detected`), in every project, without a setting
+  change. Web, push and import writes are saved with a warning. Change it per project with `write_guard.secrets`
+  (`off`, `warn`, `block`) on Settings, Secret guard. Items stored before the upgrade are not scanned.
+- **Migration 0023** builds the index `items_same_text_idx` in one pass over `items` at startup; **migration 0024**
+  replaces the function of the edge scope trigger. Nothing to do by hand.
+- **Rolling back to 0.11** means restoring the backup taken before the upgrade.
+- **CLI.** Install the matching CLI (`npm i -g spoor-memory@0.12.0`); the next session start in each repository refreshes
+  the committed hook files itself.
+
 ### Added
 
 - **Recall eval.** `pnpm eval:recall` runs a frozen set of 99 items and 80 graded queries (English, Czech with and
@@ -15,7 +34,6 @@ All notable changes. Format after Keep a Changelog; versions follow semver.
   secret and writes a ready-to-run `docker-compose.yml` and `.env`; optional Caddy HTTPS (`--domain`), one-click update
   (`--updater`) and a single-file variant for Portainer (`--single-file`). Re-running it upgrades and keeps `.env`. The
   compose file it uses is the new self-contained `deploy/docker-compose.yml`.
-
 - **Secret guard on writes.** Spoor looks for credentials in an item's title, body and extras when it is written: GitHub,
   AWS, Slack, OpenAI, Anthropic, Stripe live, Google and npm keys, Spoor tokens, PEM private keys, JWTs and URLs with a
   password (full token shapes only; prose that names a prefix and placeholders such as `xxxx` or `EXAMPLE` do not match).
