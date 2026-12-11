@@ -327,9 +327,13 @@ There is one suggestion row per unordered item pair whatever its state, so an ac
   "memory":    { "exclusive": true },
   "skills":    { "optional": [] },
   "live":      { "enabled": true },
-  "links":     { "scan": { "enabled": true, "judge": false } }
+  "links":     { "scan": { "enabled": true, "judge": false } },
+  "write_guard": {}
 }
 ```
+`write_guard.secrets` (0.11.2) is `off`, `warn` or `block` and unset by default: the secret guard then blocks MCP writes and
+warns on every other path; `block` refuses MCP and web writes, push and import still only warn (auth-and-security.md §19).
+`secrets: null` in a patch removes the key (back to the default).
 `links.scan.enabled` (0.11) is a boolean, default true: the `link-scan` job looks for related items between this project (as the consumer) and the providers it links to (project-links.md section 10). `links.scan.judge` (0.11) is a boolean, default false: item text of this project may be sent to the instance's AI judge (project-links.md section 11); nothing is sent while no provider is enabled or while the other project of a pair has it off. A patch merges the keys of `scan` one by one (`{links:{scan:{judge:true}}}` keeps a stored `enabled: false`); unknown keys under `links` and `scan` are refused.
 Ranges: `stale_days` 1–3650, `archive_days` 1–3650, `observation_days` 1–365,
 `default_budget` 200–8000, `decision_window_days` 1–365, `threshold` 0.60–0.99, `related_min_cos` 0.40–0.90, `refuse_threshold` 0.80–1.0 or `null` (the `dedupe` defaults shown are those of the built-in model; a key nobody stored takes the default of the project's active embedding model, 0.75, 0.50 and 0.90 for embeddinggemma, search-and-digest.md §5, ADR-0028),
@@ -739,6 +743,7 @@ CREATE TABLE audit_log (                -- append-only (same trigger); hard dele
   action        text NOT NULL,          -- 'item.create','item.update','item.verify','item.pin','item.stale',
                                         -- 'item.archive','item.restore','item.delete','edge.add','edge.remove',
                                         -- 'item.push','item.push_rejected','item.dedupe_hit',
+                                        -- 'item.secret_guard' (data: action blocked|warned, labels, fields; never the value),
                                         -- 'review.duplicate_dismissed','token.create',
                                         -- 'token.revoke','member.set','member.remove','project.update',
                                         -- 'item.expire','project.settings','project.import',

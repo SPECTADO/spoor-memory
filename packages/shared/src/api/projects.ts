@@ -111,6 +111,8 @@ export interface ProjectJson {
     live?: { enabled: boolean }
     /** Link scan (0.11): a server before 0.11 leaves it out; read a missing one as on. */
     links?: { scan: { enabled: boolean; judge: boolean } }
+    /** The secret guard (0.11.2): `secrets` absent = the default (block for MCP, warn elsewhere). */
+    write_guard?: { secrets?: 'off' | 'warn' | 'block' }
   }
   /**
    * Effective role. Projects: the membership role, `admin` for an instance admin. `_shared`: `admin` for an

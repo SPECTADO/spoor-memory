@@ -34,6 +34,7 @@ import {
   items,
   projectLinks,
   projectLinkTokens,
+  projects,
   proposals,
   requestLog,
 } from '../../db/schema.js'
@@ -346,6 +347,81 @@ describe('filing a proposal through MCP', () => {
     const r = await propose(c, { title: 'Bad tags here', tags: ['Not A Slug!'] })
     expect(r.isError).toBe(true)
     expect(r.text).toContain('invalid_input')
+  })
+
+  it('refuses a proposal that looks like it holds a secret (the target blocks MCP writes by default)', async () => {
+    const s = await setup()
+    const c = await s.connect(s.tokens.dev.secret)
+    // an AWS-key-shaped value built at run time, so the repo holds no token-shaped literal
+    const value = ['AKIA', 'Q7ZB2M4XK9TR3WNE'].join('')
+    const r = await propose(c, { title: 'Billing export key', body: `key id ${value}` })
+    expect(r.isError).toBe(true)
+    expect(r.text).toMatch(/^ERR secret_detected: body looks like it holds an AWS access key id/)
+    expect(r.text).not.toContain(value)
+    expect(await rows(s.billing.id)).toHaveLength(0)
+    const [a] = await audits(s.billing.id, 'item.secret_guard')
+    expect(a).toMatchObject({ via: 'mcp', data: { action: 'blocked', fields: ['body'] } })
+    expect(JSON.stringify(a)).not.toContain(value)
+  })
+
+  describe('the secret guard obeys the stricter of the two projects', () => {
+    const guard = async (id: string, mode: 'off' | 'warn' | 'block') => {
+      await db()
+        .update(projects)
+        .set({ settings: { write_guard: { secrets: mode } } })
+        .where(eq(projects.id, id))
+    }
+    const keyBody = () => `key id ${['AKIA', 'Q7ZB2M4XK9TR3WNE'].join('')}`
+
+    it('refuses when the proposing project blocks and the target is off', async () => {
+      const s = await setup()
+      await guard(s.acme.id, 'block')
+      await guard(s.billing.id, 'off')
+      const c = await s.connect(s.tokens.dev.secret)
+      const r = await propose(c, { title: 'Billing export key', body: keyBody() })
+      expect(r.isError).toBe(true)
+      expect(r.text).toMatch(/^ERR secret_detected: body looks like it holds an AWS access key id/)
+      expect(r.text).not.toContain('AKIAQ7ZB')
+      expect(await rows(s.billing.id)).toHaveLength(0)
+      const [a] = await audits(s.billing.id, 'item.secret_guard')
+      expect(a).toMatchObject({ via: 'mcp', data: { action: 'blocked', fields: ['body'] } })
+      expect(JSON.stringify(a)).not.toContain('AKIAQ7ZB')
+    })
+
+    it('saves when both projects are off', async () => {
+      const s = await setup()
+      await guard(s.acme.id, 'off')
+      await guard(s.billing.id, 'off')
+      const c = await s.connect(s.tokens.dev.secret)
+      const r = await propose(c, { title: 'Billing export key', body: keyBody() })
+      expect(r.isError).toBeFalsy()
+      expect(await rows(s.billing.id)).toHaveLength(1)
+      expect(await audits(s.billing.id, 'item.secret_guard')).toHaveLength(0)
+    })
+
+    it('refuses when the target blocks and the proposing project is off', async () => {
+      const s = await setup()
+      await guard(s.acme.id, 'off')
+      await guard(s.billing.id, 'block')
+      const c = await s.connect(s.tokens.dev.secret)
+      const r = await propose(c, { title: 'Billing export key', body: keyBody() })
+      expect(r.isError).toBe(true)
+      expect(r.text).toContain('secret_detected')
+      expect(await rows(s.billing.id)).toHaveLength(0)
+    })
+
+    it('files with a warned audit row when the stricter mode is warn', async () => {
+      const s = await setup()
+      await guard(s.acme.id, 'warn')
+      await guard(s.billing.id, 'off')
+      const c = await s.connect(s.tokens.dev.secret)
+      const r = await propose(c, { title: 'Billing export key', body: keyBody() })
+      expect(r.isError).toBeFalsy()
+      expect(await rows(s.billing.id)).toHaveLength(1)
+      const [a] = await audits(s.billing.id, 'item.secret_guard')
+      expect(a).toMatchObject({ data: { action: 'warned', fields: ['body'] } })
+      expect(JSON.stringify(a)).not.toContain('AKIAQ7ZB')
+    })
   })
 
   it('caps the pending proposals per link', async () => {

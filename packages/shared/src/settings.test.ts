@@ -12,7 +12,9 @@ import {
   refuseThreshold,
   relatedMinCos,
   resolveProjectSettings,
+  secretGuardMode,
   settingsPatchPaths,
+  stricterSecretGuardMode,
 } from './settings.js'
 
 describe('project settings', () => {
@@ -27,8 +29,10 @@ describe('project settings', () => {
       skills: { optional: [] },
       live: { enabled: true },
       links: { scan: { enabled: true, judge: false } },
+      write_guard: {},
     })
     expect(projectSettings.safeParse({ cleanup: { nope: 1 } }).success).toBe(false)
+    expect(projectSettings.safeParse({ write_guard: { secrets: 'loud' } }).success).toBe(false)
     expect(projectSettings.safeParse({ live: { enabled: 'no' } }).success).toBe(false)
     expect(projectSettings.safeParse({ live: { nope: true } }).success).toBe(false)
     expect(projectSettings.safeParse({ memory: { exclusive: 'yes' } }).success).toBe(false)
@@ -337,4 +341,53 @@ describe('defaultsKey (ADR-0072)', () => {
     expect(resolveProjectSettings({}, 'ollama-gpu:embeddinggemma/768', gemmaRow).dedupe).toEqual(gemma)
     expect(resolveProjectSettings({}, 'ollama-gpu:embeddinggemma/768').dedupe).toEqual(e5)
   })
+})
+
+describe('write_guard.secrets', () => {
+  const at = (secrets?: 'off' | 'warn' | 'block') =>
+    projectSettings.parse(secrets === undefined ? {} : { write_guard: { secrets } })
+
+  it('unset: block for MCP, warn for the web, push and import', () => {
+    expect(secretGuardMode(at(), 'mcp')).toBe('block')
+    expect(secretGuardMode(at(), 'web')).toBe('warn')
+    expect(secretGuardMode(at(), 'cli')).toBe('warn')
+    expect(secretGuardMode(at(), 'import')).toBe('warn')
+  })
+
+  it('block refuses MCP and web writes; push and import still only warn', () => {
+    expect(secretGuardMode(at('block'), 'mcp')).toBe('block')
+    expect(secretGuardMode(at('block'), 'web')).toBe('block')
+    expect(secretGuardMode(at('block'), 'cli')).toBe('warn')
+    expect(secretGuardMode(at('block'), 'import')).toBe('warn')
+  })
+
+  it('warn and off hold for every path', () => {
+    for (const via of ['mcp', 'web', 'cli', 'import'] as const) {
+      expect(secretGuardMode(at('warn'), via)).toBe('warn')
+      expect(secretGuardMode(at('off'), via)).toBe('off')
+    }
+  })
+
+  it('a patch sets a mode, and null goes back to the default', () => {
+    const stored = mergeSettings({}, projectSettingsPatch.parse({ write_guard: { secrets: 'off' } }))
+    expect(stored).toEqual({ write_guard: { secrets: 'off' } })
+    expect(mergeSettings(stored, projectSettingsPatch.parse({ write_guard: { secrets: null } }))).toEqual({})
+    expect(projectSettingsPatch.safeParse({ write_guard: { secrets: 'loud' } }).success).toBe(false)
+  })
+})
+
+describe('stricterSecretGuardMode', () => {
+  const modes = ['off', 'warn', 'block'] as const
+  const expected = {
+    off: { off: 'off', warn: 'warn', block: 'block' },
+    warn: { off: 'warn', warn: 'warn', block: 'block' },
+    block: { off: 'block', warn: 'block', block: 'block' },
+  } as const
+  for (const a of modes) {
+    for (const b of modes) {
+      it(`${a} and ${b} give ${expected[a][b]}`, () => {
+        expect(stricterSecretGuardMode(a, b)).toBe(expected[a][b])
+      })
+    }
+  }
 })

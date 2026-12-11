@@ -11,6 +11,14 @@ All notable changes. Format after Keep a Changelog; versions follow semver.
   (`--updater`) and a single-file variant for Portainer (`--single-file`). Re-running it upgrades and keeps `.env`. The
   compose file it uses is the new self-contained `deploy/docker-compose.yml`.
 
+- **Secret guard on writes.** Spoor looks for credentials in an item's title, body and extras when it is written: GitHub,
+  AWS, Slack, OpenAI, Anthropic, Stripe live, Google and npm keys, Spoor tokens, PEM private keys, JWTs and URLs with a
+  password (full token shapes only; prose that names a prefix and placeholders such as `xxxx` or `EXAMPLE` do not match).
+  By default an MCP write is refused with `ERR secret_detected: body looks like it holds a GitHub token`, and a web, push
+  or import write is saved with a warning. The new project setting `write_guard.secrets` (`off`, `warn`, `block`; Settings,
+  Secret guard) changes it; push and import only ever warn. Each refused or flagged write gets an `item.secret_guard` audit
+  row with the labels and fields, never the value. A proposal into a linked project obeys the stricter of the two
+  projects' modes (an unset one counts as `block` there). No scan of items stored before. See auth-and-security.md section 19.
 
 ### Fixed
 

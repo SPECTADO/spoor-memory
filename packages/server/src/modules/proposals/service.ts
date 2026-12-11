@@ -139,6 +139,13 @@ export class ProposalService {
       },
       'project',
     )
+    // the secret guard (auth-and-security.md section 19): the stricter of the target's and the proposing project's
+    // mode for an MCP write; the accept (a web create) checks again under the target's own setting
+    await this.items.checkProposalSecrets(targetCaller, auth.project.id, {
+      title: input.title,
+      body: input.body ?? '',
+      extras: {},
+    })
     const relations = await this.resolveRelations(targetCaller, input.relations ?? [])
 
     const payload: ProposalPayload = {

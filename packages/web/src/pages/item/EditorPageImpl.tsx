@@ -12,7 +12,7 @@ import { type FormEvent, useEffect, useId, useRef, useState } from 'react'
 import { useBlocker, useLocation, useNavigate, useParams, useSearchParams } from 'react-router'
 import { ApiError, isApiError } from '../../api/client'
 import { revisionConflict, useCreateItem, useItem, usePatchItem } from '../../api/hooks'
-import type { ItemJson, RevisionConflictDetails, Space } from '../../api/types'
+import type { ItemJson, ItemWarning, RevisionConflictDetails, Space } from '../../api/types'
 import { useCan } from '../../components/RequireRole'
 import { dateTime } from '../../lib/format'
 import { isShared, itemPath, projectPath, useProjectSlug } from '../../lib/paths'
@@ -228,7 +228,8 @@ function ItemEditor({ slug, space, item }: { slug: string; space: Space; item?: 
         const mirrored = res.warnings.some((w) => w.code === 'mirrored_item')
         toast.success(
           `Saved as r${res.item.revision}`,
-          mirrored ? 'Saved in Spoor only. The repo file is unchanged.' : undefined,
+          secretNote(res.warnings) ??
+            (mirrored ? 'Saved in Spoor only. The repo file is unchanged.' : undefined),
         )
         finish(itemPath(slug, res.item.handle))
       },
@@ -252,7 +253,7 @@ function ItemEditor({ slug, space, item }: { slug: string; space: Space; item?: 
     if (mode === 'create') {
       create.mutate(createBody(values, space, { shared }), {
         onSuccess: (res) => {
-          toast.success(`Created ${res.item.handle}`)
+          toast.success(`Created ${res.item.handle}`, secretNote(res.warnings))
           finish(itemPath(slug, res.item.handle), { warnings: res.warnings })
         },
         onError: handleError,
@@ -468,4 +469,12 @@ function ItemEditor({ slug, space, item }: { slug: string; space: Space; item?: 
       </Dialog>
     </section>
   )
+}
+
+/** The secret guard's warning of a saved write (auth-and-security.md section 19): field names and labels, never the value. */
+function secretNote(warnings: readonly ItemWarning[]): string | undefined {
+  const w = warnings.find((x) => x.code === 'secret_detected')
+  if (!w) return undefined
+  const what = typeof w.message === 'string' ? w.message : 'it looks like it holds a secret'
+  return `Saved, but ${what}. Remove it and say where the secret lives instead.`
 }

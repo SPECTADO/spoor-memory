@@ -10,6 +10,10 @@ import { skillNameSchema } from './frontmatter.js'
 /** At most this many optional shared skills switched on per project. */
 export const SKILLS_OPTIONAL_MAX = 200
 
+/** `write_guard.secrets` (auth-and-security.md section 19). */
+export const SECRET_GUARD_MODES = ['off', 'warn', 'block'] as const
+export type SecretGuardMode = (typeof SECRET_GUARD_MODES)[number]
+
 /** One schema per field, shared by the full schema (with defaults) and the patch schema (all optional). */
 const fields = {
   cleanup: {
@@ -72,6 +76,13 @@ const fields = {
        */
       judge: z.boolean(),
     }),
+  },
+  write_guard: {
+    /**
+     * The write-time secret guard (auth-and-security.md section 19). Unset: `block` for MCP writes, `warn` for the
+     * web, push and import. `block` refuses MCP and web writes; push and import always only warn.
+     */
+    secrets: z.enum(SECRET_GUARD_MODES),
   },
 } as const
 
@@ -234,6 +245,8 @@ export const projectSettings = z.strictObject({
         .prefault({}),
     })
     .prefault({}),
+  /** `secrets` stays unset unless an admin chose a mode: the default depends on the write path (`secretGuardMode`). */
+  write_guard: z.strictObject({ secrets: f.write_guard.secrets.optional() }).prefault({}),
 })
 export type ProjectSettings = z.infer<typeof projectSettings>
 
@@ -300,8 +313,34 @@ export const projectSettingsPatch = z.strictObject({
         .optional(),
     })
     .optional(),
+  /** `secrets: null` goes back to the default (unset). */
+  write_guard: z.strictObject({ secrets: f.write_guard.secrets.nullable().optional() }).optional(),
 })
 export type ProjectSettingsPatch = z.infer<typeof projectSettingsPatch>
+
+/**
+ * What the secret guard does with a write through `via` (auth-and-security.md section 19). Unset: `block` for MCP,
+ * `warn` for every other path. `block` holds for MCP and the web only: a push or an import, whose author is a human
+ * or a repo file, is never refused, only flagged. `off` turns the guard off everywhere.
+ */
+export function secretGuardMode(
+  settings: Pick<ProjectSettings, 'write_guard'>,
+  via: 'mcp' | 'web' | 'cli' | 'import',
+): SecretGuardMode {
+  const set = settings.write_guard.secrets
+  if (set === 'off') return 'off'
+  if (set === undefined) return via === 'mcp' ? 'block' : 'warn'
+  return set === 'block' && (via === 'mcp' || via === 'web') ? 'block' : 'warn'
+}
+
+/**
+ * The stricter of two guard modes, `block` over `warn` over `off`. A proposal into a linked project obeys the stricter
+ * of the two projects' effective modes (auth-and-security.md section 19).
+ */
+export function stricterSecretGuardMode(a: SecretGuardMode, b: SecretGuardMode): SecretGuardMode {
+  const rank: Record<SecretGuardMode, number> = { off: 0, warn: 1, block: 2 }
+  return rank[a] >= rank[b] ? a : b
+}
 
 /**
  * The cosine floor related-item suggestions use: `dedupe.related_min_cos`, clamped to 0.01 below the duplicate
@@ -344,7 +383,7 @@ function stripUndefined(v: Record<string, unknown>): Record<string, unknown> {
 }
 
 /** Keys whose `null` in a patch removes the stored key instead of storing null (a pinned model is unpinned). */
-const CLEARED_BY_NULL: ReadonlySet<string> = new Set(['embedding.model'])
+const CLEARED_BY_NULL: ReadonlySet<string> = new Set(['embedding.model', 'write_guard.secrets'])
 
 /**
  * Deep-merge a patch into the stored (explicit-keys-only) settings. Returns what to store; validate the

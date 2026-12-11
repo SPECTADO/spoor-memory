@@ -167,6 +167,13 @@ export function noteLines(notes: readonly string[], warnings: readonly { code: s
   for (const w of warnings) {
     if (w.code === 'embedding_pending') out.push('note: embedding pending; keyword search finds it meanwhile')
     else if (w.code === 'status_kept_superseded') out.push('note: status kept superseded')
+    else if (w.code === 'secret_detected') {
+      // auth-and-security.md section 19: labels and field names only, never the value
+      const msg = (w as { message?: unknown }).message
+      out.push(
+        `note: saved, but ${oneLine(typeof msg === 'string' ? msg : 'it looks like it holds a secret')}; remove it with an update and name where the secret lives`,
+      )
+    }
   }
   return out
 }

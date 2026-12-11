@@ -45,6 +45,14 @@ export {
   viewOf,
 } from './rows.js'
 export {
+  auditSecret,
+  findSecrets,
+  guardModeOf,
+  type SecretFinding,
+  type SecretWarning,
+  secretMessage,
+} from './secret-guard.js'
+export {
   type CreateResult,
   type DuplicateHit,
   ItemService,
