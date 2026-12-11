@@ -18,7 +18,7 @@ export default defineConfig({
       {
         test: {
           name: 'unit',
-          include: ['src/**/*.test.ts'],
+          include: ['src/**/*.test.ts', 'eval/**/*.test.ts'],
           exclude: ['src/**/*.integration.test.ts'],
         },
       },

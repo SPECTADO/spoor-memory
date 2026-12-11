@@ -740,6 +740,74 @@ Item score = max strength over (anchor × file) pairs; ties go to more matched f
 anchors, ≤ 200 files and candidates limited to `items_anchored_idx` rows of the project, matching is
 pure in-process JS.
 
+## 9. Recall eval (frozen set)
+
+Search changes are measured, not felt. `packages/server/eval/recall/` holds a frozen set and a runner:
+`pnpm eval:recall`. ADR pending.
+
+**What the set is.** `corpus.ts` is the memory of a fictional freight team: 99 items (memories, decisions, a few docs),
+in English and Czech, with error codes, paths, identifiers, config keys and version numbers. It also holds:
+- superseded and archived items, which search must never return (the run fails if one comes back);
+- full-text decoys, which match a query by words but are about something else (a path prefix, a shared name);
+- vector decoys, which are about a neighbouring subject and answer no query.
+
+`queries.ts` has 80 queries with graded labels (3 answers it, 2 a good second source, 1 mentions it). Categories:
+exact identifier, paraphrase, Czech, Czech without diacritics, cross-language, error code, path, and negative (nothing
+in the memory answers it).
+
+**What is measured.** Every query runs through `SearchService.search` (the call behind `spoor_search`, limit 10) and
+through `RecallService.recall` (the prompt-recall path, limit 5, with the cosine floor of ADR-0037). Per category and
+overall, for the positive queries: Hit@1, Hit@3, Hit@5, MRR, nDCG@10 (gain 2^grade - 1). For the negative queries:
+the false-positive rate, the share for which prompt recall returned anything. Plain search is not used for it,
+because it has no floor and always returns its nearest items. Also printed: items returned that are inactive (must
+be 0), queries where a decoy outranks the first relevant item, and the share of positive queries for which prompt
+recall finds a relevant item (the price of the floor).
+
+**Run it.**
+- `DATABASE_URL=postgres://.../spoor_eval_test pnpm eval:recall` (a pgvector database whose name ends in `_test`;
+  `pnpm test:db:up` starts one). The run migrates it and adds one project `eval-recall-*`; use a dedicated database
+  you can throw away (for example `spoor_eval_test`), not the one the integration tests fill. Search and recall run
+  with `includeShared: false`, and an item that is not in the fixture stops the run.
+- The provider: `--provider local` needs `SPOOR_MODEL_DIR` with `Xenova/multilingual-e5-small` (as `bench:realistic`);
+  `--provider fake` is the deterministic bag-of-words provider of the tests; `auto` (default) takes the local model
+  when it is there and says so when it falls back.
+- It writes `eval/recall/results/<provider>.json` (not committed) and compares with `eval/recall/baselines/<provider>.json`
+  (committed; one per provider and model tag). It exits 1 when an overall headline metric falls by more than
+  `--tolerance` (default 0.02), when MRR or nDCG@10 of a category falls by more than `--category-tolerance` (default 0.10),
+  when the negative false-positive rate rises by more than the tolerance, when the share of positive queries for
+  which prompt recall finds a relevant item falls by more than the tolerance, when a query of the `exact`,
+  `error-code` or `path` category whose first relevant item was in the top 5 is now below rank 5 or missing, or when
+  an inactive item is returned. The run stops with an error when an item is stored without its embedding
+  (`embedding_pending`) or a search reports that the vector arm is unavailable, so a degraded run never becomes a baseline.
+  It exits 2 when the fixture differs from the baseline's (hash), because the numbers are then not comparable.
+  `--update-baseline` rewrites the baseline; `--verbose` lists every query with the rank of its first relevant item.
+- Noise: equal fused scores are ordered by the random item id, so a tie can flip between runs. Expect about 0.015 on
+  Hit@1 and nDCG@10 with the fake provider; keep the tolerance at 0.02 or more.
+
+**What the fake baseline proves.** Fake vectors are hashed words, so the vector arm only repeats the words of the full-text
+arm. The fake baseline guards the full-text arm, the fusion, the filters (inactive items, spaces), the chunking and the
+plumbing of both services; it says nothing about paraphrase, cross-language or the cosine floor (those categories
+score low on purpose and stay low). Judge semantic quality only with the baseline of the real model. As of this
+writing only the fake baseline is committed: the local model was not on the machine that built the set. Run
+`SPOOR_MODEL_DIR=... pnpm eval:recall --update-baseline` once with it and commit `baselines/local-*.json`.
+
+**Rules.**
+- Change ranking (weights, RRF constant, candidate counts, chunking, the floor, the tsquery) only with a before/after on this
+  set, in the same pull request: run it on the base, change the code, run it again, paste both overall rows.
+- Never edit a label or an item to make a number better. A change to the fixture is its own commit with a new baseline.
+- Add a query: append `q('xx-NN', '<category>', '<text>', { '<corpus key>': <grade> })` to `queries.ts`; if no item answers it,
+  add the item to `corpus.ts` first (a superseded item must come before the item that replaces it). Prefer a query that
+  failed in real use. Run with `--update-baseline`, read the diff of `first_relevant_rank`, commit both baselines.
+- It is not part of `pnpm test` (it needs a database and, for the real run, a downloaded model). In CI it runs on every pull
+  request and push to `main`, as the last two steps of the `integration` job (ci.yml): one creates the database
+  `spoor_eval_test` in the pgvector service (the integration tests truncate `spoor_test`, and the eval refuses a database
+  with foreign items), the other runs `pnpm eval:recall --provider fake` against it. The provider is named, never `auto`, so
+  CI cannot change provider by itself. A failing exit code (1 or 2) fails the job. With the fake provider this proves the
+  full-text arm, the fusion, the filters, the chunking and the plumbing of both services did not regress against
+  `baselines/fake.json`; it proves nothing about paraphrase, cross-language or the cosine floor. The real-model baseline
+  stays manual (`SPOOR_MODEL_DIR=... pnpm eval:recall`, compare with `baselines/local-*.json`); a job with the cached
+  model, nightly or on pull requests that touch `modules/search/`, is still open.
+
 ## Measured 2026-10-19
 
 Agent token cost on realistic data (BRIEF: useful context in one call of about 1500 tokens on a large repo).

@@ -6,6 +6,11 @@ All notable changes. Format after Keep a Changelog; versions follow semver.
 
 ### Added
 
+- **Recall eval.** `pnpm eval:recall` runs a frozen set of 99 items and 80 graded queries (English, Czech with and
+  without diacritics, error codes, paths, negatives) through the real search and prompt-recall services and reports Hit@k,
+  MRR, nDCG@10 and the false-positive rate per category; it fails when a headline metric drops against the committed
+  baseline. Not part of `pnpm test`; CI runs it on every pull request with the deterministic fake provider (full-text arm,
+  fusion and filters only; the real-model baseline stays manual). See search-and-digest.md section 9.
 - **Quick install.** `deploy/install.sh` (`curl -fsSL .../deploy/install.sh | sh`) asks a few questions, generates every
   secret and writes a ready-to-run `docker-compose.yml` and `.env`; optional Caddy HTTPS (`--domain`), one-click update
   (`--updater`) and a single-file variant for Portainer (`--single-file`). Re-running it upgrades and keeps `.env`. The
