@@ -381,7 +381,8 @@ export class ProjectRestoreService {
       await allowPurge(tx)
       // revisions, chunks, edges (by source) and duplicate pairs cascade; inbound edges come from the project
       // itself and, with an active link, from its consumers (the edge scope trigger): those dangle with the
-      // items and are linked again below, because the items keep their ids
+      // items and are linked again below, because the items keep their ids. The row order does not matter: the
+      // scope trigger lets an edge through whose source goes in the same delete (0024)
       await tx.delete(items).where(eq(items.projectId, row.id))
       const imported = await importArchive(this.deps, {
         parsed,

@@ -20,6 +20,13 @@ All notable changes. Format after Keep a Changelog; versions follow semver.
   in SQL inside the create's transaction, after the project row lock, with no vector. Web creates, `allow_duplicate`,
   decisions and the near-duplicate rules are unchanged. Migration 0023 adds the index `items_same_text_idx` (built on
   upgrade; one pass over `items`).
+- **Overwriting a project from a backup no longer depends on the order its items are deleted in.** The restore deleted
+  the project's items in one statement and left their edges to cascade. When a target's `SET NULL` ran before its
+  source's cascade, the edge scope trigger refused the delete and the restore failed with an internal error. The new
+  index changed the row order and exposed it. Two items that point at each other failed in either order. Migration
+  0024 fixes the trigger itself: an update of an edge whose source goes in the same delete passes, and the cascade
+  removes the edge right after. Any delete of many items now works in any row order. Deleting a whole project was not
+  affected (its edges cascade from the project row first).
 
 ## [0.11.1] - 2026-12-05
 

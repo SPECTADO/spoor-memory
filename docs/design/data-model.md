@@ -627,6 +627,15 @@ exists (else `P0002`) and only for `refines`, `supports` and `depends_on` (else 
 `dst_ref`; a revoked link leaves it in place. The graph and the item's edges list show it only to callers who read the
 provider (rendering, backlinks and the provider's right to remove an incoming edge: project-links.md §6).
 
+Migration `0024_edge_scope_on_cascade.sql` adds one rule for deletes of many items. The foreign-key actions of one
+`DELETE` run after all its rows are gone, in row order. When an edge's target comes first, its `ON DELETE SET NULL`
+updates `dst_id` while the source is already missing, and the trigger refused the whole delete with `P0002`. Now an
+`UPDATE` that keeps `src_id` and finds no source item passes unchecked: the `src_id` cascade of the same statement
+deletes the edge right after. No edge without a source can get in this way. `src_id` has a `NOT NULL` foreign key to
+`items` that is not deferrable, so a missing source is seen only inside the delete that removes it. An insert, or an
+update that changes `src_id`, runs every check as before. The order of a delete no longer matters, so a project
+restore and other multi-item deletes need no edges-first step.
+
 Migration `0004_library_guards.sql` extends `spoor_edge_scope()` (the body above plus the library rules) and raises the
 custom SQLSTATE **`SPL01`** (not `P0003`, which is plpgsql's built-in `too_many_rows`) when
 (a) a non-library source points at a library page with `conflicts_with`, `supersedes` or `drafted_from`, or

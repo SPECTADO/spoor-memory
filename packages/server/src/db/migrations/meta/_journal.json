@@ -169,6 +169,13 @@
       "when": 1796987029204,
       "tag": "0023_same_text_idx",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796996319880,
+      "tag": "0024_edge_scope_on_cascade",
+      "breakpoints": true
     }
   ]
 }
