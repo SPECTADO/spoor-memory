@@ -282,7 +282,7 @@ export interface EmbeddingProvider {
   only the new weights, so no provider exists for the projects' active tag until the cut-over. During
   that window the project runs **FTS-only**: `embedQuery` for the active tag is impossible, so search and
   `spoor_context` tier 4 use the full-text half only and say `note: vector search unavailable
-  (re-embedding)`; the near-duplicate check is skipped (`note: duplicate check skipped`); writes store
+  (re-embedding)`; the near-duplicate check is skipped (`note: duplicate check skipped`; the same-text refusal still runs); writes store
   active-model chunks with `embedding = NULL` (deleted at cut-over). The re-embed of such projects runs
   before provider-change re-embeds. This is recorded in ADR 0003; keeping the previous model's weights in
   the image for one release is the rejected alternative (image size), listed for the owner in
@@ -402,7 +402,16 @@ LIMIT 5;
    quoted strings, lower-cased. When each side states a value the other lacks (`60` vs `600`), the row carries
    `values: {new, existing}` and is a **different claim**. A one-sided difference (an elaboration) leaves `values` null.
 4. **Same text: refused (MCP only).** A row with `same_text` refuses the create: nothing is written except
-   `last_used_at = now()` on the existing item (audit `item.dedupe_hit`). The tool returns a **non-error** result:
+   `last_used_at = now()` on the existing item (audit `item.dedupe_hit`). The same text is also checked without a
+   vector, inside the create's transaction: the project row is locked first (`FOR NO KEY UPDATE`, the lock the item
+   number allocation takes anyway, ADR-0012), then one query looks for an item of the project and space with the same
+   normalised title and body, under the filters of step 2 (lifecycle, status, expiry, the observation rule, the
+   `supersedes` target). It goes through `items_same_text_idx` on `(project_id, space, md5(norm(title) || chr(10) ||
+   norm(coalesce(body, ''))))` (migration 0023; the expression lives in `src/db/same-text.ts`, the one definition of
+   `norm`). So the refusal holds while no probe vector exists (provider down, step 7), and of two concurrent creates of
+   one text the second waits for the first, sees it and is refused (ADR pending). A hit found this way reports
+   `cos=1.00`.
+   The tool returns a **non-error** result:
 ```
 DUPLICATE m42 r3 cos=1.00 [fact] Sessions are stored server-side in Postgres, not as JWT
 Not saved; the existing item has the same text.
@@ -438,8 +447,9 @@ note: similar to d3 r1 cos=0.95 [doc] "On-call runbook" · same doc → merge in
    When the values agree (MCP note or web warning), the create also records the pair (new item, existing item, cos, time) in
    `duplicate_pairs` ([data-model.md](data-model.md) §3) for the review queue's "Possible duplicates"
    ([cleanup-and-jobs.md](cleanup-and-jobs.md) §6). A pair whose values differ is not recorded.
-7. If the embedding fails (pending), the check is skipped and the result says
-   `note: duplicate check skipped`.
+7. If the embedding fails (pending), the vector check (steps 2, 3, 5, 6) is skipped and the result says
+   `note: duplicate check skipped`. The same-text refusal of step 4 still runs. Near-duplicates saved during the outage
+   are not checked again when their vector arrives; the review queue does not list them.
 
 **Calibration (2026-10-22, ADR-0025).** The spoor-bench pairs (10 reworded duplicates, 10 different facts on the same
 topics, title-only probes against title + body items), replayed with `multilingual-e5-small` q8: reworded duplicates

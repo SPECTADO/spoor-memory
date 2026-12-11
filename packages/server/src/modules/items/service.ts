@@ -33,6 +33,7 @@ import {
 } from '@spoor/shared'
 import { and, asc, desc, eq, inArray, ne, or, type SQL, sql } from 'drizzle-orm'
 import { alias } from 'drizzle-orm/pg-core'
+import { normText, SAME_TEXT_KEY_COLUMNS, sameTextKeyOf } from '../../db/same-text.js'
 import { duplicatePairs, edges, itemRevisions, items, memberships, projects } from '../../db/schema.js'
 import { systemActor, writeAudit } from '../../lib/audit.js'
 import {
@@ -558,7 +559,8 @@ export class ItemService {
    * Near-duplicate check (search-and-digest.md section 5, ADR-0025). `same`: a candidate with the same title and
    * body. `nearCopy`: the first candidate at or above `dedupe.refuse_threshold` (when on) whose values agree and
    * whose type is the new item's. `similar`: the first candidate at or above the per-project threshold whose
-   * values agree, else the first one at or above it whose values differ. `skipped` when no probe vector exists.
+   * values agree, else the first one at or above it whose values differ. `skipped` when no probe vector exists
+   * (the create's in-transaction `sameTextHit` still refuses the same text).
    */
   async dedupe(
     caller: Caller,
@@ -596,6 +598,76 @@ export class ItemService {
     }
   }
 
+  /**
+   * The same-text check of an MCP create (search-and-digest.md section 5): the first item of the project and space
+   * with the same normalised title and body (db/same-text.ts), under the candidate query's filters, found through
+   * `items_same_text_idx`. It needs no vector. Run inside the create's transaction after the project row lock,
+   * so a concurrent create of the same text has committed, or waits for this one.
+   */
+  private async sameTextHit(
+    tx: Tx,
+    projectId: string,
+    space: Space,
+    fields: { title: string; body: string; type: string | null },
+    excludeItemId: string | null,
+  ): Promise<DedupeCandidate | null> {
+    const res = await tx.execute<{
+      id: string
+      number: number
+      adr_number: number | null
+      space: Space
+      title: string
+      type: string | null
+      revision: number
+      lifecycle: string
+    }>(sql`
+      SELECT id, number, adr_number, space, title, type, revision, lifecycle FROM items
+      WHERE project_id = ${projectId} AND space = ${space}
+        AND ${sql.raw(SAME_TEXT_KEY_COLUMNS)} = ${sameTextKeyOf(fields.title, fields.body)}
+        AND ${normText(sql`title`)} = ${normText(sql`${fields.title}::text`)}
+        AND ${normText(sql`coalesce(body, '')`)} = ${normText(sql`${fields.body}::text`)}
+        AND lifecycle <> 'archived' AND status NOT IN ('superseded','deprecated')
+        AND (expires_at IS NULL OR expires_at > now())
+        AND (${fields.type}::text IS NULL OR type IS DISTINCT FROM 'observation' OR ${fields.type}::text = 'observation')
+        AND id IS DISTINCT FROM ${excludeItemId}::uuid
+      ORDER BY number
+      LIMIT 1`)
+    const r = res.rows[0]
+    if (!r) return null
+    return {
+      id: r.id,
+      number: r.number,
+      adrNumber: r.adr_number,
+      space: r.space,
+      title: r.title,
+      type: r.type,
+      revision: r.revision,
+      lifecycle: r.lifecycle,
+      cos: 1,
+      sameText: true,
+      values: null,
+    }
+  }
+
+  /** A refused MCP create: only `last_used_at` of the existing item and an `item.dedupe_hit` audit row. */
+  private async refuseDuplicate(
+    tx: Tx,
+    caller: Caller,
+    hit: DedupeCandidate,
+    match: RefusedDuplicate['match'],
+  ): Promise<RefusedDuplicate> {
+    const dup: RefusedDuplicate = { ...this.dupJson(caller, hit), match }
+    await touchUsed(tx, [hit.id])
+    const existing = (await loadItem(tx, hit.id)) as LoadedItem
+    const summary =
+      match === 'same_text' ? `duplicate of ${dup.handle} refused` : `near-copy of ${dup.handle} refused`
+    await this.audit(tx, caller, 'item.dedupe_hit', existing, summary, {
+      cos: Number(hit.cos.toFixed(4)),
+      match,
+    })
+    return dup
+  }
+
   private dupJson(caller: Caller, c: DedupeCandidate): DuplicateHit {
     const handle = handleOf({ ...c, projectKind: caller.project.kind }, viewOf(caller.project))
     return {
@@ -615,7 +687,9 @@ export class ItemService {
    * `near_duplicate` warning unless the values differ; MCP: `similar`), and the pair is recorded for the review
    * queue's "Possible duplicates" when the values agree. Only MCP (`dedupe: 'block'`) refuses: the same title and
    * body, or a near-copy at or above `dedupe.refuse_threshold`; it writes nothing but `last_used_at` of the
-   * existing item (and an audit row) and returns it. `allow_duplicate` skips the check.
+   * existing item (and an audit row) and returns it. The same text is checked again in the insert's
+   * transaction (`sameTextHit`), so it is refused without a vector and against a concurrent create.
+   * `allow_duplicate` skips the check.
    */
   async create(
     caller: Caller,
@@ -662,19 +736,7 @@ export class ItemService {
       const hit = mode === 'block' ? (found.same ?? found.nearCopy) : null
       if (hit) {
         const match = hit === found.same ? 'same_text' : 'near_copy'
-        const dup: RefusedDuplicate = { ...this.dupJson(caller, hit), match }
-        await withTx(this.db, async (tx) => {
-          await touchUsed(tx, [hit.id])
-          const existing = (await loadItem(tx, hit.id)) as LoadedItem
-          const summary =
-            match === 'same_text'
-              ? `duplicate of ${dup.handle} refused`
-              : `near-copy of ${dup.handle} refused`
-          await this.audit(tx, caller, 'item.dedupe_hit', existing, summary, {
-            cos: Number(hit.cos.toFixed(4)),
-            match,
-          })
-        })
+        const dup = await withTx(this.db, (tx) => this.refuseDuplicate(tx, caller, hit, match))
         return { item: null, row: null, warnings, duplicate: dup, similar: null, notes }
       }
       if (found.similar) {
@@ -695,9 +757,23 @@ export class ItemService {
     // `near_duplicate` warning, and no pair is recorded
     const pair: NearDuplicate | null = similar?.values === null && !isHumanOnlySpace(space) ? similar : null
     let pending = false
+    // the same text is refused (MCP) in this transaction, not only by the vector check above: that one is skipped
+    // without a probe vector and does not see a concurrent create. The project row is locked first (ADR-0012), in
+    // the mode allocate's UPDATE takes anyway, so creates of one project run the check and insert one at a time.
+    const checkSame = mode === 'block' && space !== 'decisions'
+    let refused: RefusedDuplicate | null = null
     const row = await this.createTx(explicitSlug, async (tx) => {
+      refused = null
+      if (checkSame) {
+        await tx.execute(sql`SELECT 1 FROM ${projects} WHERE id = ${caller.project.id} FOR NO KEY UPDATE`)
+        const same = await this.sameTextHit(tx, caller.project.id, space, fields, old?.id ?? null)
+        if (same) {
+          refused = await this.refuseDuplicate(tx, caller, same, 'same_text')
+          return null
+        }
+      }
       const actor = actorOf(caller)
-      const { row: created, obsDays } = await this.insertNew(tx, caller, {
+      const ins = await this.insertNew(tx, caller, {
         space,
         fields,
         pinned: input.pinned ?? false,
@@ -706,6 +782,7 @@ export class ItemService {
         decidedToday: space === 'decisions' && !input.decided_on,
         origin: opts.origin,
       })
+      const { row: created, obsDays } = ins
       for (const r of relTargets) await addEdge(tx, created, r.kind, r.to, actor)
       if (old) await this.applySupersede(tx, caller, created, old, { obsDays, prepared: oldPrepared })
       // saved next to a similar item whose values agree: a possible duplicate for the review queue. The
@@ -744,6 +821,8 @@ export class ItemService {
       }
       throw err
     })
+    // refused in the transaction: the same-text check ran, so the vector check's `skipped` note does not apply
+    if (!row) return { item: null, row: null, warnings: [], duplicate: refused, similar: null, notes: [] }
     this.pendingWarning(caller.project.id, pending, warnings)
     const fresh = (await loadItem(this.db, row.id)) as LoadedItem
     return { item: await this.json(caller, fresh), row: fresh, warnings, duplicate: null, similar, notes }

@@ -16,6 +16,7 @@
  */
 import { type EmbeddingDefaultsRow, recallMinCos, spaces } from '@spoor/shared'
 import { and, eq, inArray, type SQL, sql } from 'drizzle-orm'
+import { normText } from '../../db/same-text.js'
 import { chunks as chunksTable, projectLinks } from '../../db/schema.js'
 import type { LinkedProject } from '../../lib/auth-context.js'
 import type { DbOrTx, Tx } from '../../lib/db.js'
@@ -208,8 +209,8 @@ type HitRow = {
   chunk_text: string
 }
 
-/** Text compared for a duplicate's `sameText`: trimmed, whitespace runs as one space, lower-cased. */
-const norm = (e: SQL) => sql`lower(regexp_replace(btrim(${e}), '[[:space:]]+', ' ', 'g'))`
+/** Text compared for a duplicate's `sameText` (db/same-text.ts, the one definition of "same"). */
+const norm = normText
 
 // ---- the service --------------------------------------------------------------------------------------
 

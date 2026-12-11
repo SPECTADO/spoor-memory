@@ -11,6 +11,16 @@ All notable changes. Format after Keep a Changelog; versions follow semver.
   (`--updater`) and a single-file variant for Portainer (`--single-file`). Re-running it upgrades and keeps `.env`. The
   compose file it uses is the new self-contained `deploy/docker-compose.yml`.
 
+
+### Fixed
+
+- **The same-text refusal of MCP creates holds under parallel writers and embedding outages**
+  (search-and-digest.md §5 step 4). Two agents saving the same title and body at once got two items, and while the
+  embedding provider was down an exact copy was saved with `note: duplicate check skipped`. The same text is now checked
+  in SQL inside the create's transaction, after the project row lock, with no vector. Web creates, `allow_duplicate`,
+  decisions and the near-duplicate rules are unchanged. Migration 0023 adds the index `items_same_text_idx` (built on
+  upgrade; one pass over `items`).
+
 ## [0.11.1] - 2026-12-05
 
 A CLI release: `spoor init` runs by itself after an update. The server, the web UI and the database are as in 0.11.0 (no

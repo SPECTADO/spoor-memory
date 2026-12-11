@@ -459,6 +459,9 @@ CREATE INDEX items_tags_gin ON items USING gin (tags);
 CREATE INDEX items_anchored_idx ON items (project_id) WHERE cardinality(anchors) > 0;
 CREATE INDEX items_cleanup_idx ON items (project_id, lifecycle) WHERE space = 'memories';
 CREATE INDEX items_created_idx ON items (created_at);  -- /admin/usage: items created per day (migration 0009)
+-- the MCP create's same-text check (search-and-digest.md section 5, migration 0023); norm(x) =
+-- lower(regexp_replace(btrim(x), '[[:space:]]+', ' ', 'g'))
+CREATE INDEX items_same_text_idx ON items (project_id, space, md5(norm(title) || chr(10) || norm(coalesce(body, ''))));
 
 CREATE TABLE item_revisions (            -- append-only, full snapshot per content revision
   item_id      uuid NOT NULL REFERENCES items(id) ON DELETE CASCADE,  -- cascade only under allow_purge
