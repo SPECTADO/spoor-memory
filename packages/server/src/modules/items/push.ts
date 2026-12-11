@@ -83,6 +83,7 @@ import {
 } from './markdown.js'
 import { handleOf, type LoadedItem, loadItem, viewOf } from './rows.js'
 import type { AdrImportRequest, PushRequest } from './schemas.js'
+import type { SecretSink } from './secret-guard.js'
 import type { ItemService, Warning } from './service.js'
 import {
   actorOf,
@@ -463,7 +464,7 @@ export class PushService {
     )
     let pending = false
     // the callback only assigns locals, so a deadlocked attempt re-runs from scratch
-    const { row, renumbered } = await retryTransient(() =>
+    const { row, renumbered, secrets } = await retryTransient(() =>
       this.items.createTx(false, async (tx) => {
         const ins = await this.items.insertNew(tx, caller, {
           space: parsed.space,
@@ -492,9 +493,11 @@ export class PushService {
             ...(ins.renumbered ? { renumbered: ins.renumbered } : {}),
           },
         )
-        return { row: created, renumbered: ins.renumbered }
+        return { row: created, renumbered: ins.renumbered, secrets: ins.secrets }
       }),
     )
+    // a push is never refused for a secret, only flagged (auth-and-security.md section 19)
+    this.items.secretWarning(secrets, warnings)
     this.items.pendingWarning(caller.project.id, pending, warnings)
     if (parsed.fileNumber !== null && row.adrNumber !== null) batch.map.set(parsed.fileNumber, row.adrNumber)
     return {
@@ -660,6 +663,7 @@ export class PushService {
     )
     let pending = false
     let row: LoadedItem
+    const secrets: SecretSink = { warning: null }
     try {
       // a deadlock re-runs the transaction (the callback only assigns locals); the conflict handling
       // below stays outside the retry
@@ -678,6 +682,7 @@ export class PushService {
           provenance: 'human',
           observationDays: settings.cleanup.observation_days,
           extraSet: { pushConflictAt: null, ...(movePath ? { sourcePath: movePath } : {}) },
+          secrets,
         })
         await rewriteWikilinks(tx, updated, await sharedProjectId(tx), actor)
         pending = await this.items.index(tx, updated, prepared)
@@ -711,6 +716,7 @@ export class PushService {
       }
       throw err
     }
+    this.items.secretWarning(secrets.warning, warnings)
     this.items.pendingWarning(match.projectId, pending, warnings)
     return {
       parsed,

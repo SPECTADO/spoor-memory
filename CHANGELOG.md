@@ -6,10 +6,40 @@ All notable changes. Format after Keep a Changelog; versions follow semver.
 
 ### Added
 
+- **Recall eval.** `pnpm eval:recall` runs a frozen set of 99 items and 80 graded queries (English, Czech with and
+  without diacritics, error codes, paths, negatives) through the real search and prompt-recall services and reports Hit@k,
+  MRR, nDCG@10 and the false-positive rate per category; it fails when a headline metric drops against the committed
+  baseline. Not part of `pnpm test`; CI runs it on every pull request with the deterministic fake provider (full-text arm,
+  fusion and filters only; the real-model baseline stays manual). See search-and-digest.md section 9.
 - **Quick install.** `deploy/install.sh` (`curl -fsSL .../deploy/install.sh | sh`) asks a few questions, generates every
   secret and writes a ready-to-run `docker-compose.yml` and `.env`; optional Caddy HTTPS (`--domain`), one-click update
   (`--updater`) and a single-file variant for Portainer (`--single-file`). Re-running it upgrades and keeps `.env`. The
   compose file it uses is the new self-contained `deploy/docker-compose.yml`.
+
+- **Secret guard on writes.** Spoor looks for credentials in an item's title, body and extras when it is written: GitHub,
+  AWS, Slack, OpenAI, Anthropic, Stripe live, Google and npm keys, Spoor tokens, PEM private keys, JWTs and URLs with a
+  password (full token shapes only; prose that names a prefix and placeholders such as `xxxx` or `EXAMPLE` do not match).
+  By default an MCP write is refused with `ERR secret_detected: body looks like it holds a GitHub token`, and a web, push
+  or import write is saved with a warning. The new project setting `write_guard.secrets` (`off`, `warn`, `block`; Settings,
+  Secret guard) changes it; push and import only ever warn. Each refused or flagged write gets an `item.secret_guard` audit
+  row with the labels and fields, never the value. A proposal into a linked project obeys the stricter of the two
+  projects' modes (an unset one counts as `block` there). No scan of items stored before. See auth-and-security.md section 19.
+
+### Fixed
+
+- **The same-text refusal of MCP creates holds under parallel writers and embedding outages**
+  (search-and-digest.md §5 step 4). Two agents saving the same title and body at once got two items, and while the
+  embedding provider was down an exact copy was saved with `note: duplicate check skipped`. The same text is now checked
+  in SQL inside the create's transaction, after the project row lock, with no vector. Web creates, `allow_duplicate`,
+  decisions and the near-duplicate rules are unchanged. Migration 0023 adds the index `items_same_text_idx` (built on
+  upgrade; one pass over `items`).
+- **Overwriting a project from a backup no longer depends on the order its items are deleted in.** The restore deleted
+  the project's items in one statement and left their edges to cascade. When a target's `SET NULL` ran before its
+  source's cascade, the edge scope trigger refused the delete and the restore failed with an internal error. The new
+  index changed the row order and exposed it. Two items that point at each other failed in either order. Migration
+  0024 fixes the trigger itself: an update of an edge whose source goes in the same delete passes, and the cascade
+  removes the edge right after. Any delete of many items now works in any row order. Deleting a whole project was not
+  affected (its edges cascade from the project row first).
 
 ## [0.11.1] - 2026-12-05
 

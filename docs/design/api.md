@@ -65,7 +65,7 @@ useful. No tokens, SQL, stack traces or other users' emails. Validation failures
 
 | status | codes |
 |---|---|
-| 400 | `invalid_input`, `invalid_grant`, `authorization_pending`, `slow_down`, `access_denied`, `expired_token` (device), `unsupported_grant_type`, `blocked_destination` (0.10: an embedding provider URL to a link-local or metadata address, §14), `plain_http_secret` (0.10: a provider key over plain http to a public host without `allow_plain_http`, §14) |
+| 400 | `invalid_input`, `invalid_grant`, `authorization_pending`, `slow_down`, `access_denied`, `expired_token` (device), `unsupported_grant_type`, `blocked_destination` (0.10: an embedding provider URL to a link-local or metadata address, §14), `plain_http_secret` (0.10: a provider key over plain http to a public host without `allow_plain_http`, §14), `secret_detected` (0.11.2: an item write that looks like it holds a credential, auth-and-security.md §19) |
 | 401 | `unauthenticated` (cookie routes), `invalid_credentials`, `invalid_token` (bearer routes) |
 | 403 | `forbidden`, `forbidden_role`, `forbidden_origin`, `read_only_space`, `token_project_mismatch`, `confirmation_failed` (0.8: a restore confirmation with a wrong password, phrase or typed slug, or a used-up prepare token, §13), `live_disabled` (0.9: a live event for a project whose `live.enabled` is off, §7.4) |
 | 404 | `not_found`, `user_not_found`, `not_configured` (0.9: one-click update without an updater, §10.4) |
@@ -315,7 +315,10 @@ Create body (all spaces): `title`, `body?` (≤ 200,000 chars), `tags?`, `anchor
 - library: nothing extra, but only for callers who hold `library.write` (IA, PA, a member with the flag; `_shared`: IA, SE): others get 403 `read_only_space`, or `forbidden` without `item.write`. `pinned: true` is 400 `invalid_input`; `supersedes` is 400 `wrong_space`. The handle is `L<n>`; the lifecycle is `active` or `archived`, never `stale`.
 
 `warnings` entries: `{code:"near_duplicate", handle, cos, title}` when the near-duplicate check finds a similar item whose
-values agree (the web path never blocks, [search-and-digest.md](search-and-digest.md) §5; the pair is listed in the review queue's "Possible duplicates", §8), `{code:"embedding_pending"}`.
+values agree (the web path never blocks, [search-and-digest.md](search-and-digest.md) §5; the pair is listed in the review queue's "Possible duplicates", §8), `{code:"embedding_pending"}`,
+`{code:"secret_detected", findings:[{field, labels}], message}` when the text looks like it holds a credential and the
+project's `write_guard.secrets` lets the write through with a warning (auth-and-security.md §19; also on `PATCH`, push and
+supersede). Under `block` the write is 400 `secret_detected` instead, with the same `details.findings`. Neither carries the value.
 409 `slug_taken` carries `details.handle`.
 
 ### 5.2 One item

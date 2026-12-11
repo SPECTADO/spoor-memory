@@ -327,9 +327,13 @@ There is one suggestion row per unordered item pair whatever its state, so an ac
   "memory":    { "exclusive": true },
   "skills":    { "optional": [] },
   "live":      { "enabled": true },
-  "links":     { "scan": { "enabled": true, "judge": false } }
+  "links":     { "scan": { "enabled": true, "judge": false } },
+  "write_guard": {}
 }
 ```
+`write_guard.secrets` (0.11.2) is `off`, `warn` or `block` and unset by default: the secret guard then blocks MCP writes and
+warns on every other path; `block` refuses MCP and web writes, push and import still only warn (auth-and-security.md §19).
+`secrets: null` in a patch removes the key (back to the default).
 `links.scan.enabled` (0.11) is a boolean, default true: the `link-scan` job looks for related items between this project (as the consumer) and the providers it links to (project-links.md section 10). `links.scan.judge` (0.11) is a boolean, default false: item text of this project may be sent to the instance's AI judge (project-links.md section 11); nothing is sent while no provider is enabled or while the other project of a pair has it off. A patch merges the keys of `scan` one by one (`{links:{scan:{judge:true}}}` keeps a stored `enabled: false`); unknown keys under `links` and `scan` are refused.
 Ranges: `stale_days` 1–3650, `archive_days` 1–3650, `observation_days` 1–365,
 `default_budget` 200–8000, `decision_window_days` 1–365, `threshold` 0.60–0.99, `related_min_cos` 0.40–0.90, `refuse_threshold` 0.80–1.0 or `null` (the `dedupe` defaults shown are those of the built-in model; a key nobody stored takes the default of the project's active embedding model, 0.75, 0.50 and 0.90 for embeddinggemma, search-and-digest.md §5, ADR-0028),
@@ -459,6 +463,9 @@ CREATE INDEX items_tags_gin ON items USING gin (tags);
 CREATE INDEX items_anchored_idx ON items (project_id) WHERE cardinality(anchors) > 0;
 CREATE INDEX items_cleanup_idx ON items (project_id, lifecycle) WHERE space = 'memories';
 CREATE INDEX items_created_idx ON items (created_at);  -- /admin/usage: items created per day (migration 0009)
+-- the MCP create's same-text check (search-and-digest.md section 5, migration 0023); norm(x) =
+-- lower(regexp_replace(btrim(x), '[[:space:]]+', ' ', 'g'))
+CREATE INDEX items_same_text_idx ON items (project_id, space, md5(norm(title) || chr(10) || norm(coalesce(body, ''))));
 
 CREATE TABLE item_revisions (            -- append-only, full snapshot per content revision
   item_id      uuid NOT NULL REFERENCES items(id) ON DELETE CASCADE,  -- cascade only under allow_purge
@@ -624,6 +631,15 @@ exists (else `P0002`) and only for `refines`, `supports` and `depends_on` (else 
 `dst_ref`; a revoked link leaves it in place. The graph and the item's edges list show it only to callers who read the
 provider (rendering, backlinks and the provider's right to remove an incoming edge: project-links.md §6).
 
+Migration `0024_edge_scope_on_cascade.sql` adds one rule for deletes of many items. The foreign-key actions of one
+`DELETE` run after all its rows are gone, in row order. When an edge's target comes first, its `ON DELETE SET NULL`
+updates `dst_id` while the source is already missing, and the trigger refused the whole delete with `P0002`. Now an
+`UPDATE` that keeps `src_id` and finds no source item passes unchecked: the `src_id` cascade of the same statement
+deletes the edge right after. No edge without a source can get in this way. `src_id` has a `NOT NULL` foreign key to
+`items` that is not deferrable, so a missing source is seen only inside the delete that removes it. An insert, or an
+update that changes `src_id`, runs every check as before. The order of a delete no longer matters, so a project
+restore and other multi-item deletes need no edges-first step.
+
 Migration `0004_library_guards.sql` extends `spoor_edge_scope()` (the body above plus the library rules) and raises the
 custom SQLSTATE **`SPL01`** (not `P0003`, which is plpgsql's built-in `too_many_rows`) when
 (a) a non-library source points at a library page with `conflicts_with`, `supersedes` or `drafted_from`, or
@@ -727,6 +743,7 @@ CREATE TABLE audit_log (                -- append-only (same trigger); hard dele
   action        text NOT NULL,          -- 'item.create','item.update','item.verify','item.pin','item.stale',
                                         -- 'item.archive','item.restore','item.delete','edge.add','edge.remove',
                                         -- 'item.push','item.push_rejected','item.dedupe_hit',
+                                        -- 'item.secret_guard' (data: action blocked|warned, labels, fields; never the value),
                                         -- 'review.duplicate_dismissed','token.create',
                                         -- 'token.revoke','member.set','member.remove','project.update',
                                         -- 'item.expire','project.settings','project.import',

@@ -249,6 +249,10 @@ in B's review queue. Out of scope: proposals that update an existing item, `spoo
   link (active, still `propose`, consumer = the token's project) and inserts the proposal with the next number of B
   (`billing#P7`). More than 50 pending proposals on one link is
   `ERR proposal_limit`. Spoor has no request-rate limit (auth-and-security.md §11), so that cap, the 64 KB payload and the 30 day expiry are what bound a token's proposals. The payload is at most 64 KB.
+- Secret guard: the proposal's title and body are scanned when it is filed. It obeys the stricter of A's and B's
+  `write_guard.secrets` for an MCP write (`block` over `warn` over `off`; unset is `block`): a block in either refuses it
+  with `ERR secret_detected` and an `item.secret_guard` audit row in B; a warn in either files it with a `warned` row; both
+  `off` files it unchecked (auth-and-security.md section 19). The accept checks again under B's own setting.
 - Audit: `proposal.create` in B (actor: the token's user, `via='mcp'`; data: number, op, consumer slug, token name, link).
   A's request log records the call as usual; B gets the provider-side row with the handle `P7` and no query.
 - The reply (exact words) is

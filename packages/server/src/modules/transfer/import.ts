@@ -31,12 +31,21 @@ import {
   projects,
 } from '../../db/schema.js'
 import { webActor, writeAudit } from '../../lib/audit.js'
+import { actorLabel } from '../../lib/auth-context.js'
 import { isUniqueViolation, pgError, type Tx, withTx } from '../../lib/db.js'
 import type { ServerDeps } from '../../lib/deps.js'
 import { ApiError } from '../../lib/errors.js'
 import type { EmbeddingProvider, Space } from '../../ports.js'
 import type { UserContext } from '../auth/index.js'
-import { CROSS_PROJECT_KINDS, canonicalFrontmatter, itemHandle } from '../items/index.js'
+import {
+  auditSecret,
+  CROSS_PROJECT_KINDS,
+  canonicalFrontmatter,
+  findSecrets,
+  guardModeOf,
+  itemHandle,
+  secretMessage,
+} from '../items/index.js'
 import { type ProjectRow, resolveSettings } from '../projects/index.js'
 import { embeddingSettingsFor, lockAssignable, resolveModelFresh } from '../search/assignable.js'
 import {
@@ -113,6 +122,58 @@ export interface ImportOutcome {
 
 const BATCH = 200
 const MAX_LISTED = 100
+
+/** One imported item as the secret guard sees it. */
+interface GuardedItem {
+  id: string
+  handle: string
+  path: string
+  title: string
+  body: string
+  extras: Record<string, unknown>
+}
+
+/**
+ * The secret guard of an import (auth-and-security.md section 19): an import is never refused for a secret, whatever
+ * `write_guard.secrets` says (`off` skips the check). Each flagged item gets a note (field names and labels only) and,
+ * unless the project's own audit rows are kept as they were (`keepAudit`), an `item.secret_guard` audit row.
+ */
+async function flagSecrets(
+  tx: Tx,
+  o: ImportOptions,
+  projectId: string,
+  list: GuardedItem[],
+  notes: string[],
+): Promise<void> {
+  const flagged = list.flatMap((i) => {
+    const findings = findSecrets(i, null)
+    return findings.length > 0 ? [{ i, findings }] : []
+  })
+  if (flagged.length === 0 || (await guardModeOf(tx, projectId, 'import')) === 'off') return
+  for (const { i, findings } of flagged.slice(0, MAX_LISTED)) {
+    notes.push(`${i.path}: saved, but ${secretMessage(findings)}; remove it and name where the secret lives.`)
+  }
+  if (flagged.length > MAX_LISTED) {
+    notes.push(`${flagged.length - MAX_LISTED} more items look like they hold secrets.`)
+  }
+  if (o.keepAudit) return
+  const actor = {
+    userId: o.importer.user.id,
+    label: actorLabel(o.importer),
+    tokenId: null,
+    via: 'import' as const,
+    clientName: null,
+  }
+  for (const { i, findings } of flagged) {
+    await auditSecret(tx, {
+      projectId,
+      item: { id: i.id, handle: i.handle },
+      actor,
+      findings,
+      action: 'warned',
+    })
+  }
+}
 
 async function batched<T>(rows: T[], fn: (chunk: T[]) => Promise<unknown>, size = BATCH): Promise<void> {
   for (let i = 0; i < rows.length; i += size) await fn(rows.slice(i, i + size))
@@ -818,6 +879,23 @@ async function importLossless(
   )
 
   if (targetShared) await resolveInboundSharedEdges(tx)
+  await flagSecrets(
+    tx,
+    o,
+    project.id,
+    a.items.map((pi) => ({
+      id: mapId(pi.m.id),
+      handle: itemHandle(
+        { space: pi.m.space, number: pi.m.number, adrNumber: pi.m.adr_number },
+        targetShared,
+      ),
+      path: pi.m.path,
+      title: pi.content.title,
+      body: pi.content.body,
+      extras: pi.content.extras,
+    })),
+    notes,
+  )
 
   const counts = {
     items: a.items.length,
@@ -1241,6 +1319,20 @@ async function importFiles(
     targetShared,
   )
   if (targetShared) await resolveInboundSharedEdges(tx)
+  await flagSecrets(
+    tx,
+    o,
+    project.id,
+    planned.map((p) => ({
+      id: p.id,
+      handle: itemHandle({ space: p.f.space, number: p.number, adrNumber: p.adrNumber }, targetShared),
+      path: p.f.path,
+      title: p.f.content.title,
+      body: p.f.content.body,
+      extras: p.extras,
+    })),
+    notes,
+  )
 
   const counts = { items: planned.length, revisions: planned.length, edges: edgeRows.length, audit: 0 }
   await writeAudit(tx, webActor(o.importer), {

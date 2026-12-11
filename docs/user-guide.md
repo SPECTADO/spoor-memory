@@ -395,6 +395,14 @@ where (`web`, `mcp`, `cli`, `import`) and when, and shows a diff against any old
 changes). **Restore this version** loads an old snapshot into the editor; saving creates a new revision. Revisions disappear only
 when a human hard-deletes the item.
 
+**Secrets.** Spoor looks for credentials when an item is saved: tokens and API keys (GitHub, AWS, Slack, OpenAI, Anthropic,
+Stripe, Google, npm, Spoor), private keys, JWTs and URLs with a password. By default an agent's write is refused and yours is
+saved with a warning ("Saved, but body looks like it holds a GitHub token"); edit the item, remove the value and write where
+the secret lives instead. A project admin changes this under **Settings**, **Secret guard** (`write_guard.secrets`): the
+default, block agent and web writes, save and flag, or off. A push from a repository and a zip import are never refused, only
+flagged. Each refused or flagged write is in the project's audit log (`item.secret_guard`) with the kind of secret and the
+field, never the value.
+
 **Mirrored items** (ADRs and docs pushed from a repository, badge `mirrors docs/adr/0007-x.md`): you may edit them here, but the
 edit stays in Spoor and the repository file is not changed. The next push from the repo is refused (a push conflict) until a human
 forces it. Agents cannot edit mirrored items through MCP.

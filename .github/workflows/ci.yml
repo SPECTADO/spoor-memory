@@ -74,6 +74,15 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @spoor/shared build
       - run: pnpm --filter @spoor/server test:integration # REST + MCP tools against the real Postgres
+      # the recall eval (design/search-and-digest.md section 9) with the deterministic fake provider, named explicitly so
+      # it can never fall back by itself; its own database, because the integration tests truncate spoor_test and the
+      # eval refuses a database that holds foreign items. Only the full-text arm, fusion and filters are measured here.
+      - name: Create the recall eval database
+        run: /usr/lib/postgresql/17/bin/psql -h localhost -U spoor -d spoor_test -v ON_ERROR_STOP=1 -c 'CREATE DATABASE spoor_eval_test'
+        env: { PGPASSWORD: spoor }
+      - name: Recall eval (fake provider, against the committed baseline)
+        run: pnpm eval:recall --provider fake
+        env: { DATABASE_URL: "postgres://spoor:spoor@localhost:5432/spoor_eval_test" }
 
   e2e-server:
     needs: [lint, unit, integration]

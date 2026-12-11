@@ -1,0 +1,162 @@
+{
+  "format": 1,
+  "provider": {
+    "tag": "local:fake/bag-of-words@fake/384",
+    "kind": "fake",
+    "note": "fake bag-of-words vectors: only the full-text arm is meaningful"
+  },
+  "fixture": {
+    "hash": "34cbb42f405c085d",
+    "items": 99,
+    "queries": 80
+  },
+  "recall_floor": 0.45,
+  "overall": {
+    "n": 70,
+    "hit1": 0.6143,
+    "hit3": 0.7714,
+    "hit5": 0.8,
+    "mrr": 0.7048,
+    "ndcg10": 0.7239
+  },
+  "by_category": {
+    "exact": {
+      "n": 12,
+      "hit1": 1,
+      "hit3": 1,
+      "hit5": 1,
+      "mrr": 1,
+      "ndcg10": 0.9516
+    },
+    "paraphrase": {
+      "n": 12,
+      "hit1": 0.0833,
+      "hit3": 0.25,
+      "hit5": 0.4167,
+      "mrr": 0.2315,
+      "ndcg10": 0.3303
+    },
+    "czech": {
+      "n": 8,
+      "hit1": 0.75,
+      "hit3": 0.875,
+      "hit5": 0.875,
+      "mrr": 0.8264,
+      "ndcg10": 0.8475
+    },
+    "czech-ascii": {
+      "n": 8,
+      "hit1": 0.75,
+      "hit3": 1,
+      "hit5": 1,
+      "mrr": 0.875,
+      "ndcg10": 0.9077
+    },
+    "cross-language": {
+      "n": 10,
+      "hit1": 0.1,
+      "hit3": 0.4,
+      "hit5": 0.4,
+      "mrr": 0.2611,
+      "ndcg10": 0.3194
+    },
+    "error-code": {
+      "n": 11,
+      "hit1": 1,
+      "hit3": 1,
+      "hit5": 1,
+      "mrr": 1,
+      "ndcg10": 0.9583
+    },
+    "path": {
+      "n": 9,
+      "hit1": 0.6667,
+      "hit3": 1,
+      "hit5": 1,
+      "mrr": 0.8148,
+      "ndcg10": 0.8348
+    }
+  },
+  "negatives": {
+    "n": 10,
+    "fp_recall": 0,
+    "mean_search_results": 10
+  },
+  "diagnostics": {
+    "inactive_returned": 0,
+    "decoy_above_first_hit": 0.2286,
+    "recall_hit": 0.1571
+  },
+  "first_relevant_rank": {
+    "ex-01": 1,
+    "ex-02": 1,
+    "ex-03": 1,
+    "ex-04": 1,
+    "ex-05": 1,
+    "ex-06": 1,
+    "ex-07": 1,
+    "ex-08": 1,
+    "ex-09": 1,
+    "ex-10": 1,
+    "ex-11": 1,
+    "ex-12": 1,
+    "pa-01": 0,
+    "pa-02": 5,
+    "pa-03": 2,
+    "pa-04": 6,
+    "pa-05": 0,
+    "pa-06": 2,
+    "pa-07": 5,
+    "pa-08": 9,
+    "pa-09": 10,
+    "pa-10": 1,
+    "pa-11": 0,
+    "pa-12": 0,
+    "cs-01": 1,
+    "cs-02": 1,
+    "cs-03": 2,
+    "cs-04": 9,
+    "cs-05": 1,
+    "cs-06": 1,
+    "cs-07": 1,
+    "cs-08": 1,
+    "ca-01": 2,
+    "ca-02": 2,
+    "ca-03": 1,
+    "ca-04": 1,
+    "ca-05": 1,
+    "ca-06": 1,
+    "ca-07": 1,
+    "ca-08": 1,
+    "xl-01": 0,
+    "xl-02": 1,
+    "xl-03": 0,
+    "xl-04": 0,
+    "xl-05": 2,
+    "xl-06": 9,
+    "xl-07": 0,
+    "xl-08": 0,
+    "xl-09": 2,
+    "xl-10": 2,
+    "er-01": 1,
+    "er-02": 1,
+    "er-03": 1,
+    "er-04": 1,
+    "er-05": 1,
+    "er-06": 1,
+    "er-07": 1,
+    "er-08": 1,
+    "er-09": 1,
+    "er-10": 1,
+    "er-11": 1,
+    "pt-01": 1,
+    "pt-02": 1,
+    "pt-03": 3,
+    "pt-04": 2,
+    "pt-05": 1,
+    "pt-06": 1,
+    "pt-07": 1,
+    "pt-08": 2,
+    "pt-09": 1
+  }
+}

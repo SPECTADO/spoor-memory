@@ -47,6 +47,7 @@ import {
   uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core'
+import { SAME_TEXT_KEY_COLUMNS } from './same-text.js'
 
 // ---- value lists ---------------------------------------------------------------------------------
 
@@ -530,6 +531,8 @@ export const items = pgTable(
     index('items_anchored_idx').on(t.projectId).where(sql`cardinality(anchors) > 0`),
     index('items_cleanup_idx').on(t.projectId, t.lifecycle).where(sql`space = 'memories'`),
     index('items_created_idx').on(t.createdAt), // /admin/usage: items created per day
+    // the create's same-text check (search-and-digest.md section 5): one index probe, no scan of the space
+    index('items_same_text_idx').on(t.projectId, t.space, sql.raw(SAME_TEXT_KEY_COLUMNS)),
     // one live (not archived) skill per name in a project (ADR-0044); an archived one frees its name
     uniqueIndex('items_skill_name_uq')
       .on(t.projectId, sql`(frontmatter->>'name')`)

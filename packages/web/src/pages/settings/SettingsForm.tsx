@@ -9,7 +9,7 @@ import { type FormEvent, type ReactNode, useId, useState } from 'react'
 import { isApiError } from '../../api/client'
 import { usePatchProject } from '../../api/hooks'
 import type { ProjectPatchRequest } from '../../api/types'
-import { Alert, Button, Input, issuesByField, Textarea, useToast } from '../../ui'
+import { Alert, Button, Input, issuesByField, Select, Textarea, useToast } from '../../ui'
 
 type Group = 'cleanup' | 'digest' | 'dedupe'
 
@@ -116,6 +116,7 @@ export function SettingsForm({ project }: { project: ProjectJson }) {
       ))}
       <MemoryForm project={project} />
       {project.kind !== 'shared' && <LiveForm project={project} />}
+      <SecretGuardForm project={project} />
     </div>
   )
 }
@@ -373,6 +374,48 @@ function LiveForm({ project }: { project: ProjectJson }) {
           hour.
         </p>
       </div>
+    </FormSection>
+  )
+}
+
+type GuardChoice = 'default' | 'off' | 'warn' | 'block'
+
+/** `write_guard.secrets`: what a write that looks like it holds a credential does. `default` stores nothing (null). */
+function SecretGuardForm({ project }: { project: ProjectJson }) {
+  const patch = usePatchProject(project.slug)
+  const toast = useToast()
+  const current: GuardChoice = project.settings.write_guard?.secrets ?? 'default'
+  const [choice, setChoice] = useState<GuardChoice>(current)
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault()
+    patch.mutate(
+      { settings: { write_guard: { secrets: choice === 'default' ? null : choice } } },
+      { onSuccess: () => toast.success('Secret guard saved.') },
+    )
+  }
+  const { fields, banner } = serverErrors(patch.error)
+  return (
+    <FormSection
+      title="Secret guard"
+      onSubmit={submit}
+      dirty={choice !== current}
+      saving={patch.isPending}
+      error={banner}
+    >
+      <Select
+        label="Writes that look like they hold a credential"
+        value={choice}
+        onChange={(e) => setChoice(e.target.value as GuardChoice)}
+        error={fields['write_guard.secrets']}
+        hint="Spoor looks for tokens, keys, private keys and URLs with a password in titles and bodies. Block refuses agent and web writes; a push or an import is only flagged. The value is never shown or logged."
+        options={[
+          { value: 'default', label: 'Default: block agents, flag everything else' },
+          { value: 'block', label: 'Block agent and web writes' },
+          { value: 'warn', label: 'Save and flag' },
+          { value: 'off', label: 'Off' },
+        ]}
+      />
     </FormSection>
   )
 }

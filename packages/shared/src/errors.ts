@@ -15,6 +15,8 @@ export const ERROR_STATUS = {
   blocked_destination: 400,
   /** A provider key over plain http to a public host without `allow_plain_http` (0.10). */
   plain_http_secret: 400,
+  /** A write whose title, body or extras look like they hold a credential (auth-and-security.md section 19). */
+  secret_detected: 400,
   // 401
   unauthenticated: 401,
   invalid_credentials: 401,

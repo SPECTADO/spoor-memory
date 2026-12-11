@@ -10,6 +10,7 @@
       "!pnpm-lock.yaml",
       "!**/drizzle/meta",
       "!**/test-results",
+      "!**/eval/recall/results",
       "!**/playwright-report",
       "!.claude",
       "!.spoor"

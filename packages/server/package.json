@@ -17,6 +17,7 @@
     "test:db:up": "node scripts/test-db.mjs up",
     "test:db:down": "node scripts/test-db.mjs down",
     "bench:realistic": "tsx scripts/seed-realistic.ts",
+    "eval:recall": "tsx eval/recall/run.ts",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx src/db/migrate-cli.ts"
   },

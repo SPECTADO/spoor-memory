@@ -27,6 +27,7 @@ import type { Space } from '../../ports.js'
 import type { EdgeActor } from './links.js'
 import { canonicalFrontmatter } from './markdown.js'
 import { handleOf, type LoadedItem, loadItem, type ProjectRef, type View } from './rows.js'
+import { enforceSecrets, findSecrets, type SecretSink } from './secret-guard.js'
 
 export type WriteVia = Exclude<(typeof VIAS)[number], 'import' | 'system'>
 
@@ -411,9 +412,15 @@ export function snapshotOf(item: Pick<LoadedItem, 'id' | 'space' | 'adrNumber'>,
   })
 }
 
+/** An item's handle as its own project's audit rows name it (plain `m1` inside `_shared`). */
+export const ownHandle = (item: LoadedItem) =>
+  handleOf(item, { projectId: item.projectId, projectIsShared: item.projectKind === 'shared' })
+
 /**
  * The complete content statement (data-model.md section 3), run inside the caller's transaction:
- * optimistic check on `expected`, observation expiry (`now() + observation_days` when the type becomes
+ * the secret guard on the text fields the write changes (auth-and-security.md section 19: `block` throws
+ * `secret_detected`, `warn` writes an audit row and sets `secrets.warning`), optimistic check on `expected`,
+ * observation expiry (`now() + observation_days` when the type becomes
  * `observation`, kept while it stays one, cleared otherwise), a stale item becomes active, `updated_at`
  * and the revision advance, and the full snapshot goes into `item_revisions`. 0 rows → `not_found` or
  * 409 `revision_conflict` with the current revision. Callers re-index chunks and wikilinks afterwards.
@@ -429,9 +436,18 @@ export async function writeContent(
     provenance: 'human' | 'agent'
     observationDays: number
     extraSet?: Partial<typeof items.$inferInsert>
+    /** Receives the guard's `secret_detected` warning of a saved write. */
+    secrets?: SecretSink
   },
 ): Promise<LoadedItem> {
   const { item, fields: f, actor } = args
+  const secretWarning = await enforceSecrets(tx, {
+    projectId: item.projectId,
+    item: { id: item.id, handle: ownHandle(item) },
+    actor,
+    findings: findSecrets(f, contentOf(item)),
+  })
+  if (args.secrets) args.secrets.warning = secretWarning
   const updated = await tx
     .update(items)
     .set({

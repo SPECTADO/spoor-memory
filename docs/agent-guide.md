@@ -79,8 +79,11 @@ Rules of thumb that match how the system cleans itself:
 - **Skills are read-only for you too**, with the same link rules as library pages. See §3a.
 - An item has one successor. If `spoor_supersede` (or `spoor_decide supersedes=`) answers `m42 was already superseded by m60 r1`,
   someone replaced it first: read m60, then update it or supersede m60 instead. Nothing of your write was saved.
+- **Never store a secret.** Write where it lives (`the deploy token is in 1Password, vault ci/deploy`), not the value. A
+  write that looks like it holds a token, key, private key or a URL with a password is refused with `secret_detected`
+  (or saved with a `note:` if the project only warns): remove the value and retry.
 - Common error codes: `revision_conflict` (re-read, retry), `revision_required` (updates need `revision`), `read_only_space` (shared, library or skill),
-  `forbidden_role` (viewer token), `mirrored_item` (edit the repo file instead), `wrong_space`, `too_large`, `not_found`.
+  `forbidden_role` (viewer token), `mirrored_item` (edit the repo file instead), `wrong_space`, `too_large`, `secret_detected`, `not_found`.
 
 ## 3a. Skills
 

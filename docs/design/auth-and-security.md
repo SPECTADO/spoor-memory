@@ -683,3 +683,47 @@ superseded for it only, by a later ADR). Rules:
 - **Audit.** `judge.provider` and `judge.settings` (instance level, no key, no text). No per-call audit row; calls and tokens
   are counted in `judge_usage` (counters only).
 
+
+## 19. Secret guard on writes (0.11.2)
+
+Team memory is read by every agent of the project, mirrored into the repo and exported. A credential that lands in an item
+goes all those ways. The guard looks for credentials when an item's text is written and refuses or flags the write. ADR
+pending.
+
+- **What it scans.** The title, the body and every string value of the extras (`extra.<key>`), on create and on every
+  content change, in every space: MCP tools, the web UI and REST, `spoor push` and `adr/import`, zip import, and a proposal
+  into a linked project when it is filed (the accept, a web create, checks again). An update scans only the fields it
+  changes, so a status change or a title edit of an item flagged earlier passes.
+- **What it finds** (`scanSecrets` in `@spoor/shared`, pure, no I/O): GitHub tokens (`ghp_`, `gho_`, `ghu_`, `ghs_`,
+  `ghr_`, `github_pat_`), AWS access key ids (`AKIA`, `ASIA`), Slack tokens (`xox[baprs]-`), OpenAI and Anthropic API keys
+  (`sk-`, `sk-proj-`, `sk-ant-`), Stripe live keys (`sk_live_`, `rk_live_`), Google API keys (`AIza`), npm tokens (`npm_`),
+  PEM private key blocks (also pasted as one JSON or `.env` string with literal `\n`, or in a `>` blockquote), JWTs
+  (three base64url parts, the header decodes to JSON with `alg`), URLs with `user:password@` or `:password@` (Redis),
+  and Spoor's own tokens (`spr_`, `sprs_`) and invites (`spi_`). Each pattern needs the full token
+  shape (prefix, length and charset), so prose that names a prefix does not match. Placeholders never match (`xxxx`,
+  `<token>`, `...`, `EXAMPLE`, too few distinct characters). A URL is not flagged when the password is the user name, a
+  word such as `password`, a `${VAR}`, or the host is local or an example host (`localhost`, a single-label host,
+  `*.local`, `*.test`, `example.com`). No entropy, e-mail or card-number checks. Device codes have no prefix and are not
+  detected.
+- **Where.** The write primitives run it: `insertNew` for every new item and `writeContent` for every content change
+  (`items/secret-guard.ts`); zip import, which inserts rows itself, runs it after its inserts. Create, update and
+  supersede also check before the embedding call, so a refused secret never reaches an embedding provider.
+- **Setting** `write_guard.secrets` (data-model.md section 2.1): `off`, `warn` or `block`. Unset, MCP writes are blocked
+  and every other path warns: a human or a repo file is the author there, and a refused import or push would be worse than
+  a flagged one. `block` refuses MCP and web writes; a push and an import still only warn. `off` turns the guard off.
+- **Proposals.** A proposal into a linked project is an MCP write by the proposing (consumer) project, so it obeys the
+  stricter of the two projects' effective modes (`block` over `warn` over `off`; unset means `block` for an MCP write;
+  `stricterSecretGuardMode` in `@spoor/shared`). Either project blocking refuses the proposal at filing. Otherwise, if
+  either warns, it is filed and an `item.secret_guard` row (`action: warned`, no item) is written. Only when both are
+  `off` is it filed unchecked. Both rows go to the target project, whose members review the proposal, and they hold
+  labels and field names only. The accept is a web create and checks again under the target's own setting alone.
+- **Block.** 400 `secret_detected`, MCP `ERR secret_detected: body looks like it holds a GitHub token` with
+  `hint: remove the secret (name where it lives instead) and retry` (mcp.md section 7). Nothing is written but one
+  `item.secret_guard` audit row (`data.action = blocked`).
+- **Warn.** The item is saved. REST gets the warning `{code: "secret_detected", findings, message}`, MCP a
+  `note: saved, but … ; remove it with an update and name where the secret lives` line, push a per-file warning, import a
+  note per file. An `item.secret_guard` audit row records `labels`, `fields` and `action: warned`. Flagged items are not
+  added to the review queue.
+- **Never the value.** Errors, warnings, notes, audit rows and log lines carry field names and labels only. The request log
+  never stores bodies (section 12).
+- **Not in this version:** no redaction mode, no scan of items stored before the guard existed.
