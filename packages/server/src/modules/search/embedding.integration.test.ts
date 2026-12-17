@@ -29,6 +29,7 @@ import {
 import { Client, json, loginAs, testApp, testConfig } from '../../../test/http.js'
 import { MemoryJobsPort, stubPorts } from '../../../test/ports.js'
 import { publicLookup, vec } from '../../../test/provider-fakes.js'
+import { giveTotp, loginWithTotp } from '../../../test/two-factor.js'
 import { createSecrets } from '../../lib/secrets.js'
 import type { UserContext } from '../auth/index.js'
 import { type OllamaManagerPort, ProbeLimiter } from './embedding-routes.js'
@@ -518,6 +519,28 @@ describe('failures, retry and rekey', () => {
     expect(p.secret).toMatchObject({ set: true, readable: false })
     const none = await setup()
     expect((await json(await none.ia.post(`${BASE}/secrets/rekey`, {}))).error).toBe('secrets_key_missing')
+  })
+})
+
+describe('rotating the key of TOTP secrets', () => {
+  it('counts them for the button, re-encrypts confirmed and pending ones, and the same app still logs in', async () => {
+    const NEW = randomBytes(32).toString('base64')
+    const u = await createUser(db(), { email: 'totp@example.com' })
+    const secret = await giveTotp(db(), u.id, KEY)
+    await db().execute(
+      sql`UPDATE user_totp SET pending_secret_enc = secret_enc, pending_expires_at = now() + interval '5 minutes'`,
+    )
+    const rotated = await setup({ key: NEW, previous: KEY })
+    const config = async () => json<EmbeddingConfigResponse>(await rotated.ia.get(`${BASE}/config`))
+    expect((await config()).secrets.on_previous_key).toBe(2)
+    expect(await json(await rotated.ia.post(`${BASE}/secrets/rekey`, {}))).toEqual({ rekeyed: 2 })
+    expect((await config()).secrets.on_previous_key).toBe(0)
+    const audit = await db().execute<{ data: unknown }>(
+      sql`SELECT data FROM audit_log WHERE action = 'embedding.secrets_rekeyed'`,
+    )
+    expect(audit.rows).toEqual([{ data: { count: 0, totp: 2 } }])
+    // the previous key can go now
+    await loginWithTotp(testApp({ env: { SPOOR_SECRETS_KEY: NEW } }).app, u.email, secret)
   })
 })
 

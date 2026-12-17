@@ -16,6 +16,7 @@ import {
   useTokensAcross,
 } from '../api/hooks'
 import type { TokenJson } from '../api/types'
+import { TwoFactorPanel } from '../components/TwoFactorPanel'
 import { dateTime, fromNow } from '../lib/format'
 import { projectPath } from '../lib/paths'
 import {
@@ -44,6 +45,7 @@ export function AccountPage() {
       <div className="space-y-10">
         <ProfileForm />
         <PasswordForm />
+        <TwoFactorSection />
         <MyTokens />
       </div>
     </section>
@@ -178,6 +180,17 @@ function PasswordForm() {
           Change password
         </Button>
       </form>
+    </Section>
+  )
+}
+
+function TwoFactorSection() {
+  return (
+    <Section
+      title="Two-factor authentication"
+      description="Protect your login with a second step, so a stolen password alone does not open your account. Tokens and the CLI are not affected."
+    >
+      <TwoFactorPanel />
     </Section>
   )
 }

@@ -16,8 +16,9 @@
  *                            backup settings are captured (the settings into restore-state.json too)
  *     4. restoring           ONE transaction through psql, stdin = prelude + `pg_restore` script + epilogue
  *     5. startup             the startup steps again (migrations forward; the embedding config seeded, a fresh
- *                            generation id, a reload), pending and parked chunks reset, the live backup settings
- *                            written back (a later start writes them back when this step did not finish)
+ *                            generation id, a reload), the live two-factor state applied, pending and parked
+ *                            chunks reset, the live backup settings written back (a later start writes them back
+ *                            when this step did not finish)
  *     6. done                the gate opens; everyone logs in again (sessions were truncated in the transaction)
  *
  * How the transaction is made safe for a non-superuser role (worked out against PostgreSQL 17):
@@ -67,6 +68,7 @@ import { MaintenanceGate } from './maintenance.js'
 import { currentMigration } from './migrations.js'
 import type { PgTools } from './pgtools.js'
 import { assertNoOtherInstances, type BackgroundHost, shortError, writeJsonFileAtomic } from './quiet.js'
+import { carriedTwoFactorSql, readTwoFactor, type TwoFactorSnapshot } from './restore-two-factor.js'
 import type { BackupService } from './service.js'
 import {
   BACKUP_SETTINGS_KEY,
@@ -164,6 +166,8 @@ export interface CredentialSnapshot {
   }[]
   /** Every live invite. A restored open invite absent here, or used/revoked here, is revoked. */
   invites: readonly { id: string; revoked_at: string | null; used_at: string | null }[]
+  /** The live 2FA factors and policy; applied after the migrations (restore-two-factor.ts). */
+  twoFactor: TwoFactorSnapshot
 }
 
 const confirmationFailed = () =>
@@ -303,7 +307,8 @@ function credentialJson(c: CredentialSnapshot): { tokens: string; users: string;
  * Credentials never come back: a restored token revoked live, or deleted live (a deleted user or project takes
  * its tokens by cascade), is revoked; a restored user disabled live is disabled, one deleted live comes back
  * disabled; a password changed since the backup keeps its live hash; a restored invite revoked, used or deleted
- * live is revoked. The "deleted live" rules need the backup to be of this instance (`sharedProjectId`).
+ * live is revoked. The live 2FA state is stored in a helper table, because its own tables may not exist yet; the
+ * startup steps apply it. The "deleted live" rules need the backup to be of this instance (`sharedProjectId`).
  */
 export function restoreEpilogue(input: EpilogueInput): string {
   if (!UUID_RE.test(input.nonce) || !UUID_RE.test(input.actor.userId)) throw new Error('bad epilogue input')
@@ -350,7 +355,7 @@ UPDATE public.invites AS i SET revoked_at = COALESCE(x.revoked_at, pg_catalog.no
   WHERE i.id = x.id AND i.revoked_at IS NULL AND (x.revoked_at IS NOT NULL OR x.used_at IS NOT NULL);
 UPDATE public.invites SET revoked_at = pg_catalog.now()
   WHERE revoked_at IS NULL AND used_at IS NULL AND id NOT IN (SELECT x.id FROM ${liveInvites}) AND ${sameInstance};
-INSERT INTO public.audit_log (actor_user_id, actor_label, via, client_name, action, summary, data)
+${carriedTwoFactorSql(input.credentials.twoFactor, sqlString)}INSERT INTO public.audit_log (actor_user_id, actor_label, via, client_name, action, summary, data)
   VALUES (${sqlString(input.actor.userId)}::uuid, ${sqlString(input.actor.label)}, 'web', 'web', 'instance.restore',
     ${sqlString(summary)}, ${sqlString(data)}::jsonb);
 COMMIT;
@@ -453,6 +458,11 @@ export async function runRestoreTransaction(
 
 // ---- the service ----------------------------------------------------------------------------------------
 
+/** Only users this instance does not know get their factors from the backup; the others keep the live ones. */
+const TOTP_WITHOUT_KEY =
+  'Without that key the authenticator apps of users who come only from the backup do not work: they need a ' +
+  'passkey, a recovery code or an instance admin.'
+
 /**
  * The restore-prepare warning about provider keys (embedding-providers.md section 13): the backup's
  * `secrets_key_id` against the live key ids. Null when it matches the current key, or the backup names no key
@@ -468,7 +478,7 @@ export function secretsKeyWarning(
       code: 'secrets_key',
       message:
         'Provider keys in this backup use the previous secrets key; press Re-encrypt on the Embedding page ' +
-        'after the restore.',
+        'after the restore. It covers the authenticator-app secrets of users too.',
     }
   }
   if (live.keyId() === null) {
@@ -477,14 +487,14 @@ export function secretsKeyWarning(
       code: 'secrets_key',
       message:
         'Provider API keys in this backup were encrypted with a secrets key this instance does not have; set ' +
-        'SPOOR_SECRETS_KEY to the key used at backup time, or enter the keys again after the restore.',
+        `SPOOR_SECRETS_KEY to the key used at backup time, or enter the keys again after the restore. ${TOTP_WITHOUT_KEY}`,
     }
   }
   return {
     code: 'secrets_key',
     message:
       'Provider API keys in this backup were encrypted with another key; enter them again after the restore, ' +
-      'or set SPOOR_SECRETS_KEY_PREVIOUS to that key.',
+      `or set SPOOR_SECRETS_KEY_PREVIOUS to that key. ${TOTP_WITHOUT_KEY}`,
   }
 }
 
@@ -577,6 +587,7 @@ export class RestoreService {
         message:
           'Users disabled since the backup stay disabled; users deleted since the backup come back disabled; ' +
           'passwords changed since the backup keep the new one; invites revoked or used since stay unusable. ' +
+          'Two-factor authentication stays as it is now. ' +
           'Role and membership changes made since the backup are rewound.',
       },
     ]
@@ -1054,7 +1065,14 @@ async function readCredentials(deps: ServerDeps): Promise<CredentialSnapshot> {
   const shared = await deps.db.execute<{ id: string }>(
     sql`SELECT id::text AS id FROM projects WHERE kind = 'shared' ORDER BY created_at LIMIT 1`,
   )
-  return { sharedProjectId: shared.rows[0]?.id ?? null, tokens: t.rows, users: u.rows, invites: i.rows }
+  const sharedProjectId = shared.rows[0]?.id ?? null
+  return {
+    sharedProjectId,
+    tokens: t.rows,
+    users: u.rows,
+    invites: i.rows,
+    twoFactor: await readTwoFactor(deps.db, sharedProjectId),
+  }
 }
 
 export async function readStateFile(root: string): Promise<RestoreStateFile | null> {

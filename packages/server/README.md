@@ -21,6 +21,7 @@ src/
   ports.ts            cross-module interfaces (see below), the job seam (SearchJobs, BatchContext, JobError,
                       LeaseLostError) and the NoopSearchPort placeholder
   types.ts            AppEnv (Hono context variables), ReadyState
+  reset-two-factor.ts entry of `dist/reset-two-factor.js <email>`: removes the 2FA of a locked-out user (modules/auth/reset-command.ts)
   updater.ts          entry of `dist/updater.js` (imports updater/main.ts): the optional `updater` compose service
   updater/            one-click update, the Docker side (0.9; deployment.md section 3.1): a separate process, the only
                       one that holds the Docker socket. It imports no server module (only version.ts and
@@ -46,7 +47,7 @@ src/
                       behind a trusted proxy, else the TCP peer); the device flow's requester IP
     deps.ts           ServerDeps: { config, logger, db, ports }
   modules/<name>/     one folder per domain module:
-    auth/             passwords, sessions, cookie guards, bearer guards (bearer.ts), the permission matrix (permissions.ts), invites, users
+    auth/             passwords, sessions, cookie guards, bearer guards (bearer.ts), the permission matrix (permissions.ts), invites, users; two-factor login, passkeys and recovery codes (two-factor.ts, two-factor-routes.ts, totp.ts, passkeys.ts, factors.ts, challenges.ts; docs/design/two-factor.md)
     backup/           0.8 backups (ADR-0038 to ADR-0041): pgtools.ts runs pg_dump / pg_restore / psql (connection only in
                       PG* env vars, data only through pipes); catalog.ts (the directory is the catalog), bundle.ts
                       (write .tmp -> verify -> rename), retention.ts (pure schedule + tiered pruning), lock.ts (one heavy

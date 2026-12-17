@@ -24,6 +24,7 @@ import type { Db } from './lib/db.js'
 import type { ServerDeps } from './lib/deps.js'
 import { createSecrets, type Secrets } from './lib/secrets.js'
 import { bootstrapAdmin } from './modules/auth/index.js'
+import { applyCarriedTwoFactor } from './modules/backup/restore-two-factor.js'
 import {
   createScheduler,
   embeddingProbeJob,
@@ -166,6 +167,7 @@ export async function startup(rt: Runtime, state: ReadyState, opts: StartupOptio
   }
   state.migrations = 'ok'
   const parts = startupParts(rt)
+  await carryTwoFactorOver(parts)
   // the embedding config: env rows seeded, then the registry built from the tables (section 6.5 startup order)
   await loadEmbeddingConfig(parts)
   await seedBaseRows(parts)
@@ -240,6 +242,14 @@ function backgroundStartup(rt: Runtime): void {
   void rt.ollama.startupProbe()
 }
 
+/**
+ * Directly after the migrations, before anybody can log in: the two-factor state a full restore carried over
+ * (docs/design/two-factor.md section 8). At a start it finishes a restore whose process died after the commit.
+ */
+async function carryTwoFactorOver(p: StartupParts): Promise<void> {
+  if (await applyCarriedTwoFactor(p.db)) p.logger.info('restore: live two-factor state applied')
+}
+
 /** Steps 5 and 6: the `_shared` row, the job_locks rows, the bootstrap admin. */
 async function seedBaseRows(p: StartupParts): Promise<void> {
   // step 5: the `_shared` project row with the default provider's tag, and the job_locks rows
@@ -262,12 +272,13 @@ async function syncTargets(p: StartupParts): Promise<void> {
 
 /**
  * The startup steps again after a full restore replaced the database (ADR-0039): migrations forward (a dump of
- * an older schema), the embedding config (seed, a fresh generation id, reload), `_shared`, the job_locks rows,
- * the bootstrap admin, embedding targets. The provider is
- * ready already, `state` stays ready, and the caller starts the scheduler again.
+ * an older schema), the live two-factor state, the embedding config (seed, a fresh generation id, reload),
+ * `_shared`, the job_locks rows, the bootstrap admin, embedding targets. The provider is ready already, `state`
+ * stays ready, and the caller starts the scheduler again.
  */
 export async function startupStepsAfterRestore(p: StartupParts, migrate: () => Promise<void>): Promise<void> {
   await migrate()
+  await carryTwoFactorOver(p)
   // the restored tables replace the config: seed env rows, a fresh generation id (every process reloads), reload
   await loadEmbeddingConfig(p, { freshGeneration: true })
   await seedBaseRows(p)

@@ -59,6 +59,7 @@ import { createSecrets, kidOf, type Secrets, SecretUnavailable } from '../../lib
 import { readJson, readQuery, uuidOr404 } from '../../lib/validate.js'
 import type { EmbeddingProvider, EmbeddingRegistry } from '../../ports.js'
 import type { AppEnv } from '../../types.js'
+import { countTotpOnKey } from '../auth/factors.js'
 import {
   assertCan,
   requireInstanceAdmin,
@@ -578,7 +579,8 @@ export function embeddingRoutes(deps: ServerDeps, opts: EmbeddingRoutesOptions) 
         const v = await fresh(registry)
         const d = opts.secrets.describe()
         const prev = opts.secrets.previousKeyId()
-        let onPrevious = 0
+        // TOTP secrets rotate with the provider keys, and this count is what shows the "Re-encrypt" button
+        let onPrevious = prev === null ? 0 : await countTotpOnKey(deps.db, prev)
         let unreadable = 0
         for (const [id, s] of v.stored) {
           if (!s.secret_enc) continue

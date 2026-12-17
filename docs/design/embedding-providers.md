@@ -1185,7 +1185,10 @@ row on the previous kid:
 - under the bootstrap advisory lock;
 - with a compare-and-swap `UPDATE … SET secret_enc = <new> WHERE id = $1 AND secret_enc = <old>`;
 - with the generation replaced in the same transaction;
-- audited as `embedding.secrets_rekeyed` (`data.count`).
+- audited as `embedding.secrets_rekeyed` (`data.count`; `data.judge` and `data.totp` when there were any).
+
+The same step re-encrypts the AI judge's key (0.11) and the users' TOTP secrets ([two-factor.md](two-factor.md) section 8).
+The number on the page, `on_previous_key`, counts the TOTP secrets too, but not the judge's key.
 
 Rotation, in operations.md:
 

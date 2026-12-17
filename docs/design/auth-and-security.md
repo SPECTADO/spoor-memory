@@ -1,8 +1,8 @@
 # Auth and security
 
 Status: design, 2026-10-19. Single-tenant instance, plain HTTP allowed, no SMTP, no OAuth/SSO.
-This design adds no packages for auth: it uses `node:crypto` and Hono's cookie helpers
-(`hono` 4.13.13, 2026-10-04).
+It uses `node:crypto` and Hono's cookie helpers (`hono` 4.13.13, 2026-10-04); the one package for auth is
+`@simplewebauthn/server` 14.2.0, which checks passkeys (§20).
 
 ## 1. Surfaces
 
@@ -42,8 +42,9 @@ non-members exactly as for an unknown code, and `/api/v1` returns 404 for projec
   settable only by an instance admin, §5). Only such an invite can change an existing user's password; it
   is matched by user id, never by email. Accepting it sets the new password, deletes all of that user's
   sessions and, when `reset_revoke_tokens` is true (the default), revokes all of the user's API tokens.
-  Accepting logs the user in, except a **disabled** user: the password is set, but no session is created until
-  an instance admin enables the account again.
+  Accepting logs the user in, with two exceptions that set the password but create no session (the answer says
+  `login_required: true`): a user with **two-factor authentication**, who then logs in with the second step, because a
+  reset link is no second factor (§20), and a **disabled** user, until an instance admin enables the account again.
 
 ## 3. Session cookie
 
@@ -53,13 +54,16 @@ non-members exactly as for an unknown code, and `/api/v1` returns 404 for projec
 - Attributes: `HttpOnly; SameSite=Lax; Path=/`, plus `Secure` when https, and `Max-Age` = 30 days.
 - Expiry: absolute at `created_at + 30 d`; idle at `last_seen_at + 14 d`. `last_seen_at` is written at
   most every 5 min.
-- A new id is issued on every login (no fixation).
+- A new id is issued on every login (no fixation). With two-factor authentication the session is created only after the
+  second step; until then the browser holds a challenge cookie that opens nothing else (§20).
+- `reauth_at` records when this session last confirmed the password (and second factor) for a change of 2FA (§20).
 - These events delete session rows:
   - logout: the current row;
-  - password change: every row except the current one;
-  - user disabled or deleted: all of that user's rows.
-- `GET /api/v1/me` returns the user, the `is_admin` and `shared_editor` flags, and the user's
-  memberships.
+  - password change, and every change of the own two-factor authentication: every row except the current one;
+  - password reset, an instance admin or the reset command removing the user's 2FA, user disabled or deleted: all of
+    that user's rows.
+- `GET /api/v1/me` returns the user, the `is_admin` and `shared_editor` flags, the user's memberships, and whether 2FA is
+  on or still has to be set up (`two_factor`).
 
 ## 4. CSRF and origin defence
 
@@ -237,6 +241,8 @@ LE member with the `library_editor` flag · U any logged-in user · ST service t
 | users (create via invite, disable, delete), `is_admin`, `shared_editor` | IA | — | — |
 | project invites (non-empty grants, all on own projects) | PA, IA | — | — |
 | reset invites, instance-flag invites | IA | — | — |
+| the own two-factor authentication: set up, replace, remove, new recovery codes (after a re-authentication, §20) | U | — | — |
+| remove another user's 2FA (after the admin's own re-authentication), read and set the instance's 2FA policy (§20) | IA | — | — |
 | export / import shared space | IA | — | — |
 | job status, re-embed progress | IA (all), PA (own project) | — | — |
 | agent request log (ADR-0018; never `_shared`) | IA, PA | — | — |
@@ -412,8 +418,11 @@ endpoint, 600 events per minute and token, answered 429 `rate_limited` (§14): t
 call of every agent, so one runaway client must not be able to fill the table. The second exception (0.10) is the
 outbound-request limiter of the embedding admin routes (§17): "Test connection", the test embed of a new model,
 "Check now" and "Pull again" make the server call another host, so they share one limiter, one at a time and 10 a
-minute per admin and 30 a minute for the instance, answered 429 `rate_limited` with `Retry-After`. The bounded
+minute per admin and 30 a minute for the instance, answered 429 `rate_limited` with `Retry-After`. The third is the limit of
+second-factor attempts (§20): 5 per login, and after 10 wrong codes in a row a lock of that user's code entry, 429
+`second_factor_locked` with `Retry-After`. It counts only requests that already knew the password. The bounded
 resources below are not rate limits:
+- open logins without a password (10,000, oldest evicted first) and open flows per user and purpose (10);
 - concurrent password hashes (2);
 - device-code lookup misses per user;
 - live device codes instance-wide (10,000, oldest pending evicted first);
@@ -428,16 +437,18 @@ resources below are not rate limits:
 | `DATABASE_URL`, `SPOOR_ADMIN_PASSWORD`, `SPOOR_OPENAI_API_KEY`, `SPOOR_VOYAGE_API_KEY`, `SPOOR_UPDATER_SECRET` (0.9, §15) | env or `<NAME>_FILE` (Docker secrets); `.env` is gitignored, `.env.example` holds placeholders | logged, returned by any API, written to the DB or to project settings |
 | `SPOOR_SECRETS_KEY`, `SPOOR_SECRETS_KEY_PREVIOUS` (0.10, §16) | env or `<NAME>_FILE`; at least 32 random bytes, checked at startup | logged (startup logs only its key id), returned by any API, written to the DB or to backups |
 | provider API keys stored by an instance admin (0.10, §16) | `embedding_providers.secret_enc`, **encrypted** with AES-256-GCM under `SPOOR_SECRETS_KEY` | stored in plain text, returned by any API (write-only fields), logged (pino `redact`: `*.secret`, `*.api_key`, `*.apiKey`, `*.secret_enc`, `*.config.secret`), or written to audit `data` |
+| TOTP secrets (§20) | `user_totp.secret_enc` and `pending_secret_enc`, **encrypted** under `SPOOR_SECRETS_KEY` and bound to the user | stored in plain text, returned after the setup answer, logged (`*.otpauth_uri`, `*.pending_secret_enc`, `*.secret`), or written to audit `data` |
+| recovery codes, challenge cookie (§20) | client side only; DB holds `sha256` | returned after the answer that creates them, logged (`*.recovery_codes`, `req.headers.cookie`) |
 | user/service tokens, invite tokens, device codes, session ids | client side only; DB holds `sha256` | logged (pino `redact`: `req.headers.authorization`, `req.headers.cookie`, `*.password`, `*.token`, `*.access_token`, `*.device_code`) |
 | `SPOOR_TOKEN` on dev machines | `.claude/settings.local.json` `env`; `spoor login` appends the file to the repo `.gitignore` and refuses to write when the file is already tracked by git | in `.mcp.json`, hooks or install.md, which only reference `${SPOOR_TOKEN}`; the CLI never sends it to an origin other than the `SPOOR_URL` stored next to it. Claude Code sends it to whatever URL the committed `.mcp.json` names, so the committed `.mcp.json` and hook commands are trusted inputs (review them like code): `spoor status` and SessionStart warn when `mcpServers.spoor.url` is not `<SPOOR_URL>/p/<slug>/mcp`, and `spoor init` renders those blocks itself instead of copying them from the server (review-log-phase5 S4, S8) |
 
-- Keys are never written to the database **except encrypted** (§16, ADR-0067). Project settings store the
+- Keys and TOTP secrets are never written to the database **except encrypted** (§16, §20, ADR-0067). Project settings store the
   provider and, when an admin pins one, the model tag; never a key.
 - Selecting a remote embedding provider sends item text to that vendor. The UI says so when an admin
   picks one.
 - The request log contains method, path (with the slug), status, ms and request id. It never contains
   bodies.
-- Exports contain no credentials: no hashes, tokens or sessions.
+- Exports contain no credentials: no hashes, tokens, sessions, passkeys or TOTP secrets.
 - MCP error text never echoes tokens (mcp.md §4).
 - The database is used through two roles (deployment.md §4): a superuser only for `CREATE EXTENSION` at
   startup, and a `NOSUPERUSER NOCREATEROLE` runtime role that owns the tables. The append-only triggers
@@ -606,6 +617,9 @@ Instance admins can store embedding-provider API keys in the database (embedding
   startup side effect, so replicas still on the old key keep working until all run the new one. It re-encrypts only
   rows on the previous kid, with a compare-and-swap update, under an advisory lock, and is audited as
   `embedding.secrets_rekeyed`. Only one previous key is read at a time.
+- **The same key seals TOTP secrets** (§20), bound to the user instead of a provider: the AAD names the table `user_totp`,
+  the user id, the kind `totp` and the origin `login`. "Re-encrypt" covers them, and the count of secrets on the previous
+  key includes them. Without the key that sealed it, a TOTP secret is unreadable and its user needs another method.
 - **Backups** contain the ciphertexts but not the key: keep the key with the backups made under it
   (operations.md, "Secrets key").
 
@@ -727,3 +741,41 @@ pending.
 - **Never the value.** Errors, warnings, notes, audit rows and log lines carry field names and labels only. The request log
   never stores bodies (section 12).
 - **Not in this version:** no redaction mode, no scan of items stored before the guard existed.
+
+## 20. Two-factor authentication and passkeys
+
+Design, data model, routes and threat notes: [two-factor.md](two-factor.md). The rules that other sections rely on:
+
+- **What it protects.** The web login. API tokens, MCP and the CLI are unchanged: a token is a credential of its own, and a
+  token a user already has keeps working when 2FA is turned on, removed or required. Approving a device login needs a
+  logged-in session, so it is behind the second step and behind the policy.
+- **2FA is on** for a user with a confirmed authenticator app (TOTP) or at least one passkey. A factor that does not work
+  right now (a lost secrets key, a passkey made for another host) still counts, so a lost key never weakens a login.
+- **Login.** A right password of such a user creates no session. It sets the cookie `__Host-spoor_challenge` (over plain
+  http `spoor_challenge`; `HttpOnly`, `SameSite=Strict`, 5 minutes), which is good for the second step only: a TOTP code, a
+  passkey or a recovery code. Nothing about 2FA can be learned without the right password.
+- **Passkey without a password.** A passkey alone also logs in. It always needs user verification (biometrics or PIN), so it
+  is two factors in one. The options route is public and answers the same to everybody.
+- **Attempts.** Each one is counted, and the count committed, before the code is checked. 5 per login, then the login starts
+  again; 10 wrong codes in a row over all logins and re-authentications lock code entry for 15 minutes, doubling up to
+  24 hours. A password change does not reset the count. Passkeys are not affected by the lock. Every lock writes the audit row `user.second_factor_locked`: somebody
+  knows that user's password. A TOTP code works once, a recovery code works once.
+- **Changing 2FA** needs a re-authentication of this session (`POST /me/two-factor/reauth`): the password and, when 2FA is
+  on, a second factor. It is good for 10 minutes; a login does not count as one. Every change deletes the user's other
+  sessions and writes an audit row.
+- **Policy** (`instance_settings` `two_factor`): `off` (default), `admins` or `all`. A covered user without 2FA gets 403
+  `two_factor_setup_required` on every cookie route except `GET /me`, logout, the setup routes and the routes that work
+  without a session. One guard, the last of `cookieApiGuards` (`twoFactorGuard`), does this for all modules and reads the
+  policy with the session, so a change counts at the next request. An admin can require 2FA only while it is on for their
+  own account; the last factor of a covered user cannot be removed (409 `last_factor`). Lowering the policy needs no
+  password, like every other instance setting.
+- **Lost device.** An instance admin removes another user's 2FA (`DELETE /users/:id/two-factor`, after a re-authentication;
+  never their own). For the last admin there is a command in the server container, `node dist/reset-two-factor.js <email>`
+  (operations.md): whoever can run commands in the container already controls the database.
+- **Passkeys are bound to the host** of `SPOOR_PUBLIC_URL` and need https with a domain name, or `localhost`. After a change of
+  the host the old ones do not work.
+- **Backups.** A dump holds the sealed TOTP secrets, the public keys of passkeys and the hashes of recovery codes. A full
+  restore does not rewind the 2FA of users the instance knows, nor the policy (two-factor.md section 8).
+- **Audit.** `user.totp_enable`, `user.totp_disable`, `user.passkey_add`, `user.passkey_remove`, `user.recovery_codes`,
+  `user.recovery_code_used`, `user.second_factor_locked`, `user.two_factor_reset`, `instance.two_factor_policy`. Their `data`
+  holds ids, names, counts and flags, never a code or a secret.

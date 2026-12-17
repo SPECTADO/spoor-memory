@@ -40,6 +40,39 @@ const epilogueInput = {
     invites: [
       { id: 'c3a0a6d4-3f0c-4f5e-9b7e-2b1c8d6e5f42', revoked_at: null, used_at: '2026-11-02T00:00:00Z' },
     ],
+    twoFactor: {
+      shared_project_id: 'd3a0a6d4-3f0c-4f5e-9b7e-2b1c8d6e5f43',
+      policy: { value: { policy: 'all' } },
+      users: [USER],
+      totp: [
+        {
+          user_id: USER,
+          secret_enc: `v1.${'a'.repeat(11)}.${'b'.repeat(16)}.cccc`,
+          confirmed_at: '2026-11-03T00:00:00+00:00',
+          last_step: 59_000_000,
+          created_at: '2026-11-03T00:00:00+00:00',
+        },
+      ],
+      passkeys: [
+        {
+          id: 'e3a0a6d4-3f0c-4f5e-9b7e-2b1c8d6e5f44',
+          user_id: USER,
+          credential_id: 'Y3JlZA',
+          rp_id: 'localhost',
+          public_key: 'a50102',
+          counter: 3,
+          transports: ['usb'],
+          device_type: 'singleDevice',
+          backed_up: false,
+          name: "Ann's key",
+          created_at: '2026-11-03T00:00:00+00:00',
+          last_used_at: null,
+        },
+      ],
+      recovery_codes: [
+        { user_id: USER, code_hash: 'ab'.repeat(32), created_at: '2026-11-03T00:00:00Z', used_at: null },
+      ],
+    },
   },
 }
 
@@ -109,6 +142,37 @@ describe('restore SQL', () => {
         },
       }),
     ).toThrow()
+  })
+
+  it('epilogue stores the live 2FA state before the commit and touches none of its tables', () => {
+    const sql = restoreEpilogue(epilogueInput)
+    expect(sql).toContain('CREATE TABLE public.spoor_restore_two_factor (data jsonb NOT NULL);')
+    expect(sql.indexOf('INSERT INTO public.spoor_restore_two_factor')).toBeLessThan(sql.indexOf('COMMIT'))
+    expect(sql).toContain("Ann''s key")
+    // these may not exist yet in a dump from before migration 0025
+    expect(sql).not.toMatch(/user_totp|user_passkeys|user_recovery_codes|auth_challenges|second_factor_locks/)
+  })
+
+  it('epilogue refuses a malformed 2FA snapshot', () => {
+    const { credentials } = epilogueInput
+    const { twoFactor } = credentials
+    const [totp] = twoFactor.totp
+    const [passkey] = twoFactor.passkeys
+    const [code] = twoFactor.recovery_codes
+    if (!totp || !passkey || !code) throw new Error('fixture')
+    for (const bad of [
+      { shared_project_id: 'x' },
+      { users: ["'; --"] },
+      { totp: [{ ...totp, secret_enc: 'JBSWY3DPEHPK3PXP' }] },
+      { totp: [{ ...totp, last_step: -1 }] },
+      { passkeys: [{ ...passkey, credential_id: 'a+b/' }] },
+      { passkeys: [{ ...passkey, public_key: 'zz' }] },
+      { passkeys: [{ ...passkey, last_used_at: 'now()' }] },
+      { recovery_codes: [{ ...code, code_hash: 'ab' }] },
+    ]) {
+      const input = { ...epilogueInput, credentials: { ...credentials, twoFactor: { ...twoFactor, ...bad } } }
+      expect(() => restoreEpilogue(input), JSON.stringify(bad)).toThrow(/two-factor snapshot/)
+    }
   })
 
   it('tool arguments obey the HARD RULE and psql never runs with -1', () => {

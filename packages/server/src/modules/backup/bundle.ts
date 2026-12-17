@@ -2,8 +2,8 @@
  * Writing and verifying one backup bundle (ADR-0038):
  *
  *   1. free-space preflight (`fs.statfs` against half the database size + a margin)
- *   2. `.tmp/<id>/database.dump`: pg_dump -Fc of schemas public + drizzle, without the data of sessions,
- *      device_codes, request_log and resource_samples, streamed from the tool's stdout to the file
+ *   2. `.tmp/<id>/database.dump`: pg_dump -Fc of schemas public + drizzle, without the data of the ephemeral and
+ *      derived tables (`DUMP_EXCLUDED_TABLE_DATA`), streamed from the tool's stdout to the file
  *   3. `.tmp/<id>/projects/<slug>.zip`: one spoor-export/1 archive per project (incl. `_shared`) through the
  *      transfer module's `buildExport`; over the size cap retried without history; `busy` (a user import or
  *      export holds the transfer lock) retried, then recorded as skipped. Each export holds the transfer lock
@@ -63,6 +63,9 @@ import { PgToolError, type PgTools } from './pgtools.js'
 export const DUMP_EXCLUDED_TABLE_DATA = [
   'sessions',
   'device_codes',
+  // two-factor login: five-minute state, and the count of wrong codes
+  'auth_challenges',
+  'second_factor_locks',
   'request_log',
   'resource_samples',
   'live_sessions',

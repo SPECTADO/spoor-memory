@@ -1,3 +1,4 @@
+import type { MeTwoFactorJson } from '@spoor/shared'
 import type { Logger } from 'pino'
 import type { AuthContext } from './lib/auth-context.js'
 import type { RequestNote } from './modules/requests/log.js'
@@ -10,6 +11,8 @@ export type AppEnv = {
     auth: AuthContext | undefined
     /** sha256 of the session cookie of this request, when one is valid (password change keeps it). */
     sessionIdHash: Buffer | undefined
+    /** Cookie requests with a session: whether 2FA is on, and whether the instance policy still waits for it. */
+    twoFactor: MeTwoFactorJson | undefined
     /** Bearer REST: the request-log row of this call, which a route may enrich (ADR-0018). */
     requestNote: RequestNote | undefined
   }

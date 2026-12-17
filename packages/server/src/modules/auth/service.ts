@@ -2,7 +2,14 @@
  * Accounts and sessions (auth-and-security.md sections 2, 3, 7; api.md sections 1 and 2.2).
  * No Hono here: routes.ts parses requests and calls these with the caller's AuthContext.
  */
-import type { MeResponse, ProjectRole, UserJson } from '@spoor/shared'
+import type {
+  AdminUserJson,
+  MeResponse,
+  MeTwoFactorJson,
+  MfaRequiredResponse,
+  ProjectRole,
+  UserJson,
+} from '@spoor/shared'
 import { and, asc, eq, gt, ilike, inArray, isNull, ne, or, sql } from 'drizzle-orm'
 import type { PgUpdateSetSource } from 'drizzle-orm/pg-core'
 import { memberships, projects, sessions, tokens, users } from '../../db/schema.js'
@@ -12,22 +19,21 @@ import { type DbOrTx, escapeLike, type Tx, withTx } from '../../lib/db.js'
 import type { ServerDeps } from '../../lib/deps.js'
 import { ApiError } from '../../lib/errors.js'
 import { decodeTypedCursor, page } from '../../lib/pagination.js'
+import { deleteChallenge, deleteUserChallenges } from './challenges.js'
+import { isTwoFactorOn, lockUser, usersWithTwoFactor } from './factors.js'
 import { revokeUnbackedInvites } from './invites.js'
 import type { UserContext } from './middleware.js'
 import { needsRehash, type PasswordHasher } from './passwords.js'
 import { createSession, deleteSession, deleteUserSessions } from './sessions.js'
+import {
+  invalidCredentials,
+  type LoginDone,
+  type LoginRequestContext,
+  type TwoFactorService,
+} from './two-factor.js'
+import { userJson } from './user-json.js'
 
 type UserRow = typeof users.$inferSelect
-
-export function userJson(u: Pick<UserRow, 'id' | 'email' | 'name' | 'isAdmin' | 'sharedEditor'>): UserJson {
-  return { id: u.id, email: u.email, name: u.name, is_admin: u.isAdmin, shared_editor: u.sharedEditor }
-}
-
-export function authUser(u: UserRow): AuthUser {
-  return { id: u.id, email: u.email, name: u.name, isAdmin: u.isAdmin, sharedEditor: u.sharedEditor }
-}
-
-const invalidCredentials = () => new ApiError('invalid_credentials', { message: 'Wrong email or password.' })
 
 /** Memberships of regular projects (the shared project never has any). */
 export async function membershipsOf(db: DbOrTx, userIds: string[]) {
@@ -79,10 +85,18 @@ export class AuthService {
   constructor(
     private readonly deps: ServerDeps,
     private readonly hasher: PasswordHasher,
+    private readonly twoFactor: TwoFactorService,
   ) {}
 
-  /** Unknown email, wrong password and disabled user look the same (and cost the same). */
-  async login(email: string, password: string, userAgent: string | undefined, oldSession?: Buffer) {
+  /**
+   * Unknown email, wrong password and disabled user look the same (and cost the same). Only after a right password
+   * does the answer depend on 2FA: with it there is no session yet (`mfa`), only the state for the second step.
+   */
+  async login(
+    email: string,
+    password: string,
+    req: LoginRequestContext,
+  ): Promise<LoginDone | { mfa: MfaRequiredResponse; cookie: string }> {
     const { db } = this.deps
     const [user] = await db.select().from(users).where(eq(users.email, email)).limit(1)
     if (!user || user.disabledAt !== null) {
@@ -90,24 +104,57 @@ export class AuthService {
       throw invalidCredentials()
     }
     if (!(await this.hasher.verify(password, user.passwordHash))) throw invalidCredentials()
-    if (needsRehash(user.passwordHash)) {
-      const fresh = await this.hasher.hash(password)
-      await db.update(users).set({ passwordHash: fresh }).where(eq(users.id, user.id))
-    }
-    if (oldSession) await deleteSession(db, oldSession)
-    const sid = await createSession(db, user.id, userAgent)
-    return { user: userJson(user), sid }
+    const verifiedHash = await this.#rehash(user, password)
+    const done = (await isTwoFactorOn(db, user.id))
+      ? null
+      : await this.#plainLogin(user.id, verifiedHash, req)
+    if (done) return done
+    const started = await this.twoFactor.startLogin(user.id, verifiedHash, req.challenge)
+    if (!started) throw invalidCredentials()
+    return { mfa: started.body, cookie: started.cookie }
+  }
+
+  /**
+   * The hash the password was verified against, for the checks under the lock: the stored one, or a fresh one when the
+   * parameters were outdated. A password that changed in the meantime is not overwritten; the login then compares with
+   * what is stored now (another login may have re-hashed the same password).
+   */
+  async #rehash(user: UserRow, password: string): Promise<string> {
+    if (!needsRehash(user.passwordHash)) return user.passwordHash
+    const { db } = this.deps
+    const fresh = await this.hasher.hash(password)
+    const updated = await db
+      .update(users)
+      .set({ passwordHash: fresh })
+      .where(and(eq(users.id, user.id), eq(users.passwordHash, user.passwordHash)))
+      .returning({ id: users.id })
+    if (updated.length > 0) return fresh
+    const [now] = await db.select({ hash: users.passwordHash }).from(users).where(eq(users.id, user.id))
+    if (!now || !(await this.hasher.verify(password, now.hash))) throw invalidCredentials()
+    return now.hash
+  }
+
+  /** The session of a user without 2FA; null when 2FA was switched on since it was looked at. */
+  #plainLogin(userId: string, verifiedHash: string, req: LoginRequestContext): Promise<LoginDone | null> {
+    return withTx(this.deps.db, async (tx) => {
+      const user = await lockUser(tx, userId, 'share')
+      if (!user || user.disabledAt !== null || user.passwordHash !== verifiedHash) throw invalidCredentials()
+      if (await isTwoFactorOn(tx, userId)) return null
+      if (req.challenge) await deleteChallenge(tx, req.challenge)
+      if (req.oldSession) await deleteSession(tx, req.oldSession)
+      return { user: userJson(user), sid: await createSession(tx, userId, req.userAgent) }
+    })
   }
 
   async logout(idHash: Buffer | undefined): Promise<void> {
     if (idHash) await deleteSession(this.deps.db, idHash)
   }
 
-  async me(user: AuthUser): Promise<MeResponse> {
+  async me(user: AuthUser, twoFactor: MeTwoFactorJson): Promise<MeResponse> {
     const [row] = await this.deps.db.select().from(users).where(eq(users.id, user.id)).limit(1)
     if (!row) throw new ApiError('unauthenticated')
     const ms = await membershipsOf(this.deps.db, [user.id])
-    return { user: userJson(row), memberships: ms.get(user.id) ?? [] }
+    return { user: userJson(row), memberships: ms.get(user.id) ?? [], two_factor: twoFactor }
   }
 
   async updateMe(ctx: UserContext, name: string): Promise<UserJson> {
@@ -123,7 +170,10 @@ export class AuthService {
     })
   }
 
-  /** Every other session of the user is deleted; the current one stays. */
+  /**
+   * Every other session of the user is deleted; the current one stays. Open logins end too. The count of wrong codes
+   * stays: this needs only the password, so whoever guesses codes with it could start the count again at will.
+   */
   async changePassword(ctx: UserContext, current: string, next: string, keepSession: Buffer | undefined) {
     const { db } = this.deps
     const [row] = await db.select().from(users).where(eq(users.id, ctx.user.id)).limit(1)
@@ -131,11 +181,15 @@ export class AuthService {
     if (!(await this.hasher.verify(current, row.passwordHash))) throw invalidCredentials()
     const hash = await this.hasher.hash(next)
     await withTx(db, async (tx) => {
+      const locked = await lockUser(tx, row.id, 'update')
+      // changed while the hashes were computed: the password that was checked is no longer the current one
+      if (locked?.passwordHash !== row.passwordHash) throw invalidCredentials()
       await tx
         .update(users)
         .set({ passwordHash: hash, passwordChangedAt: sql`now()` })
         .where(eq(users.id, row.id))
       await deleteUserSessions(tx, row.id, keepSession)
+      await deleteUserChallenges(tx, row.id)
       await writeAudit(tx, webActor(ctx), {
         action: 'user.password_change',
         summary: `${row.email} changed their password`,
@@ -145,26 +199,20 @@ export class AuthService {
   }
 }
 
-export interface AdminUserJson extends UserJson {
-  disabled_at: string | null
-  created_at: string
-  memberships: MeResponse['memberships']
-}
-
 /** Instance-admin user management (api.md section 2.2). Users are created only through invites. */
 export class UserService {
   constructor(private readonly deps: ServerDeps) {}
 
-  async #withMemberships(rows: UserRow[]): Promise<AdminUserJson[]> {
-    const ms = await membershipsOf(
-      this.deps.db,
-      rows.map((r) => r.id),
-    )
+  async #toJson(rows: UserRow[]): Promise<AdminUserJson[]> {
+    const ids = rows.map((r) => r.id)
+    const ms = await membershipsOf(this.deps.db, ids)
+    const withTwoFactor = await usersWithTwoFactor(this.deps.db, ids)
     return rows.map((r) => ({
       ...userJson(r),
       disabled_at: r.disabledAt?.toISOString() ?? null,
       created_at: r.createdAt.toISOString(),
       memberships: ms.get(r.id) ?? [],
+      two_factor: withTwoFactor.has(r.id),
     }))
   }
 
@@ -184,7 +232,7 @@ export class UserService {
       .where(conds.length ? and(...conds) : undefined)
       .orderBy(asc(users.email), asc(users.id))
       .limit(limit + 1)
-    const json = await this.#withMemberships(rows)
+    const json = await this.#toJson(rows)
     const byId = new Map(json.map((j) => [j.id, j]))
     return page(
       rows,
@@ -197,12 +245,12 @@ export class UserService {
   async get(id: string): Promise<AdminUserJson> {
     const [row] = await this.deps.db.select().from(users).where(eq(users.id, id)).limit(1)
     if (!row) throw new ApiError('not_found')
-    const [json] = await this.#withMemberships([row])
+    const [json] = await this.#toJson([row])
     return json as AdminUserJson
   }
 
   /**
-   * Disabling deletes the user's sessions; disabling or demoting revokes the open invites the user no
+   * Disabling deletes the user's sessions and open logins; disabling or demoting revokes the open invites the user no
    * longer backs. Removing the last enabled instance admin is 409 `last_admin`.
    */
   async update(
@@ -245,7 +293,10 @@ export class UserService {
       }
       if (fields.length === 0) return
       await tx.update(users).set(set).where(eq(users.id, id))
-      if (disabling) await deleteUserSessions(tx, id)
+      if (disabling) {
+        await deleteUserSessions(tx, id)
+        await deleteUserChallenges(tx, id)
+      }
       // a disabled or demoted creator no longer backs their open invites (accept re-checks it as well)
       const invitesRevoked = disabling || set.isAdmin === false ? await revokeUnbackedInvites(tx, id) : 0
       await writeAudit(tx, webActor(ctx), {

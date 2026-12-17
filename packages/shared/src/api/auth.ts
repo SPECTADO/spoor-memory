@@ -4,6 +4,7 @@
  */
 import { z } from 'zod'
 import { cleanLine } from '../text.js'
+import type { MeTwoFactorJson } from './two-factor.js'
 
 export const PASSWORD_MIN = 12
 export const PASSWORD_MAX = 256
@@ -101,4 +102,22 @@ export interface UserJson {
 export interface MeResponse {
   user: UserJson
   memberships: { project: { id: string; slug: string; name: string }; role: ProjectRole }[]
+  /** Always sent since two-factor login exists; a client reads a missing one (older server) as off and not required. */
+  two_factor?: MeTwoFactorJson
+}
+
+/** One user of `GET /users`, `GET` and `PATCH /users/:id` and `DELETE /users/:id/two-factor` (instance admins). */
+export interface AdminUserJson extends UserJson {
+  disabled_at: string | null
+  created_at: string
+  memberships: MeResponse['memberships']
+  /** Whether 2FA is on; never which factors. */
+  two_factor: boolean
+}
+
+/** 201 of `POST /invites/accept`. */
+export interface InviteAcceptResponse {
+  user: UserJson
+  /** No session was created (a password reset of a user with 2FA, or of a disabled one): go to the login page. */
+  login_required: boolean
 }

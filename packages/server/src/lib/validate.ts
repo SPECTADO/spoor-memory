@@ -44,8 +44,11 @@ export function readQuery<S extends z.ZodType>(c: Context<any>, schema: S): z.ou
 
 export const uuidParam = z.uuid()
 
-/** A path parameter that must be a uuid; anything else is `not_found` (the row cannot exist). */
+/**
+ * A path parameter that must be a uuid; anything else is `not_found` (the row cannot exist). Returned in lower case, as
+ * Postgres writes it: code that compares it with an id from a row must not be fooled by another spelling.
+ */
 export function uuidOr404(value: string | undefined): string {
   if (!value || !uuidParam.safeParse(value).success) throw new ApiError('not_found')
-  return value
+  return value.toLowerCase()
 }

@@ -92,6 +92,8 @@ Then `cd <dir> && docker compose up -d`, open the URL you chose and log in as th
   the developer's machine. ADR and doc files edited in the repo are pushed to Spoor.
 - **Local embeddings.** A multilingual model runs inside the app container, with no API key. OpenAI, Voyage or your own
   Ollama server are optional.
+- **Two-factor login and passkeys.** An authenticator app or a passkey as the second step, sign-in with a passkey and no
+  password, recovery codes, and an instance policy that can require it for admins or everyone.
 - **Access control and audit.** Users, invites, three project roles (admin, editor, viewer), per-project tokens, an audit
   log and a 14-day log of agent requests.
 - **Live agent sessions with a timeline.** See which agent sessions run on a project, with their sub-agents and the model
@@ -243,6 +245,8 @@ and a project admin switches the optional ones on or off.
 
 **Review queue.** Stale and archived items, expiring observations, conflicts and possible duplicates, with bulk verify and
 archive.
+
+**Account.** Your name, password, two-factor authentication with an authenticator app or passkeys, and your API tokens.
 
 **Administration.** Members and roles, invites (a copyable link, no email server needed), tokens, device approval for
 `spoor login`, project settings (digest budget, cleanup periods, embedding provider), export and import, the audit log, the
@@ -522,7 +526,7 @@ Read by the app:
 | `SPOOR_UPDATE_URL` | the release file in this repository | where the update check reads from |
 | `SPOOR_UPDATER_SECRET` | unset | switches one-click update on: the secret shared with the `updater` service, at least 32 characters. Unset = the app never calls an updater |
 | `SPOOR_UPDATER_URL` | `http://updater:8765` | where the `updater` service listens |
-| `SPOOR_SECRETS_KEY` | unset | encrypts the embedding-provider API keys admins store in the database: at least 32 random bytes as base64, base64url or hex (`openssl rand -base64 32`). Unset = provider keys come from env only. `SPOOR_SECRETS_KEY_FILE` reads it from a file |
+| `SPOOR_SECRETS_KEY` | unset | encrypts the embedding-provider API keys admins store in the database and the authenticator-app secrets of users (without it nobody can set up an authenticator app; passkeys work): at least 32 random bytes as base64, base64url or hex (`openssl rand -base64 32`). Unset = provider keys come from env only. `SPOOR_SECRETS_KEY_FILE` reads it from a file |
 | `SPOOR_SECRETS_KEY_PREVIOUS` | unset | the key before the last rotation, still read until the keys are re-encrypted. `_FILE` variant too |
 | `SPOOR_PUSH_CONCURRENCY` | `3` | repo pushes and imports in flight per project (1 to 64). More get `503 busy` |
 | `SPOOR_JOBS` | `on` | `off` disables the background scheduler (cleanup, embeddings, usage samples) |

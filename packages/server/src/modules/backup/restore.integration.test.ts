@@ -34,14 +34,17 @@ import {
 } from '../../../test/factories.js'
 import { Client, json, loginAs, testApp } from '../../../test/http.js'
 import { resolveTestPgTools } from '../../../test/pg-tools.js'
+import { givePasskey, giveRecoveryCodes, giveTotp } from '../../../test/two-factor.js'
 import { createDb } from '../../db/client.js'
 import { DEFAULT_MIGRATIONS_DIR, runMigrations } from '../../db/migrate.js'
 import { auditLog, instanceSettings, invites, items, sessions, tokens, users } from '../../db/schema.js'
+import { readPolicy } from '../auth/factors.js'
 import { DUMP_ARGS } from './bundle.js'
 import { bundleDir, DUMP_FILE, ensureLayout, hashFile, writeManifest } from './catalog.js'
 import { currentMigration, databaseMigration } from './migrations.js'
 import { pgConnectionEnv } from './pgtools.js'
 import { RESTORE_STATE_FILE, readStateFile, writeStateFile } from './restore.js'
+import { CARRIED_TABLE, readTwoFactor } from './restore-two-factor.js'
 
 const pgt = resolveTestPgTools()
 if (!pgt.available) console.warn(`[restore.integration] skipped: ${pgt.reason}`)
@@ -176,6 +179,48 @@ describe.skipIf(!pgt.available)('full restore on a scratch database', () => {
     const res = await admin.post(`/api/v1/backups/${id}/restore/prepare`)
     expect(res.status, await res.clone().text()).toBe(200)
     return json<RestorePrepareResponse>(res)
+  }
+
+  /** A backup of the previous release, made by hand: that app had no backup.json writer for this schema. */
+  async function oldBundle(
+    fill: (old: ReturnType<typeof createDb>) => Promise<void>,
+    minute = 0,
+  ): Promise<string> {
+    await freshDatabase(OLD, oldMigrations)
+    const old = createDb(appUrl(OLD), 2)
+    try {
+      await fill(old)
+      const migration = await databaseMigration(old.db)
+      expect(migration.count).toBe(currentMigration().count - 1)
+      const at = new Date(Date.UTC(2026, 10, 1, 3, minute, 0))
+      const id = backupIdFor(at, 'manual')
+      await ensureLayout(dir)
+      const bdir = bundleDir(dir, id)
+      await mkdir(bdir, { recursive: true, mode: 0o700 })
+      const dumpPath = join(bdir, DUMP_FILE)
+      await appTools(OLD).run('pg_dump', DUMP_ARGS, {
+        stdout: createWriteStream(dumpPath, { mode: 0o600 }),
+      })
+      const h = await hashFile(dumpPath)
+      const manifest: BackupManifest = {
+        format: BACKUP_FORMAT,
+        id,
+        kind: 'manual',
+        created_at: at.toISOString(),
+        spoor_version: '0.0.1-old',
+        migration,
+        pg_server_version: '17',
+        pg_dump_version: 'pg_dump (PostgreSQL) 17',
+        files: [{ path: DUMP_FILE, ...h }],
+        projects: [],
+        pinned: false,
+        verified_at: new Date().toISOString(),
+      }
+      await writeManifest(bdir, manifest)
+      return id
+    } finally {
+      await old.pool.end()
+    }
   }
 
   const nonceRows = async (nonce: string) =>
@@ -650,46 +695,13 @@ describe.skipIf(!pgt.available)('full restore on a scratch database', () => {
     'a dump of an older schema is restored, then migrated forward',
     async () => {
       if (!superuser) return
-      await freshDatabase(OLD, oldMigrations)
-      const old = createDb(appUrl(OLD), 2)
-      let id: string
-      try {
+      const id = await oldBundle(async (old) => {
         const oldAdmin = await createAdmin(old.db, { email: 'old-admin@restore.test' })
         await old.pool.query(
           `INSERT INTO projects (kind, slug, name, embedding_model) VALUES ('project', 'oldproj', 'Old project', 'local:x@q8/384')`,
         )
-        const migration = await databaseMigration(old.db)
-        expect(migration.count).toBe(currentMigration().count - 1)
-        // the bundle by hand: the old app had no backup.json writer for this schema
-        const at = new Date(Date.UTC(2026, 10, 1, 3, 0, 0))
-        id = backupIdFor(at, 'manual')
-        await ensureLayout(dir)
-        const bdir = bundleDir(dir, id)
-        await mkdir(bdir, { recursive: true, mode: 0o700 })
-        const dumpPath = join(bdir, DUMP_FILE)
-        await appTools(OLD).run('pg_dump', DUMP_ARGS, {
-          stdout: createWriteStream(dumpPath, { mode: 0o600 }),
-        })
-        const h = await hashFile(dumpPath)
-        const manifest: BackupManifest = {
-          format: BACKUP_FORMAT,
-          id,
-          kind: 'manual',
-          created_at: at.toISOString(),
-          spoor_version: '0.0.1-old',
-          migration,
-          pg_server_version: '17',
-          pg_dump_version: 'pg_dump (PostgreSQL) 17',
-          files: [{ path: DUMP_FILE, ...h }],
-          projects: [],
-          pinned: false,
-          verified_at: new Date().toISOString(),
-        }
-        await writeManifest(bdir, manifest)
         expect(oldAdmin.id).toBeTruthy()
-      } finally {
-        await old.pool.end()
-      }
+      })
 
       const app = build()
       const admin = await createAdmin(db(), { email: 'now@restore.test' })
@@ -723,6 +735,143 @@ describe.skipIf(!pgt.available)('full restore on a scratch database', () => {
       expect(
         (await (await loginAs(app.app, 'old-admin@restore.test', DEFAULT_PASSWORD)).get('/api/v1/me')).status,
       ).toBe(200)
+    },
+    LONG,
+  )
+
+  /** Runs a whole restore as this logged-in admin. */
+  async function restoreNow(app: ReturnType<typeof build>, client: Client, id: string) {
+    const prep = await prepare(client, id)
+    const started = await client.post(`/api/v1/backups/${id}/restore`, {
+      token: prep.token,
+      password: DEFAULT_PASSWORD,
+      phrase: prep.phrase,
+    })
+    expect(started.status, await started.clone().text()).toBe(202)
+    await app.modules.backup.restore.idle()
+    expect(await app.modules.backup.restore.status()).toMatchObject({ state: 'done' })
+    expect(await relExists(CARRIED_TABLE)).toBe(false)
+    return prep
+  }
+
+  const factorsOf = async (userId: string) => {
+    const s = await readTwoFactor(db(), null)
+    const own = <T extends { user_id: string }>(rows: readonly T[]) =>
+      rows.filter((r) => r.user_id === userId)
+    return {
+      totp: own(s.totp),
+      passkeys: own(s.passkeys),
+      codes: own(s.recovery_codes).sort((x, y) => x.code_hash.localeCompare(y.code_hash)),
+    }
+  }
+
+  it(
+    'two-factor authentication is not rewound: factors, counters, used codes and the policy stay as they are live',
+    async () => {
+      if (!superuser) return
+      const app = build()
+      const admin = await createAdmin(db(), { email: 'mfa-admin@restore.test' })
+      const [off, changed, added, gone] = [
+        await createUser(db(), { email: 'mfa-off@restore.test' }),
+        await createUser(db(), { email: 'mfa-changed@restore.test' }),
+        await createUser(db(), { email: 'mfa-added@restore.test' }),
+        await createUser(db(), { email: 'mfa-gone@restore.test' }),
+      ]
+      await giveTotp(db(), off.id)
+      await giveRecoveryCodes(db(), off.id)
+      await giveTotp(db(), changed.id)
+      await givePasskey(db(), changed.id, { name: 'lost phone' })
+      await giveRecoveryCodes(db(), changed.id, 3)
+      await giveTotp(db(), gone.id)
+      const goneKey = await givePasskey(db(), gone.id)
+      const client = await loginAs(app.app, admin.email, DEFAULT_PASSWORD)
+      const id = await manualBackup(app, client)
+
+      // after the backup
+      for (const t of ['user_totp', 'user_recovery_codes']) {
+        await scratch.pool.query(`DELETE FROM ${t} WHERE user_id = $1`, [off.id])
+      }
+      await scratch.pool.query('DELETE FROM user_passkeys WHERE user_id = $1', [changed.id])
+      await scratch.pool.query('UPDATE user_totp SET last_step = 777 WHERE user_id = $1', [changed.id])
+      await scratch.pool.query(
+        `UPDATE user_recovery_codes SET used_at = now() WHERE ctid = (
+           SELECT ctid FROM user_recovery_codes WHERE user_id = $1 LIMIT 1)`,
+        [changed.id],
+      )
+      await db().delete(users).where(eq(users.id, gone.id))
+      await givePasskey(db(), added.id, { name: "Ann's key" })
+      // the credential of the deleted user now belongs to somebody else
+      const moved = await givePasskey(db(), added.id)
+      await scratch.pool.query('UPDATE user_passkeys SET credential_id = $1 WHERE id = $2', [
+        goneKey.credentialId,
+        moved.rowId,
+      ])
+      await givePasskey(db(), admin.id)
+      await db()
+        .insert(instanceSettings)
+        .values({ key: 'two_factor', value: { policy: 'admins' } })
+      await scratch.pool.query(
+        `INSERT INTO second_factor_locks (user_id, failures) VALUES ('${changed.id}', 4)`,
+      )
+      const live = {
+        changed: await factorsOf(changed.id),
+        added: await factorsOf(added.id),
+        admin: await factorsOf(admin.id),
+      }
+      expect(live.changed).toMatchObject({ totp: [{ last_step: 777 }], passkeys: [] })
+      expect(live.changed.codes.filter((c) => c.used_at !== null)).toHaveLength(1)
+
+      await restoreNow(app, client, id)
+
+      expect(await factorsOf(off.id)).toEqual({ totp: [], passkeys: [], codes: [] })
+      expect(await factorsOf(changed.id)).toEqual(live.changed)
+      expect(await factorsOf(added.id)).toEqual(live.added)
+      expect(await factorsOf(admin.id)).toEqual(live.admin)
+      // deleted since the backup: comes back disabled, with the factors of the backup (less the moved credential)
+      const [back] = await db().select().from(users).where(eq(users.id, gone.id))
+      expect(back?.disabledAt).toBeInstanceOf(Date)
+      expect(await factorsOf(gone.id)).toMatchObject({ totp: [{ user_id: gone.id }], passkeys: [] })
+      expect(await readPolicy(db())).toBe('admins')
+      expect((await scratch.pool.query('SELECT 1 FROM second_factor_locks')).rows).toEqual([])
+      // the user who switched 2FA off logs in with the password, the others do not
+      await loginAs(app.app, off.email, DEFAULT_PASSWORD)
+      const half = new Client(app.app)
+      await half.post('/api/v1/auth/login', { email: changed.email, password: DEFAULT_PASSWORD })
+      expect((await half.get('/api/v1/me')).status).toBe(401)
+      await db().delete(instanceSettings).where(eq(instanceSettings.key, 'two_factor'))
+    },
+    LONG,
+  )
+
+  it(
+    'a backup from before two-factor login does not switch it off',
+    async () => {
+      if (!superuser) return
+      const app = build()
+      const admin = await createAdmin(db(), { email: 'mfa-old@restore.test' })
+      const client = await loginAs(app.app, admin.email, DEFAULT_PASSWORD)
+      await giveTotp(db(), admin.id)
+      await givePasskey(db(), admin.id)
+      await giveRecoveryCodes(db(), admin.id)
+      const live = await factorsOf(admin.id)
+      await db()
+        .insert(instanceSettings)
+        .values({ key: 'two_factor', value: { policy: 'admins' } })
+      const id = await oldBundle(async (old) => {
+        const same = await createAdmin(old.db, { email: admin.email })
+        await old.pool.query('UPDATE users SET id = $1 WHERE id = $2', [admin.id, same.id])
+        await createUser(old.db, { email: 'never-seen@restore.test' })
+      }, 30)
+      const prep = await restoreNow(app, client, id)
+      expect(prep.summary.migration.to_apply).toBe(1)
+      expect(live.totp).toHaveLength(1)
+      expect(await factorsOf(admin.id)).toEqual(live)
+      const half = new Client(app.app)
+      const res = await half.post('/api/v1/auth/login', { email: admin.email, password: DEFAULT_PASSWORD })
+      expect(await json(res)).toMatchObject({ mfa_required: true })
+      // a backup of another instance (it has no `_shared` of ours) brings its own policy: none
+      expect(await readPolicy(db())).toBe('off')
+      await loginAs(app.app, 'never-seen@restore.test', DEFAULT_PASSWORD)
     },
     LONG,
   )

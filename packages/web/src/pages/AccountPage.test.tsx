@@ -1,7 +1,7 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it } from 'vitest'
-import { apiError, meFixture, mockApi, renderApp } from '../test/utils'
+import { apiError, meFixture, mockApi, renderApp, twoFactorFixture } from '../test/utils'
 
 const token = (id: string, over = {}) => ({
   id,
@@ -115,5 +115,17 @@ describe('AccountPage', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Save name' }))
     expect(await screen.findByText('Name saved.')).toBeInTheDocument()
     expect(m.find('PATCH', '/api/v1/me')[0]?.body).toEqual({ name: 'Ann B' })
+  })
+
+  it('has a section for two-factor authentication with its state', async () => {
+    mockApi({
+      'GET /api/v1/me': [200, meFixture()],
+      'GET /api/v1/projects': [200, { items: [] }],
+      'GET /api/v1/me/two-factor': [200, twoFactorFixture()],
+    })
+    renderApp('/account')
+    const section = await screen.findByRole('region', { name: 'Two-factor authentication' })
+    expect(await within(section).findByText('Logging in needs only your password.')).toBeInTheDocument()
+    expect(within(section).getByRole('button', { name: 'Set up an authenticator app' })).toBeInTheDocument()
   })
 })
