@@ -428,6 +428,7 @@ export async function runRestoreTransaction(
   try {
     await tools.run('pg_restore', RESTORE_PG_RESTORE_ARGS, {
       stdin: input,
+      stdinMayCloseEarly: true, // size and hash are compared below
       stdout: feedInto(script),
       signal: stopRestore.signal,
     })

@@ -17,6 +17,11 @@ All notable changes. Format after Keep a Changelog; versions follow semver.
 - `deploy/latest-release.mjs` always writes `deploy/latest-release.json`; its unused `--out` option is gone.
 - The README shows the SonarQube Cloud ratings.
 
+### Fixed
+
+- A good backup is no longer dropped or reported as damaged now and then (and a restore no longer refused) because
+  `pg_restore` finished before its input pipe was closed.
+
 ## [0.12.0] - 2026-12-11
 
 Write-path guards and a recall eval: a secret guard on writes, a same-text refusal of MCP creates that holds under

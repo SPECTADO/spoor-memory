@@ -1,11 +1,12 @@
 // The pg client tool wrapper without Postgres: URL -> libpq env, the argv guard (HARD RULE), version parsing,
 // and the spawn plumbing (env, stdin, stdout, exit codes) against fake tools written to a temp dir.
-import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { chmodSync, createReadStream, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { PassThrough } from 'node:stream'
+import { PassThrough, Readable } from 'node:stream'
 import { describe, expect, it } from 'vitest'
 import { appApplicationName } from '../../db/client.js'
+import { readDumpThroughPgRestore } from './bundle.js'
 import {
   assertSafeArgs,
   type PgTool,
@@ -163,6 +164,31 @@ describe('PgTools.run', () => {
     const r = await run
     expect(r.stdout.length).toBe(0)
     expect(Buffer.concat(got).toString()).toBe('ABCDEF')
+  })
+
+  it('a tool that exits 0 before the end of its stdin fails the run, unless the caller allows it', async () => {
+    const binDir = fakeBin({ pg_restore: 'head -c 10 >/dev/null', psql: 'head -c 10 >/dev/null; exit 3' })
+    const tools = new PgTools({ binDir })
+    const big = () => Readable.from([Buffer.alloc(4 * 1024 * 1024), Buffer.alloc(4 * 1024 * 1024)])
+    await expect(tools.run('pg_restore', [], { stdin: big() })).rejects.toThrow()
+    await expect(
+      tools.run('pg_restore', [], { stdin: big(), stdinMayCloseEarly: true }),
+    ).resolves.toBeDefined()
+    // a non-zero exit and a failing source stay errors
+    await expect(tools.run('psql', [], { stdin: big(), stdinMayCloseEarly: true })).rejects.toThrow(
+      PgToolError,
+    )
+    const broken = createReadStream(join(binDir, 'missing'))
+    await expect(tools.run('pg_restore', [], { stdin: broken, stdinMayCloseEarly: true })).rejects.toThrow(
+      'ENOENT',
+    )
+  })
+
+  it('a dump that pg_restore did not read to the end is not verified', async () => {
+    const binDir = fakeBin({ pg_restore: 'head -c 10 >/dev/null' })
+    const dump = join(binDir, 'database.dump')
+    writeFileSync(dump, Buffer.alloc(8 * 1024 * 1024))
+    await expect(readDumpThroughPgRestore(new PgTools({ binDir }), dump)).rejects.toThrow('whole dump')
   })
 
   it('rejects with PgToolError and the last stderr line on a non-zero exit', async () => {

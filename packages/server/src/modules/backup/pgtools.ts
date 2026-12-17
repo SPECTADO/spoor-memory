@@ -143,6 +143,12 @@ export interface PgToolsOptions {
 export interface PgRunIo {
   /** Fed to the child's stdin (then closed); none = stdin closed at once. */
   stdin?: Readable | Uint8Array | string
+  /**
+   * The tool may exit 0 without waiting for the end of its stdin: pg_restore stops after the last byte of a custom
+   * archive, and whether the pipe was closed properly by then is a race. The caller then checks that its input was
+   * read completely. Never for psql: it must have read the whole script, COMMIT included.
+   */
+  stdinMayCloseEarly?: boolean
   /** The child's stdout is piped here; none = collected into `stdout` of the result (capped). */
   stdout?: Writable
   /** Cap of the collected stdout (default 16 MiB); more kills the child. */
@@ -158,6 +164,12 @@ export interface PgRunResult {
 }
 
 const STDERR_TAIL = 64 * 1024
+
+/** A pipe error that only says the reading side went away; a failing source has its own code (EIO, ENOENT, ...). */
+const closedByReader = (err: unknown): boolean => {
+  const code = (err as NodeJS.ErrnoException).code
+  return code === 'EPIPE' || code === 'ERR_STREAM_PREMATURE_CLOSE'
+}
 const DEFAULT_STDOUT_CAP = 16 * 1024 * 1024
 
 /** `pg_dump (PostgreSQL) 17.6 (Debian 17.6-1.pgdg120+1)` -> 17.6; null when the text is not a version. */
@@ -303,7 +315,7 @@ export class PgTools {
       if (io.signal?.aborted) throw new PgToolError(tool, exit.code, stderr, `${tool} aborted`)
       if (exit.code !== 0) throw new PgToolError(tool, exit.code, stderr)
       if (outRes) throw outRes
-      if (inRes) throw inRes
+      if (inRes && !(io.stdinMayCloseEarly && closedByReader(inRes))) throw inRes
       return { stdout: Buffer.concat(chunks), stderr }
     })()
   }
