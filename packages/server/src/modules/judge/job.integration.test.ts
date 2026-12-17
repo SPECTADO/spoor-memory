@@ -437,7 +437,7 @@ describe('link-judge job', () => {
 
   it('stores the reason as plain text without control characters, cut to 200; the API returns it for escaped display', async () => {
     const s = await setup()
-    const dirty = `Line one\nLine two\u0007‮ <img src=x onerror=alert(1)> ${'y'.repeat(300)}`
+    const dirty = `Line one\nLine two\u0007\u202E <img src=x onerror=alert(1)> ${'y'.repeat(300)}`
     s.setAnswer(() => reply({ verdict: 'related', kind: 'refines', reason: dirty.slice(0, 200) }))
     const sug = await s.suggest(await s.item(s.acme.id, 'A'), await s.item(s.billing.id, 'B'), 0.8)
     await s.run()

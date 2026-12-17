@@ -148,7 +148,7 @@ describe('preview and accept', () => {
     await db().execute(sql`DELETE FROM projects WHERE id = ${gone.id}`) // grants on deleted projects are skipped
     const res = await guest.post('/api/v1/invites/accept', {
       token: inv.token,
-      name: 'New‮ Person',
+      name: 'New\u202E Person',
       email: 'NEW@example.com',
       password: NEW_PASSWORD,
     })

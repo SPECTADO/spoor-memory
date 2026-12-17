@@ -230,8 +230,12 @@ if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/docker-compose.yml" ] && grep -q 's
   cat "$SCRIPT_DIR/docker-compose.yml" >"$TMP_COMPOSE"   # run from a checkout: use the file next to this script
 else
   URL="https://raw.githubusercontent.com/$REPO/$REF/deploy/docker-compose.yml"
-  if command -v curl >/dev/null 2>&1; then curl -fsSL "$URL" -o "$TMP_COMPOSE"
-  elif command -v wget >/dev/null 2>&1; then wget -qO "$TMP_COMPOSE" "$URL"
+  if command -v curl >/dev/null 2>&1; then curl -fsSL --proto '=https' --proto-redir '=https' "$URL" -o "$TMP_COMPOSE"
+  elif command -v wget >/dev/null 2>&1; then
+    # GNU wget can refuse redirects (raw.githubusercontent.com serves this file directly); busybox wget (Alpine) cannot
+    if wget --help 2>&1 | grep -q -e '--max-redirect'; then wget -qO "$TMP_COMPOSE" --max-redirect=0 "$URL"
+    else wget -qO "$TMP_COMPOSE" "$URL" # NOSONAR shell:S6506: busybox wget has no option to refuse redirects; the URL is https and the result is checked below
+    fi
   else die "need curl or wget to download $URL"
   fi
   grep -q '^services:' "$TMP_COMPOSE" || die "downloaded compose file looks wrong ($URL)"

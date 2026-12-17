@@ -134,7 +134,7 @@ export class FakeEngine {
   }
 
   async #handle(req: IncomingMessage, res: ServerResponse, body: Record<string, unknown> | undefined) {
-    const url = new URL(req.url ?? '/', 'http://docker')
+    const url = new URL(req.url ?? '/', 'https://docker')
     const path = decodeURIComponent(url.pathname.replace(/^\/v1\.44/, ''))
     const q = url.searchParams
     const method = req.method ?? 'GET'

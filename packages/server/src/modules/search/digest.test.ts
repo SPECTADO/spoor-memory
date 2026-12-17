@@ -117,7 +117,7 @@ describe('line format', () => {
     const t = truncateTitle('x'.repeat(200))
     expect([...t]).toHaveLength(90)
     expect(t.endsWith('…')).toBe(true)
-    expect(truncateTitle('a‮b\u0007c')).toBe('abc')
+    expect(truncateTitle('a\u202Eb\u0007c')).toBe('abc')
   })
 })
 

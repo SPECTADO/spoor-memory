@@ -516,7 +516,7 @@ describe('the endpoint is never in the way', () => {
       expect((await json(r)).error).toBe('invalid_input')
     }
     expect((await post(null, s.tokenA, '{not json')).status).toBe(400)
-    await send([ev('prompt', 0, { prompt: '  fix‮ it\u0007 ', title: 'a\tb' })])
+    await send([ev('prompt', 0, { prompt: '  fix\u202E it\u0007 ', title: 'a\tb' })])
     expect(await row()).toMatchObject({ prompt: 'fix it', title: 'ab' })
   })
 

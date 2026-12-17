@@ -19,12 +19,14 @@ export const projectSlugSchema = z
   .max(40)
   .refine(isValidProjectSlug, 'lower-case letters, digits and inner dashes, 1 to 40 characters, not reserved')
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: stripping control characters is the point
+const DESCRIPTION_STRIP_RE = /[\u0000-\u0008\u000b-\u001f\u007f\u200E\u200F\u202A-\u202E\u2066-\u2069]/g
+
 /** Multi-line text: only control characters other than tab and newline are dropped. */
 export const descriptionSchema = z
   .string()
   .max(4000)
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping control characters is the point
-  .transform((s) => s.replace(/[\u0000-\u0008\u000b-\u001f\u007f‎‏‪-‮⁦-⁩]/g, ''))
+  .transform((s) => s.replace(DESCRIPTION_STRIP_RE, ''))
   .pipe(z.string().max(2000))
 
 export const projectCreateRequest = z.strictObject({

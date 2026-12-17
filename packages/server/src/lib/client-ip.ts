@@ -16,10 +16,10 @@ const KEYWORDS: Record<string, [string, number][]> = {
     ['::1', 128],
   ],
   private: [
-    ['10.0.0.0', 8],
-    ['172.16.0.0', 12],
-    ['192.168.0.0', 16],
-    ['fc00::', 7],
+    ['10.0.0.0', 8], // NOSONAR typescript:S1313: RFC 1918 private range of the trusted-proxy keyword, not a deployment address
+    ['172.16.0.0', 12], // NOSONAR typescript:S1313: RFC 1918 private range of the trusted-proxy keyword, not a deployment address
+    ['192.168.0.0', 16], // NOSONAR typescript:S1313: RFC 1918 private range of the trusted-proxy keyword, not a deployment address
+    ['fc00::', 7], // NOSONAR typescript:S1313: IPv6 unique-local range of the trusted-proxy keyword, not a deployment address
   ],
 }
 

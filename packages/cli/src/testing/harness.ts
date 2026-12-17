@@ -42,7 +42,7 @@ export async function fakeServer(): Promise<FakeServer> {
       data += c
     })
     req.on('end', async () => {
-      const u = new URL(req.url ?? '/', 'http://x')
+      const u = new URL(req.url ?? '/', 'https://x')
       let body: unknown = data
       try {
         body = data ? JSON.parse(data) : undefined
@@ -106,14 +106,19 @@ export const agentsFiles = (shared = false): Record<string, string> => ({
   'CLAUDE.md': '@AGENTS.md\n',
 })
 
+/** The user's own git, looked up on PATH on purpose. */
+function git(cwd: string, args: string[]): void {
+  execFileSync('git', args, { cwd }) // NOSONAR typescript:S4036: a test helper that must run the git the user installed
+}
+
 export function makeRepo(o: RepoOpts = {}): string {
   const dir = mkdtempSync(join(tmpdir(), 'spoor-cli-'))
   mkdirSync(join(dir, '.claude'), { recursive: true })
   if (o.git) {
-    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir })
-    execFileSync('git', ['config', 'user.email', 't@example.com'], { cwd: dir })
-    execFileSync('git', ['config', 'user.name', 'T'], { cwd: dir })
-    execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: dir })
+    git(dir, ['init', '-q', '-b', 'main'])
+    git(dir, ['config', 'user.email', 't@example.com'])
+    git(dir, ['config', 'user.name', 'T'])
+    git(dir, ['config', 'commit.gpgsign', 'false'])
   }
   for (const [p, c] of Object.entries(o.files ?? {})) writeFile(dir, p, c)
   if (o.local) writeFile(dir, '.claude/settings.local.json', JSON.stringify({ env: o.local }, null, 2))
@@ -130,8 +135,8 @@ export function writeFile(root: string, rel: string, content: string): void {
 }
 
 export function gitCommitAll(root: string, msg = 'c'): void {
-  execFileSync('git', ['add', '-A'], { cwd: root })
-  execFileSync('git', ['commit', '-q', '-m', msg, '--allow-empty'], { cwd: root })
+  git(root, ['add', '-A'])
+  git(root, ['commit', '-q', '-m', msg, '--allow-empty'])
 }
 
 export const localEnv = (server: string, project = 'acme', token = 'spr_testtoken123') => ({

@@ -170,10 +170,10 @@ describe('create', () => {
     expect((await create(ed, 'docs', { title: 'Doc', type: 'fact' })).status).toBe(400)
     expect((await create(ed, 'memories', { title: 'x', type: 'fact', tags: ['Bad Tag'] })).status).toBe(400)
     expect((await create(ed, 'memories', { title: 'x', type: 'fact', anchors: ['../etc'] })).status).toBe(400)
-    expect((await create(ed, 'memories', { title: '‮\u0007', type: 'fact' })).status).toBe(400)
+    expect((await create(ed, 'memories', { title: '\u202E\u0007', type: 'fact' })).status).toBe(400)
     expect((await create(ed, 'nope', { title: 'x' })).status).toBe(404)
     const r = await create(ed, 'memories', {
-      title: 'Line‮ one\u0007',
+      title: 'Line\u202E one\u0007',
       type: 'fact',
       anchors: ['./src//auth/', 'src/**/**/x.ts'],
       extra: { owner: 'ann' },

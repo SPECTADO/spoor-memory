@@ -7,7 +7,7 @@ describe('stripControl', () => {
   })
 
   it('removes every bidi control', () => {
-    const bidi = '‎‏‪‫‬‭‮⁦⁧⁨⁩'
+    const bidi = '\u200E\u200F\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068\u2069'
     expect(stripControl(`x${bidi}y`)).toBe('xy')
   })
 
@@ -17,6 +17,6 @@ describe('stripControl', () => {
   })
 
   it('cleanLine also trims', () => {
-    expect(cleanLine('  ‮evil\n ')).toBe('evil')
+    expect(cleanLine('  \u202Eevil\n ')).toBe('evil')
   })
 })

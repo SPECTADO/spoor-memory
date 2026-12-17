@@ -36,7 +36,7 @@ describe('project request schemas', () => {
   })
 
   it('description keeps newlines and drops other control characters', () => {
-    expect(descriptionSchema.parse('a\nb\u0007‮')).toBe('a\nb')
+    expect(descriptionSchema.parse('a\nb\u0007\u202E')).toBe('a\nb')
     expect(descriptionSchema.safeParse('x'.repeat(2001)).success).toBe(false)
   })
 })

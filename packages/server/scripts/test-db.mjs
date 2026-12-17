@@ -1,7 +1,7 @@
 // `pnpm test:db:up` / `pnpm test:db:down`: a throwaway pgvector Postgres for the integration tests.
 // Fixed container name and host port (55432) so the default test DATABASE_URL just works; data lives in
 // tmpfs and durability is off (fast, disposable). Same image as docker-compose.yml and CI.
-import { execFileSync, spawnSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 
 const NAME = 'spoor-test-db'
 const PORT = '55432'
@@ -9,7 +9,8 @@ const IMAGE =
   'pgvector/pgvector:0.8.7-pg17@sha256:ac08538c6f8b9904c33c8224c5e5706dbe760aca29db1d096972b4052c22a75d'
 const URL = `postgres://spoor:spoor@localhost:${PORT}/spoor_test`
 
-const docker = (args, opts = {}) => spawnSync('docker', args, { encoding: 'utf8', ...opts })
+// the user's own docker, looked up on PATH on purpose
+const docker = (args, opts = {}) => spawnSync('docker', args, { encoding: 'utf8', ...opts }) // NOSONAR javascript:S4036: dev tool that must run the docker the user installed
 
 function running() {
   const r = docker(['inspect', '-f', '{{.State.Running}}', NAME])
@@ -19,8 +20,7 @@ function running() {
 async function up() {
   if (!running()) {
     docker(['rm', '-f', NAME]) // a stopped leftover would block the name
-    execFileSync(
-      'docker',
+    const run = docker(
       [
         'run',
         '-d',
@@ -47,6 +47,10 @@ async function up() {
       ],
       { stdio: ['ignore', 'ignore', 'inherit'] },
     )
+    if (run.status !== 0) {
+      console.error(`docker run failed${run.error ? `: ${run.error.message}` : ''}`)
+      process.exit(1)
+    }
   }
   // the image restarts postgres once after initdb, so require two consecutive successes over TCP
   let ok = 0
