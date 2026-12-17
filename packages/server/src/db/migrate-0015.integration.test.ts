@@ -282,6 +282,8 @@ describe.skipIf(!url)('migration 0015 on a database with 0014 and data', () => {
         [id],
       )
       await db.query('SET CONSTRAINTS ALL IMMEDIATE') // checks the deferred FK now, inside the transaction
+      const r = await db.query("SELECT default_model_id FROM embedding_providers WHERE id = 'ollama'")
+      expect(r.rows).toEqual([{ default_model_id: id }])
     })
   })
 

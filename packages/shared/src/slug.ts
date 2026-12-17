@@ -1,5 +1,7 @@
 /** Slug rules (docs/design/data-model.md section 6). */
 
+import { trimChar, trimEndChar } from './strings.js'
+
 export const SLUG_MAX = 80
 export const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 export const PROJECT_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/
@@ -38,8 +40,7 @@ export function slugify(title: string): string {
     .replace(/\p{M}+/gu, '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-  const cut = cutAtBoundary(base).replace(/-+$/g, '')
+  const cut = trimEndChar(cutAtBoundary(trimChar(base, '-')), '-')
   return cut === '' ? 'item' : cut
 }
 
@@ -59,7 +60,7 @@ export function uniqueSlug(slug: string, taken: ReadonlySet<string>): string {
   if (!taken.has(slug)) return slug
   for (let n = 2; ; n++) {
     const suffix = `-${n}`
-    const candidate = `${slug.slice(0, SLUG_MAX - suffix.length).replace(/-+$/g, '')}${suffix}`
+    const candidate = `${trimEndChar(slug.slice(0, SLUG_MAX - suffix.length), '-')}${suffix}`
     if (!taken.has(candidate)) return candidate
   }
 }

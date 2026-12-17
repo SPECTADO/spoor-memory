@@ -22,6 +22,7 @@ import {
   providerIdAllowed,
   providerIdSchema,
 } from '../embedding-catalog.js'
+import { trimEndChar } from '../strings.js'
 import { cleanLine } from '../text.js'
 
 // ---- value lists (also the DB CHECKs of migration 0015) --------------------------------------------------
@@ -87,7 +88,7 @@ export const providerSecretSchema = z
 export const baseUrlSchema = z
   .string()
   .max(BASE_URL_MAX)
-  .transform((s) => s.trim().replace(/\/+$/, ''))
+  .transform((s) => trimEndChar(s.trim(), '/'))
   .superRefine((s, ctx) => {
     let u: URL
     try {

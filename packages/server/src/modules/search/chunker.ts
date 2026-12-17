@@ -38,7 +38,6 @@ interface Block {
 }
 
 const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/
-const HEADING = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/
 const SENTENCE_SPLIT = /(?<=[.!?…])\s+/
 
 /** Split a Markdown body into blocks: fenced code, ATX headings, blank-line separated paragraphs. */
@@ -55,28 +54,28 @@ export function splitBlocks(body: string): { kind: BlockKind; text: string; path
       para = []
     }
   }
-  for (let i = 0; i < lines.length; i++) {
+  let i = 0
+  while (i < lines.length) {
     const line = lines[i] as string
+    i++
     const fence = FENCE_OPEN.exec(line)
     if (fence) {
       flush()
       const marker = fence[1] as string
       const close = new RegExp(`^ {0,3}${marker[0] === '`' ? '`' : '~'}{${marker.length},}[ \\t]*$`)
       const buf = [line]
-      let j = i + 1
-      for (; j < lines.length; j++) {
-        buf.push(lines[j] as string)
-        if (close.test(lines[j] as string)) break
+      while (i < lines.length) {
+        const next = lines[i++] as string
+        buf.push(next)
+        if (close.test(next)) break
       }
       out.push({ kind: 'code', text: buf.join('\n'), path: path() })
-      i = j
       continue
     }
-    const h = HEADING.exec(line)
+    const h = atxHeading(line)
     if (h) {
       flush()
-      const level = (h[1] as string).length
-      const text = (h[2] ?? '').trim()
+      const { level, text } = h
       while (stack.length > 0 && (stack[stack.length - 1] as { level: number }).level >= level) stack.pop()
       out.push({ kind: 'heading', text: line.trim(), path: path() })
       if (text !== '') stack.push({ level, text })
@@ -87,6 +86,36 @@ export function splitBlocks(body: string): { kind: BlockKind; text: string; path
   }
   flush()
   return out
+}
+
+const isBlank = (c: string | undefined) => c === ' ' || c === '\t'
+
+/**
+ * An ATX heading line: its level and trimmed text, or null. Same result as
+ * `/^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/` (level the length of group 1, text group 2 `.trim()`ed),
+ * whose blank runs on both sides of the text made it quadratic on long blank runs.
+ */
+function atxHeading(line: string): { level: number; text: string } | null {
+  let at = 0
+  while (at < 3 && line[at] === ' ') at++
+  let start = at
+  while (line[start] === '#') start++
+  const level = start - at
+  if (level < 1 || level > 6 || (start < line.length && !isBlank(line[start]))) return null
+  if (/[\n\r\u2028\u2029]/.test(line.slice(start))) return null
+  while (isBlank(line[start])) start++
+  if (start === line.length) return { level, text: '' }
+  // the closing sequence ` ##` counts only after a blank; trailing blanks always
+  let end = line.length
+  while (end > start && isBlank(line[end - 1])) end--
+  const blanks = end
+  while (end > start && line[end - 1] === '#') end--
+  if (end < blanks && end > start && isBlank(line[end - 1])) {
+    while (end > start && isBlank(line[end - 1])) end--
+  } else {
+    end = blanks
+  }
+  return { level, text: line.slice(start, end).trim() }
 }
 
 function prefixLine(title: string, path: string[]): string {

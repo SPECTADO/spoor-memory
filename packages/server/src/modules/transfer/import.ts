@@ -1163,7 +1163,7 @@ async function importFiles(
         const id = bySpoorId.get(t.toLowerCase())
         return id ? { id, ref: id } : null
       }
-      const adr = /^adr-0*(\d+)$/i.exec(t)
+      const adr = /^adr-(\d+)$/i.exec(t) // leading zeros: parseInt drops them
       if (adr) {
         const id = byAdr.get(Number.parseInt(adr[1] as string, 10))
         return id ? { id, ref: id } : null

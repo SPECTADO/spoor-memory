@@ -106,9 +106,9 @@ export function setAdrNumber(content: string, n: number): string {
   if (!fm) return content
   const before = parseMap(fm.yaml)
   if (!before || !('adr' in before)) return content
-  const re = /^adr:([ \t]*)[^#\r\n]*?([ \t]*(?:#.*)?)$/m
-  if (re.test(fm.yaml)) {
-    const yaml = fm.yaml.replace(re, (_m, sp: string, rest: string) => `adr:${sp || ' '}${n}${rest}`)
+  const line = adrLine(fm.yaml)
+  if (line) {
+    const yaml = `${fm.yaml.slice(0, line.start)}adr:${line.sp || ' '}${n}${line.rest}${fm.yaml.slice(line.end)}`
     const after = parseMap(yaml)
     if (after && after.adr === n && sameExcept(before, after, 'adr')) return fm.head + yaml + fm.nl + fm.tail
   }
@@ -116,6 +116,54 @@ export function setAdrNumber(content: string, n: number): string {
   doc.set('adr', n)
   const text = doc.toString({ lineWidth: 0 }).replace(/\n$/, '').replace(/\n/g, fm.nl)
   return fm.head + text + fm.nl + fm.tail
+}
+
+const isLineEnd = (c: string | undefined) => c === '\n' || c === '\r' || c === '\u2028' || c === '\u2029'
+const isBlank = (c: string | undefined) => c === ' ' || c === '\t'
+
+/** End of the line holding index `i`: the next line terminator, or the end of the text. */
+function lineEnd(text: string, i: number): number {
+  let end = i
+  while (end < text.length && !isLineEnd(text[end])) end++
+  return end
+}
+
+/**
+ * The first `adr:` line, split as `/^adr:([ \t]*)[^#\r\n]*?([ \t]*(?:#.*)?)$/m` splits it (without its
+ * backtracking): `sp` the blanks after the colon, `rest` the blanks before a `#` comment and the comment, or the
+ * trailing blanks of the line.
+ */
+function adrLine(yaml: string): { start: number; end: number; sp: string; rest: string } | undefined {
+  let start = yaml.indexOf('adr:')
+  while (start > 0 && !isLineEnd(yaml[start - 1])) start = yaml.indexOf('adr:', start + 1)
+  if (start < 0) return undefined
+  let value = start + 4
+  while (isBlank(yaml[value])) value++
+  const sp = yaml.slice(start + 4, value)
+  // the value ends where blanks run into a `#`, a line end or the end of the text
+  let i = value
+  for (;;) {
+    let j = i
+    while (isBlank(yaml[j])) j++
+    if (yaml[j] === '#') {
+      const end = lineEnd(yaml, j)
+      return { start, end, sp, rest: yaml.slice(i, end) }
+    }
+    if (j === yaml.length || isLineEnd(yaml[j])) return { start, end: j, sp, rest: yaml.slice(i, j) }
+    i = j + 1
+  }
+}
+
+/** The first line that starts with `#` and a blank, as `/^#[ \t]+(.*)$/m` finds it; `title` is the text after the blanks. */
+function hashLine(text: string): { index: number; line: string; title: string } | undefined {
+  for (let i = text.indexOf('#'); i >= 0; i = text.indexOf('#', i + 1)) {
+    if ((i > 0 && !isLineEnd(text[i - 1])) || !isBlank(text[i + 1])) continue
+    let title = i + 1
+    while (isBlank(text[title])) title++
+    const end = lineEnd(text, title)
+    return { index: i, line: text.slice(i, end), title: text.slice(title, end) }
+  }
+  return undefined
 }
 
 /** Index where the Markdown body starts (after the frontmatter block, if any). */
@@ -131,9 +179,9 @@ export function bodyStart(content: string): number {
 export function rewriteAdrH1(content: string, from: number, to: number): string {
   const start = bodyStart(content)
   const body = content.slice(start)
-  const m = /^#[ \t]+(.*)$/m.exec(body)
+  const m = hashLine(body)
   if (!m) return content
-  const line = m[0]
+  const line = m.line
   const next = line
     .replace(new RegExp(`^(#[ \\t]+)0*${from}\\.`), `$1${to}.`)
     .replace(new RegExp(`\\bADR-0*${from}\\b`, 'i'), `ADR-${padAdr(to)}`)
@@ -148,9 +196,9 @@ export function adrNumberOf(fileName: string, content: string): number | undefin
   if (typeof fmNum === 'string' && /^\d{1,5}$/.test(fmNum)) return Number(fmNum)
   const m = /^(\d{1,5})-/.exec(fileName)
   if (m) return Number(m[1])
-  const h1 = /^#[ \t]+(.*)$/m.exec(content)
+  const h1 = hashLine(content)
   if (h1) {
-    const t = h1[1] ?? ''
+    const t = h1.title
     const a = /ADR-(\d{1,5})/i.exec(t) ?? /^(\d{1,5})\./.exec(t)
     if (a) return Number(a[1])
   }

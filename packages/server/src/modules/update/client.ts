@@ -8,6 +8,7 @@
  *   The updater's raw text never travels further: only its fixed codes do, cut to a safe character set.
  * - `status()` checks the protocol: an updater that speaks another one is `outdated`.
  */
+import { trimEndChar } from '@spoor/shared'
 import { z } from 'zod'
 import { UpdaterError, type UpdaterPort, type UpdaterRun } from '../../ports.js'
 
@@ -80,7 +81,7 @@ const pickRun = (r: z.infer<typeof runSchema>): UpdaterRun => ({ ...r })
 
 export function createUpdaterClient(o: UpdaterClientOptions): UpdaterPort {
   const doFetch = o.fetch ?? globalThis.fetch
-  const base = o.url.replace(/\/+$/, '')
+  const base = trimEndChar(o.url, '/')
 
   async function call(method: 'GET' | 'POST', path: string, body: unknown, timeoutMs: number) {
     const ctrl = new AbortController()

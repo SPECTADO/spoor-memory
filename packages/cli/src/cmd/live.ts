@@ -126,14 +126,49 @@ const cut = (s: string, max: number) => [...s].slice(0, max).join('').trim()
  * This is a pattern match, not a guarantee: a short password in plain words passes through.
  */
 export function maskSecrets(s: string): string {
-  return s
-    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*:[^\s/@]*@/gi, '$1[secret]@')
+  return maskUrlCredentials(s)
     .replace(/[A-Za-z0-9+/]{40,}={0,2}/g, (w) =>
       /[A-Z]/.test(w) && /[a-z]/.test(w) && /\d/.test(w) ? '[secret]' : w,
     )
     .replace(/[A-Za-z0-9_-]{24,}/g, (w) =>
       looksLikeToken(w) || (w.length >= 32 && /[A-Za-z]/.test(w) && /\d/.test(w)) ? '[secret]' : w,
     )
+}
+
+/**
+ * `scheme://user:password@` becomes `scheme://[secret]@`. Same result as
+ * `s.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*:[^\s/@]*@/gi, '$1[secret]@')`, which retried the scheme from every
+ * position of a long word: a linear scan from each `://` instead.
+ */
+function maskUrlCredentials(s: string): string {
+  let out = ''
+  let kept = 0
+  for (let k = s.indexOf('://'); k >= 0; k = s.indexOf('://', k + 3)) {
+    // the credentials run up to the first whitespace, `/` or `@`, and hold a `:`
+    let end = k + 3
+    let colon = false
+    while (end < s.length && !CREDENTIALS_END.test(s[end] as string)) {
+      if (s[end] === ':') colon = true
+      end++
+    }
+    if (colon && s[end] === '@' && hasScheme(s, k)) {
+      out += `${s.slice(kept, k + 3)}[secret]@`
+      kept = end + 1
+    }
+  }
+  return out + s.slice(kept)
+}
+
+const CREDENTIALS_END = /[\s/@]/
+const SCHEME_CHAR = /[a-z0-9+.-]/i
+const WORD_CHAR = /\w/
+
+/** A scheme (`[a-z][a-z0-9+.-]*`, starting at a word boundary) ends right before index `k`. */
+function hasScheme(s: string, k: number): boolean {
+  for (let p = k - 1; p >= 0 && SCHEME_CHAR.test(s[p] as string); p--) {
+    if (/[a-z]/i.test(s[p] as string) && (p === 0 || !WORD_CHAR.test(s[p - 1] as string))) return true
+  }
+  return false
 }
 
 /** One masked line of at most `max` characters, or undefined for nothing. */
@@ -854,8 +889,7 @@ export function reportInProcess(ctx: Ctx, event: 'session_start' | 'turn_end', i
 
 /** `spoor hook report`. Always returns no output. */
 export async function hookReport(ctx: Ctx, input: Input, deadline: Deadline): Promise<string> {
-  if (!canReport(ctx)) return ''
-  const ev = reportEvent(ctx, input)
+  const ev = canReport(ctx) ? reportEvent(ctx, input) : undefined
   if (ev) await sendLive(ctx, ev, Math.min(LIVE_SEND_TIMEOUT_MS, deadline.cap(LIVE_SEND_TIMEOUT_MS, 100)))
   return ''
 }

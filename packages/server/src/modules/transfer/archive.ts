@@ -543,10 +543,37 @@ function h1(body: string): string | null {
   for (const line of body.split(/\r?\n/)) {
     if (/^\s*(```|~~~)/.test(line)) fence = !fence
     if (fence) continue
-    const m = /^#\s+(.+?)\s*#*\s*$/.exec(line)
-    if (m) return m[1] as string
+    const title = h1Title(line)
+    if (title !== null) return title
   }
   return null
+}
+
+const SPACE = /\s/
+const LINE_END = /[\n\r\u2028\u2029]/
+
+/**
+ * The title of an H1 line, or null. Same result as `/^#\s+(.+?)\s*#*\s*$/.exec(line)?.[1]`, whose whitespace runs on
+ * both sides of the title made it quadratic on long runs.
+ */
+function h1Title(line: string): string | null {
+  if (line[0] !== '#') return null
+  let start = 1
+  while (start < line.length && SPACE.test(line[start] as string)) start++
+  if (start === 1) return null
+  if (start === line.length) {
+    // only whitespace after the `#`: `\s+` gives back the last character that is not a line end
+    let i = line.length - 1
+    while (i > 1 && LINE_END.test(line[i] as string)) i--
+    return i > 1 ? (line[i] as string) : null
+  }
+  // the closing sequence: trailing whitespace, then `#`s, then whitespace
+  let end = line.length
+  while (end > start && SPACE.test(line[end - 1] as string)) end--
+  while (end > start && line[end - 1] === '#') end--
+  while (end > start && SPACE.test(line[end - 1] as string)) end--
+  const title = line.slice(start, Math.max(end, start + 1))
+  return LINE_END.test(title) ? null : title
 }
 
 function parseFiles(entries: Map<string, Uint8Array>): FilesArchive {

@@ -11,14 +11,15 @@ export async function runHook(
   env: NodeJS.ProcessEnv = process.env,
   onError: (e: unknown) => void = () => {},
 ): Promise<0> {
-  if (hookDisabled(env)) return 0
-  try {
-    await fn()
-  } catch (e) {
+  if (!hookDisabled(env)) {
     try {
-      onError(e)
-    } catch {
-      // never throw from a hook
+      await fn()
+    } catch (e) {
+      try {
+        onError(e)
+      } catch {
+        // never throw from a hook
+      }
     }
   }
   return 0

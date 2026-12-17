@@ -4,6 +4,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { trimEndChar } from '@spoor/shared'
 import {
   ConfigError,
   isHomeDir,
@@ -285,7 +286,7 @@ export function mcpUrlMismatch(ctx: Ctx): string | undefined {
     return undefined
   }
   if (typeof url !== 'string') return undefined
-  const expected = `${ctx.server.replace(/\/+$/, '')}/p/${ctx.project}/mcp`
-  if (url.replace(/\/+$/, '') === expected) return undefined
+  const expected = `${trimEndChar(ctx.server, '/')}/p/${ctx.project}/mcp`
+  if (trimEndChar(url, '/') === expected) return undefined
   return `.mcp.json sends the token to ${url}, not to ${expected} (SPOOR_URL); check who changed it, then run spoor init`
 }

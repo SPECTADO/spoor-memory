@@ -525,4 +525,22 @@ describe('buildUserMessage and parseVerdict', () => {
     expect(() => parseVerdict('  ')).toThrow(ProviderError)
     expect(parseVerdict(JSON.stringify(VERDICT))).toEqual(VERDICT)
   })
+
+  it('parseVerdict reads JSON inside a markdown fence, also around long whitespace runs', () => {
+    const json = JSON.stringify(VERDICT)
+    for (const text of [
+      `\`\`\`json\n${json}\n\`\`\``,
+      `\`\`\`\n ${json} \n\`\`\``,
+      `\`\`\`json${json}\`\`\``,
+    ])
+      expect(parseVerdict(text)).toEqual(VERDICT)
+    const t = performance.now()
+    expect(parseVerdict(`\`\`\`json${' '.repeat(100_000)}${json}${'\n'.repeat(100_000)}\`\`\``)).toEqual(
+      VERDICT,
+    )
+    expect(() => parseVerdict(`\`\`\`${' '.repeat(100_000)}x${' '.repeat(100_000)}\`\``)).toThrow(
+      ProviderError,
+    )
+    expect(performance.now() - t).toBeLessThan(1000)
+  })
 })

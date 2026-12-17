@@ -28,6 +28,25 @@ describe('factValues', () => {
       new Set(['fetchitems', '10:30']),
     )
   })
+  it('reads joined words from the first letter of a word, camelCase from its first lower-case run', () => {
+    expect([...factValues('x 12a.b C3po iPhone7 a__ 1.2.3 HTTPServer fooBar_baz 9_x')]).toEqual([
+      '12',
+      '3',
+      '7',
+      '1.2.3',
+      '9',
+      'a.b',
+      'iphone7',
+      'foobar_baz',
+    ])
+  })
+  it('reads long words and chains in linear time', () => {
+    const t = performance.now()
+    expect(factValues('a'.repeat(100_000))).toEqual(new Set())
+    expect(factValues('1.'.repeat(50_000)).size).toBe(1)
+    expect(factValues('aB.'.repeat(33_000)).size).toBe(1)
+    expect(performance.now() - t).toBeLessThan(1000)
+  })
 })
 
 describe('differentValues', () => {

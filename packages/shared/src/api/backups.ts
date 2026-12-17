@@ -4,6 +4,7 @@
  * Every `/api/v1/backups*` route is instance-admin only and cookie only.
  */
 import { z } from 'zod'
+import { trimEndChar } from '../strings.js'
 import { nameSchema, PASSWORD_MAX } from './auth.js'
 import { projectSlugSchema } from './projects.js'
 
@@ -500,11 +501,7 @@ const COPY_SUFFIX_LEN = 10 // '-rYYYYMMDD'
 
 /** `<slug>-r<YYYYMMDD>`, shortened to fit 40 characters; `_shared` becomes `shared-r…`. */
 export function restoredCopySlug(sourceSlug: string, at: Date): string {
-  const base =
-    sourceSlug
-      .replace(/^_+/, '')
-      .slice(0, 40 - COPY_SUFFIX_LEN)
-      .replace(/-+$/, '') || 'project'
+  const base = trimEndChar(sourceSlug.replace(/^_+/, '').slice(0, 40 - COPY_SUFFIX_LEN), '-') || 'project'
   return `${base}-r${utcDateStamp(at)}`
 }
 

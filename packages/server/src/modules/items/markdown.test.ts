@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { type FrontmatterError, splitFrontmatter } from '@spoor/shared'
 import { describe, expect, it } from 'vitest'
 import {
+  bodyField,
   canonicalFrontmatter,
   dateFromSection,
   firstH1,
@@ -56,10 +57,29 @@ describe('ADR file conventions', () => {
   })
   it('titles: H1 without ADR prefix, else the humanised file name', () => {
     expect(firstH1('```\n# not\n```\n# Real title\n')).toBe('Real title')
+    for (const [line, title] of [
+      ['# T ##', 'T'],
+      ['#\tT\t#\t', 'T'],
+      ['   # T', 'T'],
+      ['# a #b', 'a #b'],
+      ['# #', '#'],
+      ['#  ', ''],
+      ['# ', null],
+      ['    # T', null],
+      ['# T\r', null],
+    ] as const)
+      expect(firstH1(line), line).toBe(title)
+    expect(bodyField('- **Status:** accepted**__\n', 'status')).toBe('accepted')
     expect(stripAdrPrefix('ADR-0007: Use Postgres')).toBe('Use Postgres')
     expect(stripAdrPrefix('7. Use Postgres')).toBe('Use Postgres')
     expect(humanizeFileName('docs/adr/0007-use-postgres.md', 'decisions')).toBe('Use postgres')
     expect(humanizeFileName('ARCHITECTURE.md', 'docs')).toBe('ARCHITECTURE')
+  })
+  it('reads an H1 and a field with long runs in linear time', () => {
+    const t = performance.now()
+    expect(firstH1(`# a${' '.repeat(100_000)}b${' '.repeat(100_000)}#`)).toBe(`a${' '.repeat(100_000)}b`)
+    expect(bodyField(`Status: x${'*'.repeat(100_000)}y`, 'status')).toBe(`x${'*'.repeat(100_000)}y`)
+    expect(performance.now() - t).toBeLessThan(1000)
   })
   it('status sections (MADR / adr-tools)', () => {
     expect(statusFromSection('# T\n\n## Status\n\nAccepted\n')).toEqual({

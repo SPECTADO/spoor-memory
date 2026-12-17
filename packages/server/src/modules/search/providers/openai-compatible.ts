@@ -5,6 +5,7 @@
  * kind `openai_compatible` (LM Studio, vLLM, OpenRouter, Mistral, ...) has the admin's `base_url` and an optional
  * key. Docs: https://platform.openai.com/docs/api-reference/embeddings
  */
+import { trimEndChar } from '@spoor/shared'
 import type { ProviderHostClass } from '../../../ports.js'
 import { bareHost, isLocalHost } from './http.js'
 import {
@@ -62,7 +63,7 @@ export class OpenAICompatibleProvider extends RowProvider {
       } catch {
         throw new ProviderConfigError('base_url is not a valid URL')
       }
-      this.#baseUrl = raw.replace(/\/+$/, '')
+      this.#baseUrl = trimEndChar(raw, '/')
       this.hostClass = isLocalHost(bareHost(url.hostname)) ? 'self_hosted' : 'vendor'
     }
   }

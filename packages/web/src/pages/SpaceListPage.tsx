@@ -5,6 +5,7 @@
  * holders of the library right; a project's Skills page also lists the shared skills (SharedSkillsPanel).
  */
 
+import { trimEndChar } from '@spoor/shared'
 import { Plus } from 'lucide-react'
 import { useCallback } from 'react'
 import { Link, useLocation } from 'react-router'
@@ -62,7 +63,7 @@ const HUMAN_ONLY: Partial<Record<Space, { subtitle: string; none: string; askWho
 
 export function SpaceListPage() {
   const { pathname } = useLocation()
-  const last = pathname.replace(/\/+$/, '').split('/').pop() as Space
+  const last = trimEndChar(pathname, '/').split('/').pop() as Space
   if (!ALL_SPACES.includes(last)) return <NotFound />
   return <SpaceList key={last} space={last} />
 }

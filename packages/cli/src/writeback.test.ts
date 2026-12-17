@@ -46,6 +46,17 @@ describe('setAdrNumber', () => {
     const src = '---\nspoor_id: x\nadr: 7 # number\ntitle: t\n---\n# ADR-0007 t\n'
     expect(setAdrNumber(src, 15)).toBe('---\nspoor_id: x\nadr: 15 # number\ntitle: t\n---\n# ADR-0007 t\n')
   })
+  it('keeps the blanks after the colon, a trailing comment and other lines', () => {
+    expect(setAdrNumber('---\nadr:\t7\t# c # d\nx: 1\n---\n', 9)).toBe('---\nadr:\t9\t# c # d\nx: 1\n---\n')
+    expect(setAdrNumber('---\r\nadr: 7  \r\nx: 1\r\n---\r\n', 9)).toBe('---\r\nadr: 9  \r\nx: 1\r\n---\r\n')
+    expect(setAdrNumber('---\nnoadr: 1\nadr: 7\n---\n', 9)).toBe('---\nnoadr: 1\nadr: 9\n---\n')
+  })
+  it('handles a long adr line in linear time', () => {
+    const value = ' a'.repeat(50_000)
+    const t = performance.now()
+    expect(setAdrNumber(`---\nadr: '${value}'\n---\n`, 9)).toBe('---\nadr: 9\n---\n')
+    expect(performance.now() - t).toBeLessThan(1000)
+  })
   it('leaves files without an adr key alone', () => {
     expect(setAdrNumber('---\ntitle: t\n---\nb', 3)).toBe('---\ntitle: t\n---\nb')
     expect(setAdrNumber('no fm', 3)).toBe('no fm')
@@ -59,6 +70,10 @@ describe('adrNumberOf', () => {
     expect(adrNumberOf('x.md', '# ADR-0012: t')).toBe(12)
     expect(adrNumberOf('x.md', '# 4. t')).toBe(4)
     expect(adrNumberOf('x.md', '# t')).toBeUndefined()
+    // the first line that starts with `#` and a blank, after any line terminator
+    expect(adrNumberOf('x.md', '#ADR-0001\r#\t 5. t')).toBe(5)
+    expect(adrNumberOf('x.md', ' # ADR-0001\n#  ADR-0003 t')).toBe(3)
+    expect(adrNumberOf('x.md', `#${' '.repeat(100_000)}ADR-0008`)).toBe(8)
   })
   it('pads to 4 digits, 5 from 10000', () => {
     expect(padAdr(15)).toBe('0015')

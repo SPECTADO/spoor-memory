@@ -8,6 +8,7 @@
  * Stored format: `v1.<kid>.<base64url(iv)>.<base64url(ciphertext || tag)>`.
  */
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto'
+import { trimEndChar } from '@spoor/shared'
 
 const VERSION = 'v1'
 const SALT = 'spoor-secrets'
@@ -30,12 +31,12 @@ export function decodeSecretsKey(text: string): Buffer | null {
     bytes = Buffer.from(s, 'hex')
   } else {
     if (!/^(?:[A-Za-z0-9+/]+|[A-Za-z0-9_-]+)={0,2}$/.test(s)) return null
-    const body = s.replace(/=+$/, '')
+    const body = trimEndChar(s, '=')
     if (body.length % 4 === 1) return null
     if (s.length !== body.length && s.length % 4 !== 0) return null
     bytes = Buffer.from(body.replace(/-/g, '+').replace(/_/g, '/'), 'base64')
     // a strict round trip: trailing bits that do not fit a byte must be zero
-    if (bytes.toString('base64').replace(/=+$/, '') !== body.replace(/-/g, '+').replace(/_/g, '/')) {
+    if (trimEndChar(bytes.toString('base64'), '=') !== body.replace(/-/g, '+').replace(/_/g, '/')) {
       return null
     }
   }

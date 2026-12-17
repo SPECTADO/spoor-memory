@@ -242,6 +242,23 @@ describe('tool targets', () => {
 })
 
 describe('privacy filters', () => {
+  it('masks URL credentials only after a scheme at a word boundary', () => {
+    expect(maskSecrets('a.b+c://u:p@h x_y://u:p@h')).toBe('a.b+c://[secret]@h x_y://u:p@h')
+    expect(maskSecrets('1x://u:p@h 9://u:p@h')).toBe('1x://u:p@h 9://u:p@h')
+    expect(maskSecrets('s://u:p@h/s://a:b@c s://nocolon@h s://u:p\t@h')).toBe(
+      's://[secret]@h/s://[secret]@c s://nocolon@h s://u:p\t@h',
+    )
+    expect(maskSecrets('s://u:p@q:r@h')).toBe('s://[secret]@q:r@h')
+  })
+
+  it('masks URL credentials in linear time', () => {
+    const t = performance.now()
+    for (const s of [`${'a.'.repeat(50_000)}x`, 'a://'.repeat(25_000), `a://${':'.repeat(100_000)}`]) {
+      expect(maskSecrets(s)).toBe(s)
+    }
+    expect(performance.now() - t).toBeLessThan(1000)
+  })
+
   it('masks Spoor tokens and other long opaque words', () => {
     expect(maskSecrets(`use ${TOKEN} here`)).toBe('use [secret] here')
     expect(maskSecrets(`sprs_${'b'.repeat(43)}`)).toBe('[secret]')
