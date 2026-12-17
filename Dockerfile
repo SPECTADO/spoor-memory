@@ -6,7 +6,7 @@ ARG NODE_IMAGE=node:26.13-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca
 # ---- build: install, compile shared + server + web (+ cli), produce a pruned server tree -------
 FROM ${NODE_IMAGE} AS build
 ENV CI=true
-RUN npm install -g pnpm@10.34.7
+RUN npm install -g --ignore-scripts pnpm@10.34.7
 WORKDIR /repo
 COPY .npmrc pnpm-lock.yaml pnpm-workspace.yaml package.json ./
 COPY packages/shared/package.json packages/shared/

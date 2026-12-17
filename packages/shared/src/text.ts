@@ -4,7 +4,7 @@
  * controls (U+200E, U+200F, U+202A-U+202E, U+2066-U+2069) on every write path, so a value can neither fake
  * extra lines in agent output nor hide text behind a direction override.
  */
-const CONTROL_RE = /[\p{Cc}‎‏‪-‮⁦-⁩]/gu
+const CONTROL_RE = /[\p{Cc}\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu
 
 export function stripControl(s: string): string {
   return s.replace(CONTROL_RE, '')

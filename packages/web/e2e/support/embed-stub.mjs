@@ -57,10 +57,16 @@ async function readBody(req) {
   return Buffer.concat(parts).toString('utf8')
 }
 
+function trimTrailingSlashes(p) {
+  let end = p.length
+  while (end > 0 && p[end - 1] === '/') end--
+  return p.slice(0, end)
+}
+
 export async function startEmbedStub({ port = 0, host = '127.0.0.1' } = {}) {
   const requests = []
   const server = createServer(async (req, res) => {
-    const path = new URL(req.url ?? '/', 'http://stub').pathname.replace(/\/+$/, '')
+    const path = trimTrailingSlashes(new URL(req.url ?? '/', 'https://stub').pathname)
     try {
       if (req.method === 'GET' && path === '/v1/models') {
         return send(res, 200, {

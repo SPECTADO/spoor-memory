@@ -15,8 +15,8 @@ describe('auth request schemas', () => {
   })
 
   it('strips control and bidi characters from names', () => {
-    expect(nameSchema.parse(' Ann‮ \n')).toBe('Ann')
-    expect(nameSchema.safeParse('‎‏').success).toBe(false)
+    expect(nameSchema.parse(' Ann\u202E \n')).toBe('Ann')
+    expect(nameSchema.safeParse('\u200E\u200F').success).toBe(false)
   })
 
   it('rejects unknown invite fields and applies defaults', () => {

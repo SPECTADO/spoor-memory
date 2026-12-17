@@ -97,7 +97,7 @@ describe('/api/v1/users', () => {
     const { ia } = await setup()
     const ann = await createUser(db(), { email: 'ann@example.com' })
     const res = await ia.patch(`/api/v1/users/${ann.id}`, {
-      name: 'Ann⁦ B',
+      name: 'Ann\u2066 B',
       shared_editor: true,
       is_admin: true,
     })

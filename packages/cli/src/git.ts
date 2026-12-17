@@ -11,7 +11,7 @@ export function git(cwd: string, args: string[], timeoutMs = 2000): Promise<{ ok
     }
     try {
       execFile(
-        'git',
+        'git', // NOSONAR typescript:S4036: must run the git the user installed, found on PATH
         args,
         {
           cwd,

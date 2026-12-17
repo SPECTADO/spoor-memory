@@ -31,7 +31,7 @@ describe('bootstrapAdmin', () => {
   it('creates the instance admin once, who can log in; later runs ignore the variables', async () => {
     const r = await bootstrapAdmin(
       testDb(),
-      env({ email: ' Root@Example.com ', password: 'bootstrap secret', name: 'Root‮' }),
+      env({ email: ' Root@Example.com ', password: 'bootstrap secret', name: 'Root\u202E' }),
     )
     expect(r).toMatchObject({ created: true, email: 'root@example.com' })
     const [u] = await testDb().select().from(users)

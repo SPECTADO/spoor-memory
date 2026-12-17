@@ -5,7 +5,7 @@ describe('terminalSafe (review-log-phase5 S6)', () => {
   it('drops C0 (but TAB and LF), DEL, C1 and bidi controls; keeps text', () => {
     expect(terminalSafe('AB\u001b]0;pwn\u0007CD')).toBe('AB]0;pwnCD')
     expect(terminalSafe('a\tb\nc\r\u007f\u009bd')).toBe('a\tb\ncd')
-    expect(terminalSafe('x‮y⁦z‏')).toBe('xyz')
+    expect(terminalSafe('x\u202Ey\u2066z\u200F')).toBe('xyz')
     expect(terminalSafe('Příliš žluťoučký 😀')).toBe('Příliš žluťoučký 😀')
   })
 

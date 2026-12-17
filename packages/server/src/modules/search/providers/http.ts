@@ -66,19 +66,19 @@ function tooLarge(limit: number): ProviderError {
 
 /** Link-local and cloud metadata addresses: no embedding provider runs there. */
 const BLOCKED = new BlockList()
-BLOCKED.addSubnet('169.254.0.0', 16, 'ipv4')
-BLOCKED.addAddress('100.100.100.200', 'ipv4')
-BLOCKED.addSubnet('fe80::', 10, 'ipv6')
-BLOCKED.addAddress('fd00:ec2::254', 'ipv6')
+BLOCKED.addSubnet('169.254.0.0', 16, 'ipv4') // NOSONAR typescript:S1313: IPv4 link-local range of the SSRF block list
+BLOCKED.addAddress('100.100.100.200', 'ipv4') // NOSONAR typescript:S1313: Alibaba Cloud metadata address of the SSRF block list
+BLOCKED.addSubnet('fe80::', 10, 'ipv6') // NOSONAR typescript:S1313: IPv6 link-local range of the SSRF block list
+BLOCKED.addAddress('fd00:ec2::254', 'ipv6') // NOSONAR typescript:S1313: AWS IPv6 metadata address of the SSRF block list
 
 const BLOCKED_NAMES = new Set(['metadata.google.internal', 'metadata'])
 
 /** Hosts a key may reach over plain http: loopback, RFC 1918 and single-label names (a compose service). */
 const LOCAL = new BlockList()
 LOCAL.addSubnet('127.0.0.0', 8, 'ipv4')
-LOCAL.addSubnet('10.0.0.0', 8, 'ipv4')
-LOCAL.addSubnet('172.16.0.0', 12, 'ipv4')
-LOCAL.addSubnet('192.168.0.0', 16, 'ipv4')
+LOCAL.addSubnet('10.0.0.0', 8, 'ipv4') // NOSONAR typescript:S1313: RFC 1918 private range, not a deployment address
+LOCAL.addSubnet('172.16.0.0', 12, 'ipv4') // NOSONAR typescript:S1313: RFC 1918 private range, not a deployment address
+LOCAL.addSubnet('192.168.0.0', 16, 'ipv4') // NOSONAR typescript:S1313: RFC 1918 private range, not a deployment address
 LOCAL.addAddress('::1', 'ipv6')
 
 export type OutboundUrlReason = 'invalid_url' | 'blocked_destination' | 'plain_http_with_key'

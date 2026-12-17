@@ -17,7 +17,7 @@ interface Writer {
     previous?: unknown
   }): { file?: Record<string, unknown>; skip?: string }
   validate(file: unknown): string[]
-  main(argv: string[], log?: (m: string) => void): number
+  main(argv: string[], log?: (m: string) => void, file?: string): number
 }
 
 const DEPLOY = new URL('../../../../../deploy/', import.meta.url)
@@ -57,8 +57,10 @@ describe('deploy/latest-release.mjs', () => {
     const out = join(dir, 'latest-release.json')
     const log: string[] = []
     const run = (v: string, at: string) =>
-      writer.main(['--version', `v${v}`, '--npm', v, '--image', v, '--released-at', at, '--out', out], (m) =>
-        log.push(m),
+      writer.main(
+        ['--version', `v${v}`, '--npm', v, '--image', v, '--released-at', at],
+        (m) => log.push(m),
+        out,
       )
     expect(run('0.7.0', AT)).toBe(0)
     const first = readFileSync(out, 'utf8')
@@ -71,9 +73,7 @@ describe('deploy/latest-release.mjs', () => {
       released_at: '2026-12-01T00:00:00Z',
     })
     // npm behind: the file stays on 0.7.1
-    expect(
-      writer.main(['--version', '0.7.2', '--npm', '0.7.1', '--image', '0.7.2', '--out', out], () => {}),
-    ).toBe(0)
+    expect(writer.main(['--version', '0.7.2', '--npm', '0.7.1', '--image', '0.7.2'], () => {}, out)).toBe(0)
     expect(JSON.parse(readFileSync(out, 'utf8')).version).toBe('0.7.1')
     // a broken file is replaced, not trusted
     writeFileSync(out, '{"schema":1,"version":"0.7.1"}')

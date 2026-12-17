@@ -68,7 +68,7 @@ export function ollamaProviderFixture(over: Partial<ProviderJson> = {}): Provide
     remote: true,
     host_class: 'self_hosted',
     config: {
-      base_url: { value: 'http://ollama:11434', locked_by: 'SPOOR_OLLAMA_URL' },
+      base_url: { value: 'http://ollama:11434', locked_by: 'SPOOR_OLLAMA_URL' }, // NOSONAR typescript:S5332: Ollama's own http endpoint on the compose network
       keep_alive: { value: null, locked_by: null },
       auto_pull: { value: true, locked_by: null },
       allow_plain_http: { value: true, locked_by: null },

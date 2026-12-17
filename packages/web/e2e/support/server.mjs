@@ -25,8 +25,11 @@ function fail(message) {
   process.exit(1)
 }
 
-for (const f of [resolve(serverDir, 'dist/app.js'), resolve(process.env.SPOOR_WEB_DIR ?? '', 'index.html')]) {
-  if (!existsSync(f)) fail(`${f} does not exist. Run \`pnpm e2e\` (it builds first) or \`pnpm build\`.`)
+for (const [name, f] of [
+  ['the built server (packages/server/dist/app.js)', resolve(serverDir, 'dist/app.js')],
+  ['the built web app (index.html in SPOOR_WEB_DIR)', resolve(process.env.SPOOR_WEB_DIR ?? '', 'index.html')],
+]) {
+  if (!existsSync(f)) fail(`${name} does not exist. Run \`pnpm e2e\` (it builds first) or \`pnpm build\`.`)
 }
 
 // ---- a fresh database ---------------------------------------------------------------------------------
@@ -34,7 +37,7 @@ for (const f of [resolve(serverDir, 'dist/app.js'), resolve(process.env.SPOOR_WE
 const pg = fromServer('pg')
 const target = new URL(process.env.DATABASE_URL)
 const dbName = decodeURIComponent(target.pathname.slice(1))
-if (!dbName.endsWith('_test')) fail(`refusing to drop database "${dbName}": its name must end in _test.`)
+if (!dbName.endsWith('_test')) fail('refusing to drop the DATABASE_URL database: its name must end in _test.')
 const admin = new pg.Client({
   connectionString: process.env.SPOOR_E2E_ADMIN_DATABASE_URL,
   connectionTimeoutMillis: 3000,

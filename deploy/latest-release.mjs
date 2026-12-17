@@ -5,10 +5,12 @@
 // a half-published release is never announced.
 //
 //   node deploy/latest-release.mjs --version 0.7.0 --npm "$(npm view spoor-memory dist-tags.latest)" \
-//     --image 0.7.0 [--released-at 2026-11-12T10:00:00Z] [--out deploy/latest-release.json]
+//     --image 0.7.0 [--released-at 2026-11-12T10:00:00Z]
 //
 // --image is the version whose image tag exists (empty when it does not). Exit 0: written, unchanged or skipped
-// (the reason is printed); exit 1: bad arguments. No dependencies: it runs before `pnpm install`.
+// (the reason is printed); exit 1: bad arguments. The file written is always deploy/latest-release.json next to this
+// script: no CLI argument chooses a path (tests pass another one to main() as its third parameter).
+// No dependencies: it runs before `pnpm install`.
 import { readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -68,7 +70,9 @@ function readPrevious(path) {
   }
 }
 
-export function main(argv = process.argv.slice(2), log = console.log) {
+const RELEASE_FILE = fileURLToPath(new URL('latest-release.json', import.meta.url))
+
+export function main(argv = process.argv.slice(2), log = console.log, file = RELEASE_FILE) {
   const { values } = parseArgs({
     args: argv,
     options: {
@@ -76,15 +80,13 @@ export function main(argv = process.argv.slice(2), log = console.log) {
       npm: { type: 'string', default: '' },
       image: { type: 'string', default: '' },
       'released-at': { type: 'string' },
-      out: { type: 'string', default: fileURLToPath(new URL('latest-release.json', import.meta.url)) },
     },
   })
   if (!values.version) {
-    log('usage: latest-release.mjs --version x.y.z --npm <npm latest> --image <image version> [--out file]')
+    log('usage: latest-release.mjs --version x.y.z --npm <npm latest> --image <image version>')
     return 1
   }
-  const out = resolve(values.out)
-  const previous = readPrevious(out)
+  const previous = readPrevious(file)
   const r = latestRelease({
     version: values.version.replace(/^v/, ''),
     npm: values.npm.trim(),
@@ -101,7 +103,7 @@ export function main(argv = process.argv.slice(2), log = console.log) {
     log(`latest-release.json already says ${r.file.version}`)
     return 0
   }
-  writeFileSync(out, text)
+  writeFileSync(file, text)
   log(`latest-release.json now says ${r.file.version}`)
   return 0
 }

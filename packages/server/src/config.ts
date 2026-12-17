@@ -60,7 +60,7 @@ export const DEFAULT_UPDATE_URL =
   'https://raw.githubusercontent.com/SPECTADO/spoor-memory/main/deploy/latest-release.json'
 
 /** Where the optional `updater` compose service listens, on the internal `updater` network. */
-export const DEFAULT_UPDATER_URL = 'http://updater:8765'
+export const DEFAULT_UPDATER_URL = 'http://updater:8765' // NOSONAR typescript:S5332: plain http on the internal docker network, no TLS endpoint there
 
 /** A secrets key (embedding-providers.md section 9.1): random bytes, never a passphrase. The value is not echoed. */
 const secretsKey = z

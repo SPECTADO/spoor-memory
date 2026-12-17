@@ -167,7 +167,7 @@ describe('parseArchive (manifest)', () => {
 
   it('keeps an existing imported_from and does not stack prefixes', () => {
     expect(importedLabel('imported: ann')).toBe('imported: ann')
-    expect(importedLabel('a‮b')).toBe('imported: ab')
+    expect(importedLabel('a\u202Eb')).toBe('imported: ab')
     const original = { via: 'mcp', actor_label: 'ann', token_id: null, client_name: null }
     const a = parseArchive(
       build({

@@ -105,7 +105,7 @@ describe('contentFrom', () => {
   })
 
   it('strips control characters from the title', () => {
-    expect(contentFrom('docs', { title: 'a‮b\nc' }, base).title).toBe('abc')
+    expect(contentFrom('docs', { title: 'a\u202Eb\nc' }, base).title).toBe('abc')
   })
 
   it('uses the item cleaners: code-point titles, normalised anchors, deduped tags (review C3)', () => {

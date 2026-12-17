@@ -126,7 +126,7 @@ describe('POST /p/:slug/device/code', () => {
   it('cuts client_name to 64 characters and strips control and bidi characters (X4)', async () => {
     const long = `spoor-cli/0.1.0 on ${'h'.repeat(200)}`
     await s.requestCode('acme', long)
-    await s.requestCode('acme', 'evil‮name\r\nInjected: line')
+    await s.requestCode('acme', 'evil\u202Ename\r\nInjected: line')
     await s.pub('/p/acme/device/code', {})
     const names = (await db().select({ n: deviceCodes.clientName }).from(deviceCodes)).map((r) => r.n).sort()
     expect(names).toContain(long.slice(0, 64))

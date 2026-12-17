@@ -34,7 +34,7 @@ function majorOf(bin: string): number | null {
 }
 
 function shimUsable(): string | null {
-  const r = spawnSync('docker', ['inspect', '-f', '{{.State.Running}}', SHIM_CONTAINER], { encoding: 'utf8' })
+  const r = spawnSync('docker', ['inspect', '-f', '{{.State.Running}}', SHIM_CONTAINER], { encoding: 'utf8' }) // NOSONAR typescript:S4036: test helper that must run the docker the user installed
   if (r.error) return 'docker is not installed'
   if (r.status !== 0 || r.stdout.trim() !== 'true') {
     return `container ${SHIM_CONTAINER} is not running (pnpm test:db:up)`

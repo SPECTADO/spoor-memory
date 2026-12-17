@@ -44,11 +44,11 @@ describe('user codes', () => {
 describe('client names', () => {
   it('strip control and bidi characters, cut to 64 code points, never empty', () => {
     expect(cleanClientName('spoor-cli/0.1.0 on laptop')).toBe('spoor-cli/0.1.0 on laptop')
-    expect(cleanClientName('a‮b\r\nc\u0000d')).toBe('abcd')
+    expect(cleanClientName('a\u202Eb\r\nc\u0000d')).toBe('abcd')
     expect([...cleanClientName('é'.repeat(100))]).toHaveLength(CLIENT_NAME_MAX)
     expect([...cleanClientName('😀'.repeat(100))]).toHaveLength(CLIENT_NAME_MAX)
     expect(cleanClientName('')).toBe('unknown client')
-    expect(cleanClientName('‮\n ')).toBe('unknown client')
+    expect(cleanClientName('\u202E\n ')).toBe('unknown client')
     expect(cleanClientName(undefined)).toBe('unknown client')
   })
 })

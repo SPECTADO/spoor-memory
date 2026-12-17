@@ -4,10 +4,12 @@
  * workers inherit `SPOOR_E2E_PORT` from it, so every process agrees on the same URL.
  */
 
+import { randomInt } from 'node:crypto'
+
 const DEFAULT_TEST_DATABASE_URL = 'postgres://spoor:spoor@localhost:55432/spoor_test'
 
 // a random high port per run; set SPOOR_E2E_PORT to pin it
-process.env.SPOOR_E2E_PORT ??= String(20_000 + Math.floor(Math.random() * 30_000))
+process.env.SPOOR_E2E_PORT ??= String(randomInt(20_000, 50_000))
 
 export const PORT = Number(process.env.SPOOR_E2E_PORT)
 export const BASE_URL = `http://127.0.0.1:${PORT}`
