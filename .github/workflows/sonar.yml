@@ -1,0 +1,72 @@
+# Unit and integration tests with coverage, then a SonarQube Cloud scan (CI-based analysis: Automatic Analysis cannot
+# import coverage). Project settings: sonar-project.properties. Design: docs/design/deployment.md section 6.3. Needs, once:
+#   - the repository secret SONAR_TOKEN (SonarQube Cloud, My Account, Security);
+#   - Automatic Analysis switched off (the project's Administration, Analysis Method): the scanner is refused while it is on.
+# Without the secret (a fork's pull request, or before the setup) the tests still run and the scan is skipped with a notice.
+name: sonar
+on:
+  push:
+    branches: [main]
+  pull_request: {}
+  workflow_dispatch: {}
+permissions: { contents: read }
+concurrency:
+  group: sonar-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions: { contents: read, pull-requests: read }
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.7-pg17
+        env: { POSTGRES_USER: spoor, POSTGRES_PASSWORD: spoor, POSTGRES_DB: spoor_test }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U spoor -d spoor_test" --health-interval 5s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0 } # blame and new-code detection need the full history
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version-file: .nvmrc, cache: pnpm }
+      - name: Install postgresql-client-17 (PGDG apt repo)
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends postgresql-client-17
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @spoor/shared build # the other packages import its dist/
+      - name: Tests with coverage
+        run: pnpm test:coverage
+        env:
+          DATABASE_URL: postgres://spoor:spoor@localhost:5432/spoor_test
+          SPOOR_JOBS: "off"
+          SPOOR_PG_BIN_DIR: /usr/lib/postgresql/17/bin
+      - name: Make the lcov paths repository-relative # vitest writes SF:src/..., SonarQube resolves from the root
+        run: |
+          for dir in packages/shared packages/server packages/cli packages/web; do
+            test -s "$dir/coverage/lcov.info" || { echo "::error::no coverage report in $dir"; exit 1; }
+            sed -i "s|^SF:|SF:$dir/|" "$dir/coverage/lcov.info"
+          done
+      - name: Is the scan set up?
+        id: sonar
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          if [ -n "$SONAR_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::SONAR_TOKEN is not available here: the SonarQube scan is skipped."
+          fi
+          # the new-code period is "since the previous version"
+          echo "version=$(jq -r .version package.json)" >> "$GITHUB_OUTPUT"
+      - name: SonarQube scan
+        if: steps.sonar.outputs.enabled == 'true'
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: -Dsonar.projectVersion=${{ steps.sonar.outputs.version }}

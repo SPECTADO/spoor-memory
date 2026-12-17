@@ -205,6 +205,8 @@ items in its own database `spoor_bench_test` (dropped at the end), indexes them 
 (`SPOOR_MODEL_DIR` required) and prints digest/search/tools-list token counts and latencies as JSON; the last results
 are in docs/design/search-and-digest.md "Measured 2026-10-19".
 
+`pnpm test:coverage` runs unit and integration with a coverage report (`coverage/lcov.info`), as `sonar.yml` does.
+
 `pnpm test` runs all three and **fails fast** with a clear message when the test database is unreachable.
 
 The test database is `DATABASE_URL` when set (CI), otherwise `postgres://spoor:spoor@localhost:55432/spoor_test`:

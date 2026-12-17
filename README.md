@@ -4,6 +4,7 @@
 [![Security Rating](https://sonarcloud.io/api/project_badges/measure?project=SPECTADO_spoor-memory&metric=security_rating)](https://sonarcloud.io/summary/overall?id=SPECTADO_spoor-memory&branch=main)
 [![Reliability Rating](https://sonarcloud.io/api/project_badges/measure?project=SPECTADO_spoor-memory&metric=reliability_rating)](https://sonarcloud.io/summary/overall?id=SPECTADO_spoor-memory&branch=main)
 [![Maintainability Rating](https://sonarcloud.io/api/project_badges/measure?project=SPECTADO_spoor-memory&metric=sqale_rating)](https://sonarcloud.io/summary/overall?id=SPECTADO_spoor-memory&branch=main)
+[![Coverage](https://sonarcloud.io/api/project_badges/measure?project=SPECTADO_spoor-memory&metric=coverage)](https://sonarcloud.io/summary/overall?id=SPECTADO_spoor-memory&branch=main)
 
 **Self-hosted shared memory for AI coding agents and the team that works with them.**
 

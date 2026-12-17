@@ -284,7 +284,7 @@ spoor-memory/
     web/       React SPA (src/{api,ui,components,pages,lib}; conventions in packages/web/README.md; the map in pages/graph/ with its layout in lib/graphLayout.ts; the 0.11 session timeline in pages/LiveSessionPage.tsx, the hand-written SVG swimlane ui/Timeline.tsx with its geometry in ui/timelineLayout.ts, and the events-to-lanes and statistics logic in lib/liveTimeline.ts), builds to dist/ served by the server
     cli/       npm package `spoor-memory`, bin `spoor`: src/{bin,cli,commands,ctx,config,http,state,mirror,writeback,settings-files,git}.ts, cmd/{setup,info,mirror,draft,session}.ts; published as one esbuild bundle dist/bin.js with `shared` compiled in (scripts/build.mjs, ADR 0013; layout in packages/cli/README.md)
   docs/        operations.md, user-guide.md, agent-guide.md; research/, design/ (incl. deviations.md, dod-status.md, harness-verification.md), adr/
-  Dockerfile  docker-compose.yml  deploy/{Caddyfile,initdb/}  .env.example  .github/workflows/{ci.yml (lint, unit, integration, e2e-server, e2e-web, image build), release.yml (v* tags: version check, CI, npm publish with provenance, GHCR image; ADR 0013)}
+  Dockerfile  docker-compose.yml  deploy/{Caddyfile,initdb/}  .env.example  .github/workflows/{ci.yml (lint, unit, integration, e2e-server, e2e-web, image build), release.yml (v* tags: version check, CI, npm publish with provenance, GHCR image; ADR 0013), sonar.yml (tests with coverage, SonarQube Cloud scan)}
   BRIEF.md  ARCHITECTURE.md  GLOSSARY.md  README.md  CHANGELOG.md  LICENSE
 ```
 Dependencies point one way: `web`, `server` and `cli` depend on `shared`; `server` never imports `web` or `cli`; the CLI talks to the server only over HTTP.

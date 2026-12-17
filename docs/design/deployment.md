@@ -576,6 +576,18 @@ npm goes before the image so an image whose install doc pins `spoor-memory@X` is
 After the first push set the GHCR package visibility to public once, by hand (default is private). Secrets and the maintainer's
 steps: [docs/operations.md](../operations.md) §10.
 
+### 6.3 `.github/workflows/sonar.yml` (push to `main`, pull requests)
+
+Unit and integration tests with coverage (`pnpm test:coverage`, one lcov report per package, its own pgvector service), then a
+SonarQube Cloud scan with the settings of `sonar-project.properties`. It is CI-based because Automatic Analysis cannot import
+coverage. It repeats the tests of `ci.yml` under coverage, and neither `ci.yml` nor a release waits for it. Set up once:
+
+1. SonarQube Cloud, the project's Administration, Analysis Method: switch Automatic Analysis off (the scanner is refused while it is on).
+2. The repository secret `SONAR_TOKEN` (SonarQube Cloud, My Account, Security). Without it, as in a pull request from a fork, the
+   tests run and the scan is skipped.
+
+How findings are handled: ADR-0086.
+
 ## 7. Operations
 
 - **Logs**: `docker compose logs -f app`. Request lines carry a request id that also appears in `internal` error responses.
@@ -633,6 +645,8 @@ Test a restore at least once before relying on it; the compose file makes it a f
 | docker/metadata-action | v6.2.0 `dc802804…02e` | 2026-07-02 | |
 | docker/build-push-action | v7.4.0 `c3c9e263…91b0dc` | 2026-09-15 | |
 | actions/upload-artifact | v7.0.2 `cf430e03…6cd9` | 2026-10-07 | ci.yml `e2e-web`, report on failure |
+| SonarSource/sonarqube-scan-action | v8.5.1 `70bad232…98c16` | 2026-11-23 | sonar.yml |
+| @vitest/coverage-v8 (npm, devDependency of every package) | 4.1.12 | 2026-10-15 | always the version of `vitest` |
 | esbuild (npm, devDependency of packages/cli) | 0.28.2 | 2026-08-08 | already in the lockfile via `tsx`; bundles the CLI (ADR 0013) |
 
 The npm publish uses the `npm` that ships with Node 26 (`.nvmrc`) on the runner (no action); no other npm package is added by this document.
