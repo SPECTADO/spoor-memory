@@ -4,6 +4,7 @@
  * stored, they are turned into one first. `message` is `<kind>: <text>`, at most 300 characters, with keys,
  * hosts and opaque tokens redacted, and is shown in full to instance admins only.
  */
+import { trimEndChar } from '@spoor/shared'
 
 export const PROVIDER_ERROR_KINDS = [
   'unreachable',
@@ -122,7 +123,7 @@ function urlForms(baseUrl: string): (string | RegExp)[] {
   } catch {
     return [baseUrl]
   }
-  const base = u.toString().replace(/\/+$/, '')
+  const base = trimEndChar(u.toString(), '/')
   const plain = [base, `${u.protocol}//${u.host}`].filter((f, i, all) => f && all.indexOf(f) === i)
   const hosts = [u.host, u.hostname].filter((f, i, all) => f && all.indexOf(f) === i)
   return [

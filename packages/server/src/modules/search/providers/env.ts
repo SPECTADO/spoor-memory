@@ -15,6 +15,7 @@ import {
   embeddingTag,
   ollamaModelFamily,
   type ProviderConfig,
+  trimEndChar,
   UNKNOWN_MODEL_PROFILE,
 } from '@spoor/shared'
 import type { Config } from '../../../config.js'
@@ -128,7 +129,7 @@ export function embeddingEnv(config: EmbeddingEnvConfig, raw: RawEnv = process.e
       id: 'ollama',
       kind: 'ollama',
       config: {
-        base_url: config.SPOOR_OLLAMA_URL.replace(/\/+$/, ''),
+        base_url: trimEndChar(config.SPOOR_OLLAMA_URL, '/'),
         ...(autoPull !== undefined ? { auto_pull: autoPull } : {}),
       },
       secret: () => null,

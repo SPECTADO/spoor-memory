@@ -43,6 +43,24 @@ describe('splitBlocks', () => {
     const blocks = splitBlocks('# A\n## B\nx\n# C\ny')
     expect(blocks.at(-1)?.path).toEqual(['C'])
   })
+  it('reads ATX headings: closing hashes, levels 1 to 6, up to 3 spaces of indent', () => {
+    const body = '# A ##\n####### no\n    # code\n## B #c\n### \n#  #\n# C\u2028x\n#\tD\t#\t'
+    expect(splitBlocks(body).map((b) => [b.kind, b.path])).toEqual([
+      ['heading', []],
+      ['text', ['A']],
+      ['heading', ['A']],
+      ['heading', ['A', 'B #c']],
+      ['heading', []],
+      ['text', ['#']],
+      ['heading', []],
+    ])
+  })
+  it('reads a heading with long blank runs in linear time', () => {
+    const t = performance.now()
+    const blocks = splitBlocks(`# a${' '.repeat(100_000)}b${' \t'.repeat(50_000)}#${' '.repeat(100_000)}\nx`)
+    expect(blocks.at(-1)?.path).toEqual([`a${' '.repeat(100_000)}b`])
+    expect(performance.now() - t).toBeLessThan(1000)
+  })
 })
 
 describe('chunkItem', () => {

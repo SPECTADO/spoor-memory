@@ -25,6 +25,7 @@ import {
   isBackupId,
   restoredCopyName,
   restoredCopySlug,
+  trimEndChar,
 } from '@spoor/shared'
 import { inArray, sql } from 'drizzle-orm'
 import { projects } from '../../db/schema.js'
@@ -631,7 +632,7 @@ export async function uniqueCopySlug(db: DbOrTx, base: string): Promise<string> 
   const candidates = [base]
   for (let n = 2; n <= 50; n++) {
     const suffix = `-${n}`
-    candidates.push(`${base.slice(0, 40 - suffix.length).replace(/-+$/, '')}${suffix}`)
+    candidates.push(`${trimEndChar(base.slice(0, 40 - suffix.length), '-')}${suffix}`)
   }
   const taken = new Set(
     (await db.select({ slug: projects.slug }).from(projects).where(inArray(projects.slug, candidates))).map(

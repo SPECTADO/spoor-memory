@@ -17,6 +17,7 @@ import {
   skillDescriptionSchema,
   skillNameSchema,
   TAG_RE,
+  trimEndChar,
   validateAnchor,
 } from '@spoor/shared'
 import type {
@@ -137,7 +138,7 @@ export function skillDescriptionProblem(description: string): string | null {
 
 /** The name a new skill's form proposes for a title: its slug, cut to the name limit. */
 export const skillNameFromTitle = (title: string): string =>
-  title.trim() === '' ? '' : itemSlug(title.trim()).slice(0, SKILL_LIMITS.name).replace(/-+$/, '')
+  title.trim() === '' ? '' : trimEndChar(itemSlug(title.trim()).slice(0, SKILL_LIMITS.name), '-')
 
 /** The skill keys among the extras; the rest are shown as "Extra metadata". */
 export const isSkillKey = (key: string): boolean => (SKILL_META_KEYS as readonly string[]).includes(key)

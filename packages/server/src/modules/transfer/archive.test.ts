@@ -454,6 +454,21 @@ describe('parseArchive (folder of Markdown files)', () => {
     expect(by['docs/runbook.md']?.content.title).toBe('Runbook')
   })
 
+  it('takes a title from the first H1: closing hashes and whitespace go, also on long runs', () => {
+    const t = performance.now()
+    const a = parseArchive(
+      zip({
+        'docs/a.md': '# Runbook ##\n',
+        'docs/b.md': '#\u00a0Ops\u00a0#\n',
+        'docs/c.md': '# a\u2028b\n',
+        'docs/d.md': `#${' '.repeat(50_000)}Long${' \t'.repeat(25_000)}#${' '.repeat(50_000)}\n`,
+      }),
+    )
+    expect(performance.now() - t).toBeLessThan(1000)
+    if (a.kind !== 'files') throw new Error('expected files')
+    expect(a.files.map((f) => f.content.title)).toEqual(['Runbook', 'Ops', 'C', 'Long'])
+  })
+
   it('rejects a memory without a type, an empty archive, and revisions without a manifest', () => {
     expect(issue(() => parseArchive(zip({ 'memories/a.md': '---\ntitle: A\n---\nx' })))).toMatch(
       /^invalid_archive/,

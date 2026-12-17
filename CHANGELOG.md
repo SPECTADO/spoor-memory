@@ -4,6 +4,19 @@ All notable changes. Format after Keep a Changelog; versions follow semver.
 
 ## [Unreleased]
 
+### Security
+
+- `deploy/install.sh` accepts only https, also after a redirect (curl), and refuses redirects (GNU wget).
+- Raw bidirectional control characters in the sources are written as `\u` escapes.
+
+### Changed
+
+- Regular expressions with super-linear run time (headings, code spans, frontmatter, credential masking, `psql` errors)
+  are linear scans with the same results: a crafted long line can no longer block a request or a hook.
+- Sorted lists in archives, hashes and committed files use an explicit code-unit order, the same order as before.
+- `deploy/latest-release.mjs` always writes `deploy/latest-release.json`; its unused `--out` option is gone.
+- The README shows the SonarQube Cloud ratings.
+
 ## [0.12.0] - 2026-12-11
 
 Write-path guards and a recall eval: a secret guard on writes, a same-text refusal of MCP creates that holds under

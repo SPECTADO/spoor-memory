@@ -25,6 +25,25 @@ describe('extractWikilinks', () => {
     }
     expect(stripCode('a\n```\nb\n```\nc')).toBe('a\n\n\n\nc')
   })
+
+  it('strips inline code spans by run length', () => {
+    expect(stripCode('a `x` b ``y`z`` c')).toBe('a  b  c')
+    expect(stripCode('a ``x` b')).toBe('a ` b')
+    expect(stripCode('a\n`x\ny` b')).toBe('a\n b')
+    // an opening run without a closer is retried from its next backtick
+    expect(stripCode('a ```x`` b')).toBe('a ` b')
+    expect(stripCode('a ``x``` b`` c')).toBe('a  c')
+  })
+
+  it('strips inline code in linear time', () => {
+    const long = `a${'`'.repeat(100_000)}${'b'.repeat(100_000)}`
+    const mixed = `a${Array.from({ length: 400 }, (_, i) => `${'`'.repeat(i + 1)}b`).join('')}`
+    const t = performance.now()
+    expect(stripCode(long)).toBe(long)
+    expect(stripCode(mixed)).toBe(mixed)
+    expect(stripCode('`x`'.repeat(50_000))).toBe('')
+    expect(performance.now() - t).toBeLessThan(500)
+  })
 })
 
 describe('resolution order', () => {

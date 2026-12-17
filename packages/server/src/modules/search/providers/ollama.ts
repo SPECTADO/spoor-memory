@@ -5,6 +5,7 @@
  * here, as the local provider does for e5. An optional bearer key covers an Ollama behind an authenticating proxy
  * or ollama.com; it is kept in a `#private` field and never serialised.
  */
+import { trimEndChar } from '@spoor/shared'
 import type { EmbeddingProvider, EmbedOptions } from '../../../ports.js'
 import { classifyNetwork } from './errors.js'
 import { assertOutboundUrl, embeddingResponseCap, type LookupFn } from './http.js'
@@ -114,7 +115,7 @@ export class OllamaProvider implements EmbeddingProvider {
     this.dims = row.dims
     this.maxInputTokens = row.maxInputTokens
     this.tag = providerTag(this.name, this.model, this.variant, this.dims)
-    this.#baseUrl = input.provider.baseUrl.replace(/\/+$/, '')
+    this.#baseUrl = trimEndChar(input.provider.baseUrl, '/')
     this.#queryPrefix = row.queryPrefix
     this.#passagePrefix = row.passagePrefix
     this.#sendDimensions = sendsDimensions(row)

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { trimEndChar } from '@spoor/shared'
 
 export type ConfigSource = 'flag' | 'env' | 'settings.local.json' | 'spoor.config.json'
 
@@ -100,7 +101,7 @@ function str(v: unknown): string | undefined {
 }
 
 export function normalizeServer(raw: string): string {
-  const s = raw.trim().replace(/\/+$/, '')
+  const s = trimEndChar(raw.trim(), '/')
   if (!/^https?:\/\//.test(s))
     throw new ConfigError(`SPOOR_URL must start with http:// or https:// (got "${raw}")`)
   return s

@@ -9,7 +9,7 @@
  */
 
 import { basename } from 'node:path'
-import { compareStrings } from '@spoor/shared'
+import { compareStrings, trimEndChar } from '@spoor/shared'
 import {
   Backpressure,
   DEFER_EDGES,
@@ -406,7 +406,7 @@ export async function cmdAdrImport(
   ctx: Ctx,
   o: { dir?: string; dryRun?: boolean; json?: boolean; all?: boolean },
 ): Promise<number> {
-  if (o.dir) ctx.repo.adr_dir = o.dir.replace(/^\.\//, '').replace(/\/+$/, '')
+  if (o.dir) ctx.repo.adr_dir = trimEndChar(o.dir.replace(/^\.\//, ''), '/')
   const { files, skipped } = adrFiles(ctx)
   const reserveAbove = highestAdrNumber(ctx, files)
   for (const s of skipped) ctx.rt.out(`skipped ${s}\n`)

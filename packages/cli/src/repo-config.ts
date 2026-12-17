@@ -4,6 +4,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { trimEndChar } from '@spoor/shared'
 import { z } from 'zod'
 
 export const DEFAULT_DRAFT_COMMAND = [
@@ -115,6 +116,6 @@ export function loadRepoConfig(root: string): LoadedRepoConfig {
     }
   }
   const config = r.data
-  config.adr_dir = config.adr_dir.replace(/^\.\//, '').replace(/\/+$/, '')
+  config.adr_dir = trimEndChar(config.adr_dir.replace(/^\.\//, ''), '/')
   return { config }
 }

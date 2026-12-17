@@ -939,7 +939,10 @@ describe('updater: the image of a run that is not applied does not stay', () => 
     s.engine.registry.set(`${REPO}:0.9.0`, release('0.8.5'))
     await s.call('POST', '/v1/pull', { version: '0.9.0', update_id: ID_A })
     await until(() => s.phase() === 'failed', 'failed')
+    expect(s.store.read()?.error_code).toBe('image_mismatch')
     await until(() => !s.engine.tags.has(`${REPO}:0.9.0`), 'untagged')
+    // the running image and its tag stay
+    expect(s.engine.tags.get(`${REPO}:latest`)).toBe(s.oldImage.Id)
   })
 
   it('after a rollback, once the worker is gone: untagged; after a success it stays', async () => {

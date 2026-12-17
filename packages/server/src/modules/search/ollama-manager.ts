@@ -22,6 +22,7 @@
  *
  * Non-Ollama providers are never probed: a test call can cost money.
  */
+import { trimEndChar } from '@spoor/shared'
 import { sql } from 'drizzle-orm'
 import type { Logger } from 'pino'
 import { systemActor, webActor, writeAudit } from '../../lib/audit.js'
@@ -225,7 +226,7 @@ export class OllamaManager {
       const secret = this.#secretOf(p)
       out.push({
         provider: p,
-        baseUrl: p.config.base_url.replace(/\/+$/, ''),
+        baseUrl: trimEndChar(p.config.base_url, '/'),
         secret,
         // default on, off when a bearer key is set (section 8.2); env and the stored config win
         autoPull: p.config.auto_pull ?? p.secretSource === null,

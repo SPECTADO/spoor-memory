@@ -16,6 +16,7 @@ import {
   type JudgeKind,
   type JudgeVerdict,
   judgeVerdictSchema,
+  trimEndChar,
 } from '@spoor/shared'
 import { ProviderError, type SanitizeContext } from '../search/providers/errors.js'
 import { assertOutboundUrl, buildPath, type LookupFn } from '../search/providers/http.js'
@@ -90,7 +91,7 @@ abstract class BaseClient implements JudgeClient {
 
   protected constructor(input: JudgeClientInput, base: string, defaultTimeoutMs: number) {
     this.model = input.model
-    this.base = base.replace(/\/+$/, '')
+    this.base = trimEndChar(base, '/')
     const s = input.secret?.trim()
     this.#secret = s ? s : null
     this.#fetch = input.fetch ?? ((url, init) => fetch(url, init))
@@ -151,8 +152,13 @@ export function parseVerdict(text: unknown): JudgeVerdict {
 /** Some servers wrap JSON in a markdown fence even in JSON mode. */
 function stripFence(text: string): string {
   const t = text.trim()
-  const m = /^```(?:json)?\s*([\s\S]*?)\s*```$/.exec(t)
-  return m ? (m[1] as string) : t
+  // as `/^```(?:json)?\s*([\s\S]*?)\s*```$/`, without its quadratic backtracking on long whitespace runs
+  if (t.length < 6 || !t.startsWith('```') || !t.endsWith('```')) return t
+  let start = t.startsWith('```json') && t.length >= 10 ? 7 : 3
+  let end = t.length - 3
+  while (start < end && /\s/.test(t[start] as string)) start++
+  while (end > start && /\s/.test(t[end - 1] as string)) end--
+  return t.slice(start, end)
 }
 
 function requireUrl(input: JudgeClientInput, who: string): string {

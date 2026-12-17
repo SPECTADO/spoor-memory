@@ -125,10 +125,11 @@ function classEnd(p: string, start: number): number {
 function parseSegment(text: string): Segment {
   if (text === '**') return { k: 'globstar' }
   const toks: Tok[] = []
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i] as string
+  let i = 0
+  while (i < text.length) {
+    const c = text[i++] as string
     if (c === '\\') {
-      if (i + 1 < text.length) toks.push({ k: 'lit', c: text[++i] as string })
+      if (i < text.length) toks.push({ k: 'lit', c: text[i++] as string })
       else toks.push({ k: 'lit', c })
     } else if (c === '*') {
       // `**` inside a segment (`a**b`) behaves like one `*`; consecutive stars collapse
@@ -136,12 +137,12 @@ function parseSegment(text: string): Segment {
     } else if (c === '?') {
       toks.push({ k: 'any1' })
     } else if (c === '[') {
-      const end = classEnd(text, i)
+      const end = classEnd(text, i - 1)
       if (end < 0) {
         toks.push({ k: 'lit', c })
         continue
       }
-      let body = text.slice(i + 1, end)
+      let body = text.slice(i, end)
       let neg = false
       if (body.startsWith('!') || body.startsWith('^')) {
         neg = true
@@ -166,7 +167,7 @@ function parseSegment(text: string): Segment {
         }
       }
       toks.push({ k: 'cls', neg, items })
-      i = end
+      i = end + 1
     } else {
       toks.push({ k: 'lit', c })
     }
@@ -177,21 +178,23 @@ function parseSegment(text: string): Segment {
 /** Count `*` and `**` tokens of an anchor (outside classes and escapes); `**` counts once. */
 function countStars(pattern: string): number {
   let n = 0
-  for (let i = 0; i < pattern.length; i++) {
+  let i = 0
+  while (i < pattern.length) {
     const c = pattern[i]
     if (c === '\\') {
-      i++
+      i += 2
       continue
     }
     if (c === '[') {
       const end = classEnd(pattern, i)
-      if (end > 0) i = end
+      i = (end > 0 ? end : i) + 1
       continue
     }
     if (c === '*') {
       n++
       while (pattern[i + 1] === '*') i++
     }
+    i++
   }
   return n
 }

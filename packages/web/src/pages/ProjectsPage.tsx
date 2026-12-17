@@ -6,7 +6,7 @@
  * instance admins.
  */
 
-import { descriptionSchema, nameSchema, projectSlugSchema, slugify } from '@spoor/shared'
+import { descriptionSchema, nameSchema, projectSlugSchema, slugify, trimEndChar } from '@spoor/shared'
 import { Globe, Plus, Radio } from 'lucide-react'
 import { type FormEvent, useState } from 'react'
 import { Link, useNavigate } from 'react-router'
@@ -206,7 +206,7 @@ function ProjectCard({ project: p }: { project: ProjectListItem }) {
 
 /** Project slug from a name: the item slugifier, cut to the 40 characters a project slug allows. */
 export function suggestProjectSlug(name: string): string {
-  return slugify(name).slice(0, 40).replace(/-+$/, '')
+  return trimEndChar(slugify(name).slice(0, 40), '-')
 }
 
 function CreateProjectDialog({ open, onClose }: { open: boolean; onClose: () => void }) {

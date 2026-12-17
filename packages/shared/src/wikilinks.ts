@@ -28,8 +28,61 @@ export function stripCode(body: string): string {
     }
     out.push(line)
   }
-  // inline code: a run of N backticks up to the next run of exactly N backticks
-  return out.join('\n').replace(/(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, '')
+  return stripCodeSpans(out.join('\n'))
+}
+
+/**
+ * Inline code: a run of N backticks up to the next run of exactly N backticks. Same result as
+ * `s.replace(/(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, '')`, whose retries made it quadratic: an opening run without a
+ * closer is retried from each of its later backticks (so ```` ```x`` ```` keeps one backtick and strips `` ``x`` ``).
+ */
+function stripCodeSpans(s: string): string {
+  // starts of the maximal backtick runs, by run length, ascending
+  const runs = new Map<number, number[]>()
+  let i = 0
+  while (i < s.length) {
+    if (s[i] !== '`') {
+      i++
+      continue
+    }
+    const start = i
+    while (s[i] === '`') i++
+    const list = runs.get(i - start)
+    if (list) list.push(start)
+    else runs.set(i - start, [start])
+  }
+  // the first run of exactly `n` backticks after `min`; `min` only grows, so each list is walked once
+  const seen = new Map<number, number>()
+  const closer = (n: number, min: number): number | undefined => {
+    const list = runs.get(n)
+    if (!list) return undefined
+    let k = seen.get(n) ?? 0
+    while (k < list.length && (list[k] as number) <= min) k++
+    seen.set(n, k)
+    return list[k]
+  }
+  let out = ''
+  let kept = 0
+  let p = 0
+  while (p < s.length) {
+    if (s[p] !== '`') {
+      p++
+      continue
+    }
+    let end = p
+    while (s[end] === '`') end++
+    // try the opening run from each of its backticks: `p` to `end` is N backticks
+    for (; p < end; p++) {
+      const close = closer(end - p, end)
+      if (close !== undefined) {
+        out += s.slice(kept, p)
+        kept = close + end - p
+        break
+      }
+    }
+    p = Math.max(p, kept)
+  }
+  return out + s.slice(kept)
 }
 
 export interface Wikilink {

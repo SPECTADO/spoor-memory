@@ -634,12 +634,14 @@ export interface ImportFile {
   content: string
 }
 
+const IMPORT_BATCH_LIMITS: Readonly<{ maxFiles: number; maxBytes: number }> = {
+  maxFiles: IMPORT_BATCH_FILES,
+  maxBytes: IMPORT_BATCH_BYTES,
+}
+
 export function importBatches(
   files: ImportFile[],
-  limits: { maxFiles: number; maxBytes: number } = {
-    maxFiles: IMPORT_BATCH_FILES,
-    maxBytes: IMPORT_BATCH_BYTES,
-  },
+  limits: { maxFiles: number; maxBytes: number } = IMPORT_BATCH_LIMITS,
 ): ImportFile[][] {
   const batches: ImportFile[][] = []
   let cur: ImportFile[] = []

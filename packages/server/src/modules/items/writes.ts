@@ -236,6 +236,9 @@ export interface Allocation {
   settings: unknown
 }
 
+type AdrRequest = { number?: number | null; onTaken: 'error' | 'renumber'; reserveAbove?: number | null }
+const NO_ADR_REQUEST: Readonly<AdrRequest> = { onTaken: 'error' }
+
 /**
  * Take the next item number (and ADR number) under the project row lock. ADR numbers: an explicit free
  * number is used as is (the counter then becomes `greatest(next, n + 1)`); a held one is 409
@@ -246,9 +249,7 @@ export async function allocate(
   tx: Tx,
   project: ProjectRef,
   space: Space,
-  adr: { number?: number | null; onTaken: 'error' | 'renumber'; reserveAbove?: number | null } = {
-    onTaken: 'error',
-  },
+  adr: AdrRequest = NO_ADR_REQUEST,
   view?: View,
 ): Promise<Allocation> {
   const [row] = await tx

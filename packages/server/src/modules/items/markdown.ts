@@ -64,10 +64,41 @@ export function canonicalFrontmatter(i: CanonicalInput): Record<string, unknown>
 /** First `# H1` outside code, or null. */
 export function firstH1(body: string): string | null {
   for (const line of stripCode(body).split('\n')) {
-    const m = /^ {0,3}#[ \t]+(.+?)[ \t]*#*[ \t]*$/.exec(line)
-    if (m) return (m[1] as string).trim()
+    const title = h1Title(line)
+    if (title !== null) return title
   }
   return null
+}
+
+const isBlank = (c: string | undefined) => c === ' ' || c === '\t'
+const LINE_END = /[\r\u2028\u2029]/
+
+/**
+ * The trimmed title of an H1 line, or null. Same result as `/^ {0,3}#[ \t]+(.+?)[ \t]*#*[ \t]*$/` (title `.trim()`ed),
+ * whose blank runs on both sides of the title made it quadratic on long blank runs.
+ */
+function h1Title(line: string): string | null {
+  let hash = 0
+  while (hash < 3 && line[hash] === ' ') hash++
+  if (line[hash] !== '#' || !isBlank(line[hash + 1])) return null
+  let start = hash + 1
+  while (isBlank(line[start])) start++
+  // only blanks after the `#`: the title is one of them
+  if (start === line.length) return start - hash > 2 ? '' : null
+  // the closing sequence: trailing blanks, then `#`s, then blanks
+  let end = line.length
+  while (end > start && isBlank(line[end - 1])) end--
+  while (end > start && line[end - 1] === '#') end--
+  while (end > start && isBlank(line[end - 1])) end--
+  const title = line.slice(start, Math.max(end, start + 1))
+  return LINE_END.test(title) ? null : title.trim()
+}
+
+/** `s` without its trailing `*` and `_` (a linear `s.replace(/[*_]+$/, '')`). */
+function trimEmphasisEnd(s: string): string {
+  let end = s.length
+  while (end > 0 && (s[end - 1] === '*' || s[end - 1] === '_')) end--
+  return s.slice(0, end)
 }
 
 /** Decision titles drop an `ADR-0007:` or `7.` prefix of the H1. */
@@ -142,7 +173,7 @@ export function bodyField(body: string, key: string): string | null {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] as string
     const inline = inlineRe.exec(line)
-    if (inline) return (inline[1] as string).replace(/[*_]+$/, '').trim()
+    if (inline) return trimEmphasisEnd(inline[1] as string).trim()
     if (headingRe.test(line)) {
       for (let j = i + 1; j < lines.length; j++) {
         const next = (lines[j] as string).trim()

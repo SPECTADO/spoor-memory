@@ -20,13 +20,13 @@ export async function ensureHnswIndex(deps: ServerDeps, tag: string, dims: numbe
     SELECT ix.indisvalid AS valid FROM pg_class c JOIN pg_index ix ON ix.indexrelid = c.oid
     WHERE c.relname = ${name} AND c.relkind = 'i'`)
   const existing = state.rows[0]
-  if (existing?.valid) return name
-  if (existing && !existing.valid)
-    await deps.db.execute(sql.raw(`DROP INDEX CONCURRENTLY IF EXISTS "${name}"`))
-  // CONCURRENTLY cannot run inside a transaction: a single autocommit statement on the pool
-  await deps.db.execute(
-    sql`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${sql.raw(`"${name}"`)} ON chunks USING hnsw ((embedding::${vectorType(dims)}) vector_cosine_ops) WITH (m = 16, ef_construction = 64) WHERE model = ${tagLiteral(tag)}`,
-  )
+  if (!existing?.valid) {
+    if (existing) await deps.db.execute(sql.raw(`DROP INDEX CONCURRENTLY IF EXISTS "${name}"`))
+    // CONCURRENTLY cannot run inside a transaction: a single autocommit statement on the pool
+    await deps.db.execute(
+      sql`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${sql.raw(`"${name}"`)} ON chunks USING hnsw ((embedding::${vectorType(dims)}) vector_cosine_ops) WITH (m = 16, ef_construction = 64) WHERE model = ${tagLiteral(tag)}`,
+    )
+  }
   return name
 }
 

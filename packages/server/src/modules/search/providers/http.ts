@@ -5,6 +5,7 @@
  */
 import { lookup as dnsLookup } from 'node:dns/promises'
 import { BlockList, isIP } from 'node:net'
+import { trimEndChar } from '@spoor/shared'
 import { classifyNetwork, ProviderError } from './errors.js'
 
 // ---- response caps --------------------------------------------------------------------------------
@@ -185,7 +186,7 @@ export async function assertOutboundUrl(raw: string, opts: OutboundUrlOptions = 
  * pathname, so a name can never send the key to another endpoint of the same host.
  */
 export function buildPath(prefix: string, segments: readonly string[]): string {
-  const base = prefix.replace(/\/+$/, '')
+  const base = trimEndChar(prefix, '/')
   let baseUrl: URL
   try {
     baseUrl = new URL(base)
@@ -194,7 +195,7 @@ export function buildPath(prefix: string, segments: readonly string[]): string {
   }
   if (segments.some((s) => s.length === 0)) throw new OutboundUrlError('invalid_url', 'empty path segment')
   const tail = segments.join('/')
-  const expected = `${baseUrl.pathname.replace(/\/+$/, '')}/${tail}`
+  const expected = `${trimEndChar(baseUrl.pathname, '/')}/${tail}`
   const full = `${base}/${tail}`
   let url: URL
   try {
