@@ -4,23 +4,38 @@ All notable changes. Format after Keep a Changelog; versions follow semver.
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-17
+
+A patch release: good backups are no longer dropped or reported as damaged, and the security and reliability findings of
+the SonarQube Cloud analysis are fixed. No migration and no setting change.
+
+### Upgrade notes
+
+- **Upgrade when you use backups.** Versions since 0.8 can drop a good backup or fail its verification at random. After the
+  upgrade, run Verify again on a backup that was reported as damaged before you delete it.
+- **CLI.** Install the matching CLI (`npm i -g spoor-memory@0.12.1`).
+
 ### Security
 
-- `deploy/install.sh` accepts only https, also after a redirect (curl), and refuses redirects (GNU wget).
-- Raw bidirectional control characters in the sources are written as `\u` escapes.
-
-### Changed
-
-- Regular expressions with super-linear run time (headings, code spans, frontmatter, credential masking, `psql` errors)
-  are linear scans with the same results: a crafted long line can no longer block a request or a hook.
-- Sorted lists in archives, hashes and committed files use an explicit code-unit order, the same order as before.
-- `deploy/latest-release.mjs` always writes `deploy/latest-release.json`; its unused `--out` option is gone.
-- The README shows the SonarQube Cloud ratings.
+- **Slow regular expressions.** Patterns whose run time grew much faster than their input (headings, code spans,
+  frontmatter, code fences of judge answers, credential masking, `psql` errors, trailing slashes) are linear scans with
+  the same results. A crafted long line could keep the server or a hook busy for seconds.
+- **`deploy/install.sh`** downloads only over https, also after a redirect (curl), and refuses redirects (GNU wget).
+- **Hidden characters.** Raw bidirectional control characters in the sources are written as `\u` escapes, so a review shows
+  what the code really contains.
+- **Build and release scripts.** The image build installs pnpm without lifecycle scripts; `deploy/latest-release.mjs` always
+  writes `deploy/latest-release.json` and no longer takes a path (the unused `--out` option is gone).
+- **Test tooling.** The e2e server no longer logs the database name from `DATABASE_URL`.
 
 ### Fixed
 
-- A good backup is no longer dropped or reported as damaged now and then (and a restore no longer refused) because
-  `pg_restore` finished before its input pipe was closed.
+- **Backups.** A good backup is no longer dropped or reported as damaged now and then, and a restore no longer refused,
+  because `pg_restore` finished before its input pipe was closed. Verification now also checks that the whole dump was read.
+
+### Changed
+
+- Sorted lists in archives, hashes and committed files use an explicit code-unit order, the same order as before.
+- The README shows the SonarQube Cloud ratings.
 
 ## [0.12.0] - 2026-12-11
 

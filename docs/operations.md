@@ -346,7 +346,9 @@ With `SPOOR_AUTO_INIT=0`, in CI, and with a CLI before 0.11.1 it asks for `spoor
 - *Migrations 0023 and 0024* run at startup. 0023 builds the index `items_same_text_idx` (one pass over `items`),
   0024 replaces the function of the edge scope trigger. Both are one-way: rolling back to 0.11
   means restoring the backup taken before the upgrade.
-- *CLI.* Install `spoor-memory@0.12.0`; the session start refreshes the committed hook files itself (0.11.1).
+- *CLI.* Install the `spoor-memory` version of the server; the session start refreshes the committed hook files itself (0.11.1).
+- *0.12.1* has no migration. It fixes backups that were dropped or reported as damaged although they were good (since 0.8):
+  run Verify again on such a backup before you delete it.
 
 **Upgrading to 0.11 (linked projects, proposals, link suggestions, the AI judge; ADR-0077 (0.11 scope)).** Back up first, as
 always (the one-click update makes a `pre-update` backup itself). Nothing else is required, but check one thing before you start.
