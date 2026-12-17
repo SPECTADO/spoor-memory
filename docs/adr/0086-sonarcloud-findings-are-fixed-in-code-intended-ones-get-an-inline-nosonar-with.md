@@ -2,7 +2,7 @@
 spoor_id: c6e685b0-5525-4044-a21a-92773bfeaf77
 adr: 86
 title: SonarCloud findings are fixed in code; intended ones get an inline NOSONAR with rule and reason, never a project-wide exclusion
-status: proposed
+status: accepted
 date: 2026-12-17
 deciders: [ladislav.soukup@gmail.com]
 drafted_from: [m165]
