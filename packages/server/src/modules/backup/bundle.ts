@@ -16,7 +16,7 @@
  */
 import { createHash } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { access, mkdir, rename, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pipeline, Transform, Writable } from 'node:stream'
 import {
@@ -170,7 +170,14 @@ export async function readDumpThroughPgRestore(
     },
   })
   const input = pipeline(createReadStream(path), tee, () => {})
-  await tools.run('pg_restore', ['-f', '-'], { stdin: input, stdout: nullSink(), signal })
+  await tools.run('pg_restore', ['-f', '-'], {
+    stdin: input,
+    stdinMayCloseEarly: true,
+    stdout: nullSink(),
+    signal,
+  })
+  // pg_restore was done before the end of the file: the hash would cover only a part of it
+  if (size !== (await stat(path)).size) throw new BackupWriteError('pg_restore did not read the whole dump')
   return { sha256: hash.digest('hex'), size }
 }
 
