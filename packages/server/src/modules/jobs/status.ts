@@ -2,6 +2,7 @@
  * Job status for admins (api.md section 10): the instance view (`GET /api/v1/jobs`, IA), the per-project view
  * with re-embed progress (`GET /api/v1/projects/:slug/jobs`, PA / IA), and the admin "run now" trigger.
  */
+import { compareStrings } from '@spoor/shared'
 import { type AnyColumn, and, desc, eq, inArray, sql } from 'drizzle-orm'
 import { jobLocks, jobRuns } from '../../db/schema.js'
 import { webActor, writeAudit } from '../../lib/audit.js'
@@ -98,7 +99,7 @@ export class JobStatusService {
       })
       .from(jobLocks)
     const byName = new Map(locks.map((l) => [l.name, l]))
-    const names = [...new Set([...defs.keys(), ...byName.keys()])].sort()
+    const names = [...new Set([...defs.keys(), ...byName.keys()])].sort(compareStrings)
     const running = new Set<string>(this.scheduler.runningJobs())
     const recent = await this.deps.db
       .select(runColumns)

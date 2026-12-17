@@ -16,6 +16,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto'
 import {
+  compareStrings,
   EMBEDDING_TAG_MAX,
   EMBEDDING_TAG_RE,
   type EmbeddingModelOptions,
@@ -530,7 +531,7 @@ function stableJson(v: unknown): string {
     const o = v as Record<string, unknown>
     return `{${Object.keys(o)
       .filter((k) => o[k] !== undefined)
-      .sort()
+      .sort(compareStrings)
       .map((k) => `${JSON.stringify(k)}:${stableJson(o[k])}`)
       .join(',')}}`
   }

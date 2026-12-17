@@ -22,6 +22,7 @@
 import {
   catalogByKey,
   catalogFor,
+  compareStrings,
   EMBEDDING_DIMS_MAX,
   type EmbeddingModelOptions,
   type embeddingDefaultRequest,
@@ -332,8 +333,8 @@ export class EmbeddingConfigService {
         details: { issues: [{ path: 'id', message: 'reserved' }] },
       })
     }
-    for (const path of unknownConfigFields(req.kind, req.config))
-      throw invalid(path, `not a ${req.kind} field`)
+    const [unknownPath] = unknownConfigFields(req.kind, req.config)
+    if (unknownPath !== undefined) throw invalid(unknownPath, `not a ${req.kind} field`)
     for (const f of PROVIDER_REQUIRED_CONFIG[req.kind])
       if (req.config[f] === undefined) throw invalid(`config.${f}`, 'required')
     if (PROVIDER_SECRET[req.kind] === 'none' && req.secret !== undefined)
@@ -365,7 +366,7 @@ export class EmbeddingConfigService {
           provider: req.id,
           kind: req.kind,
           enabled: req.enabled ?? true,
-          fields: Object.keys(config).sort(),
+          fields: Object.keys(config).sort(compareStrings),
           host: hostOf(config.base_url),
           ...(config.account_id ? { account_id: config.account_id } : {}),
           secret: sealed ? 'set' : 'unchanged',
@@ -383,8 +384,8 @@ export class EmbeddingConfigService {
       const cur = await this.#lockProvider(tx, id)
       const env = this.#envOf(cur)
       const locked: Record<string, string | undefined> = { ...(env?.locked ?? {}) }
-      for (const path of unknownConfigFields(cur.kind, req.config ?? {}))
-        throw invalid(path, `not a ${cur.kind} field`)
+      const [unknownPath] = unknownConfigFields(cur.kind, req.config ?? {})
+      if (unknownPath !== undefined) throw invalid(unknownPath, `not a ${cur.kind} field`)
       const effectiveBefore = { ...(cur.config ?? {}), ...(env?.config ?? {}) }
       // env-set fields cannot change here
       for (const [field, value] of Object.entries(req.config ?? {})) {
@@ -474,7 +475,10 @@ export class EmbeddingConfigService {
         WHERE id = ${cur.id}
         RETURNING id, kind, label, enabled, config, secret_enc, secret_updated_at,
                   default_model_id::text AS default_model_id`)
-      if (relevant) resetTags = await this.#resetQueue(tx, await this.#providerTags(tx, cur.id, false))
+      if (relevant) {
+        resetTags = await this.#providerTags(tx, cur.id, false)
+        await this.#resetQueue(tx, resetTags)
+      }
       await writeAudit(tx, webActor(ctx), {
         action: 'embedding.provider.update',
         summary: `${ctx.user.email} changed embedding provider ${cur.id}: ${[...fields, ...(secretChange !== 'unchanged' ? ['secret'] : [])].join(', ')}`,
@@ -528,8 +532,8 @@ export class EmbeddingConfigService {
   async testProvider(ctx: UserContext, id: string, req: ProviderTestInput): Promise<ProviderTestResponse> {
     const cur = await this.#readProvider(id)
     const env = this.#envOf(cur)
-    for (const path of unknownConfigFields(cur.kind, req.config ?? {}))
-      throw invalid(path, `not a ${cur.kind} field`)
+    const [unknownPath] = unknownConfigFields(cur.kind, req.config ?? {})
+    if (unknownPath !== undefined) throw invalid(unknownPath, `not a ${cur.kind} field`)
     const savedConfig = { ...(cur.config ?? {}), ...(env?.config ?? {}) }
     // env-set fields win over submitted ones, as they will when saved
     const config = { ...mergeConfig(cur.config ?? {}, req.config), ...(env?.config ?? {}) }
@@ -1044,10 +1048,10 @@ export class EmbeddingConfigService {
 
   /**
    * Section 6.4: the parked and backing-off chunks of `tags` start again (`embed_attempts = 0`,
-   * `embed_next_at = '-infinity'`) and their backoff is cleared. Returns the tags.
+   * `embed_next_at = '-infinity'`) and their backoff is cleared.
    */
-  async #resetQueue(tx: Tx, tags: string[]): Promise<string[]> {
-    if (tags.length === 0) return tags
+  async #resetQueue(tx: Tx, tags: string[]): Promise<void> {
+    if (tags.length === 0) return
     await tx.execute(sql`
       UPDATE chunks SET embed_attempts = 0, embed_next_at = '-infinity', embed_error = NULL
       WHERE embedding IS NULL AND model = ANY(${textArray(tags)})
@@ -1055,7 +1059,6 @@ export class EmbeddingConfigService {
     await tx.execute(sql`
       UPDATE embedding_model_health SET backoff_until = NULL, updated_at = now()
       WHERE tag = ANY(${textArray(tags)})`)
-    return tags
   }
 
   /** After the commit of a reset: drop the inline backoff cache and nudge embed-pending. */

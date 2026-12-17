@@ -82,12 +82,12 @@ cleanup() {
   code=$?
   trap - EXIT
   ENV_FILE="$WORK/updater.env"
-  if [ "$code" != 0 ]; then
+  if [[ "$code" != 0 ]]; then
     log "logs"
     dc logs --no-color --tail 80 app updater 2>/dev/null || true
     docker ps -a --filter "name=${PROJECT}" --format '{{.Names}}\t{{.Status}}\t{{.Image}}' || true
   fi
-  if [ "${KEEP:-0}" = 1 ]; then echo "KEEP=1: left running ($WORK)"; exit "$code"; fi
+  if [[ "${KEEP:-0}" = 1 ]]; then echo "KEEP=1: left running ($WORK)"; exit "$code"; fi
   log "cleanup"
   dc down -v --remove-orphans >/dev/null 2>&1 || true
   # worker containers carry no compose labels; a _spoor_prev container carries them but `down` may miss it
@@ -153,25 +153,25 @@ no_recreate() { # `docker compose up -d` must find nothing to do
   before="$(ids)"
   dc up -d 2>&1 | tee "$WORK/up.log"
   if grep -Eq 'Recreate|Creating|Created' "$WORK/up.log"; then die "compose recreated something"; fi
-  [ "$(ids)" = "$before" ] || { ids; die "container IDs changed after up -d"; }
+  [[ "$(ids)" = "$before" ]] || { ids; die "container IDs changed after up -d"; }
 }
 
 # ---- 1. without the profile and without the secret -----------------------------------------------
 log "compose without the updater profile and without the secret"
 services="$(dc config --services | sort | tr '\n' ' ')"
-[ "$services" = "app db relfile " ] || die "without the profile the services are: $services"
+[[ "$services" = "app db relfile " ]] || die "without the profile the services are: $services"
 dc config -q
 dc pull -q app
 dc up -d relfile
 relfile "$V2"
 up_wait
-[ "$(running_version)" = "$V1" ] || die "expected $V1 to run"
+[[ "$(running_version)" = "$V1" ]] || die "expected $V1 to run"
 if docker ps -a --format '{{.Names}}' | grep -q "^${PROJECT}-updater-"; then die "an updater runs without the profile"; fi
 login
 r="$(get /api/v1/status/update)"
 echo "$r" | grep -q '"configured":false' || die "the server should report no updater: $r"
 r="$(post /api/v1/status/update/start "{\"version\":\"$V2\"}")"
-[ "${r##*$'\n'}" = 404 ] && echo "$r" | grep -q not_configured || die "start without an updater should be 404 not_configured: $r"
+[[ "${r##*$'\n'}" = 404 ]] && echo "$r" | grep -q not_configured || die "start without an updater should be 404 not_configured: $r"
 dc ps >/dev/null && dc logs --tail 1 app >/dev/null
 
 # ---- 2. opt in -----------------------------------------------------------------------------------
@@ -179,7 +179,7 @@ log "opt in: COMPOSE_PROFILES=updater and SPOOR_UPDATER_SECRET"
 ENV_FILE="$WORK/updater.env"
 dc pull -q updater
 up_wait
-[ "$(running_version)" = "$V1" ] || die "expected $V1 to run"
+[[ "$(running_version)" = "$V1" ]] || die "expected $V1 to run"
 if docker inspect --format '{{json .HostConfig.Binds}} {{json .Mounts}}' "${PROJECT}-app-1" | grep -Eq 'docker[^"]*\.sock'; then
   die "the app container holds the Docker socket"
 fi
@@ -187,7 +187,7 @@ docker run --rm --network "${PROJECT}_updater" --entrypoint node "$BASE_IMAGE" -
   'fetch("http://updater:8765/v1/status",{headers:{authorization:"Bearer wrong"}}).then(r=>process.exit(r.status===401?0:1))' \
   || die "the updater did not refuse a wrong secret"
 r="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H "Origin: $ORIGIN" -H 'content-type: application/json' -d "{\"version\":\"$V2\"}" "$BASE/api/v1/status/update/start")"
-[ "$r" = 401 ] || die "an anonymous start should be 401, got $r"
+[[ "$r" = 401 ]] || die "an anonymous start should be 401, got $r"
 login
 r="$(post /api/v1/status/update/start "{\"version\":\"$V1\"}")"
 echo "$r" | grep -q stale_version || die "stale_version expected: $r"
@@ -206,24 +206,24 @@ wait_can_update() { # version: the update check has run and the updater's prefli
 follow() {
   local last="" saw_run_under_gate=0 saw_page_under_gate=0 r body code line me page who
   local end=$((SECONDS + 900))
-  while [ $SECONDS -lt $end ]; do
+  while [[ $SECONDS -lt $end ]]; do
     r="$(get /api/v1/status/update/run)"; code="${r##*$'\n'}"; body="${r%$'\n'*}"
-    if [ "$code" = 200 ]; then
+    if [[ "$code" = 200 ]]; then
       line="$(echo "$body" | field state)/$(echo "$body" | field phase)/$(echo "$body" | field updater_phase)"
     else
       line="http $code $(healthz | field status)"
     fi
-    if [ "$line" != "$last" ]; then echo "  run: $line" >&2; last="$line"; fi
+    if [[ "$line" != "$last" ]]; then echo "  run: $line" >&2; last="$line"; fi
     me="$(get /api/v1/status)"
-    if [ "${me##*$'\n'}" = 503 ] && echo "$me" | grep -q '"maintenance"' && [ "$code" = 200 ]; then
+    if [[ "${me##*$'\n'}" = 503 ]] && echo "$me" | grep -q '"maintenance"' && [[ "$code" = 200 ]]; then
       saw_run_under_gate=1
       # a reload in the middle of the update: the web app and the one call it starts with, not the word "maintenance"
       page="$(get /admin/status)"; who="$(get /api/v1/me)"
-      if [ "${page##*$'\n'}" = 200 ] && echo "$page" | grep -qi '<!doctype html' && [ "${who##*$'\n'}" = 200 ]; then saw_page_under_gate=1; fi
+      if [[ "${page##*$'\n'}" = 200 ]] && echo "$page" | grep -qi '<!doctype html' && [[ "${who##*$'\n'}" = 200 ]]; then saw_page_under_gate=1; fi
     fi
-    if [ "$code" = 200 ] && ! echo "$body" | grep -q '"state":"running"'; then
-      [ "$saw_run_under_gate" = 1 ] || die "the run route was never seen answering under the maintenance gate"
-      [ "$saw_page_under_gate" = 1 ] || die "a page load under the update's maintenance gate did not get the web app and /me"
+    if [[ "$code" = 200 ]] && ! echo "$body" | grep -q '"state":"running"'; then
+      [[ "$saw_run_under_gate" = 1 ]] || die "the run route was never seen answering under the maintenance gate"
+      [[ "$saw_page_under_gate" = 1 ]] || die "a page load under the update's maintenance gate did not get the web app and /me"
       echo "$body"; return 0
     fi
     sleep 1
@@ -231,7 +231,7 @@ follow() {
   die "the run did not finish: $r"
 }
 settle() { # the worker refreshes the updater and is removed after the run is already marked finished
-  for _ in $(seq 1 90); do [ -z "$(workers)" ] && return 0; sleep 2; done
+  for _ in $(seq 1 90); do [[ -z "$(workers)" ]] && return 0; sleep 2; done
   die "a worker container is left: $(workers)"
 }
 
@@ -241,22 +241,22 @@ wait_can_update "$V2"
 relfile "$V3" # the next server (0.9.2) reads it at its start
 before="$(ids)"
 r="$(post /api/v1/status/update/start "{\"version\":\"$V2\"}")"; echo "$r"
-[ "${r##*$'\n'}" = 202 ] || die "start: $r"
+[[ "${r##*$'\n'}" = 202 ]] || die "start: $r"
 run="$(follow)"; echo "$run"
 echo "$run" | grep -q '"state":"succeeded"' || die "expected succeeded"
-[ "$(running_version)" = "$V2" ] || die "expected $V2 to run"
+[[ "$(running_version)" = "$V2" ]] || die "expected $V2 to run"
 backup="$(echo "$run" | field backup_id)"
 echo "$backup" | grep -Eq -- '-pre-update$' || die "no pre-update backup in the run: $backup"
 get /api/v1/backups | grep -q "$backup" || die "the pre-update backup is not listed"
 get /api/v1/status | tail -1 | grep -q 200 || die "the session did not survive the update"
 audit="$(sql "SELECT action FROM audit_log WHERE action LIKE 'instance.update%' ORDER BY id" | tr '\n' ' ')"
-[ "$audit" = "instance.update_start instance.update " ] || die "audit rows: $audit"
+[[ "$audit" = "instance.update_start instance.update " ]] || die "audit rows: $audit"
 settle
 after="$(ids)"; echo "$after"
 if echo "$after" | grep -q _spoor_prev; then die "a _spoor_prev container is left"; fi
-[ "$(echo "$before" | grep -- '-app-1 ')" != "$(echo "$after" | grep -- '-app-1 ')" ] || die "app was not replaced"
-[ "$(echo "$before" | grep -- '-updater-1 ')" != "$(echo "$after" | grep -- '-updater-1 ')" ] || die "updater was not refreshed"
-[ "$(echo "$before" | grep -- '-db-1 ')" = "$(echo "$after" | grep -- '-db-1 ')" ] || die "db was touched"
+[[ "$(echo "$before" | grep -- '-app-1 ')" != "$(echo "$after" | grep -- '-app-1 ')" ]] || die "app was not replaced"
+[[ "$(echo "$before" | grep -- '-updater-1 ')" != "$(echo "$after" | grep -- '-updater-1 ')" ]] || die "updater was not refreshed"
+[[ "$(echo "$before" | grep -- '-db-1 ')" = "$(echo "$after" | grep -- '-db-1 ')" ]] || die "db was touched"
 # the updater writes its outcome last, with its warnings; the new server fetches it then
 r="$(get /api/v1/status/update/run)"
 for _ in $(seq 1 30); do echo "$r" | grep -q '"updater_phase":"succeeded"' && break; sleep 2; r="$(get /api/v1/status/update/run)"; done
@@ -299,10 +299,10 @@ normalise "${PROJECT}-updater-1" > "$WORK/upd.updater.json"
 up_wait --force-recreate app updater >/dev/null 2>&1
 normalise "${PROJECT}-app-1" > "$WORK/app.compose.json"
 normalise "${PROJECT}-updater-1" > "$WORK/upd.compose.json"
-[ -s "$WORK/app.updater.json" ] && [ -s "$WORK/upd.updater.json" ] || die "the normalised inspect is empty"
+[[ -s "$WORK/app.updater.json" ]] && [[ -s "$WORK/upd.updater.json" ]] || die "the normalised inspect is empty"
 diff -u "$WORK/app.compose.json" "$WORK/app.updater.json" || die "app differs from a compose-created container"
 diff -u "$WORK/upd.compose.json" "$WORK/upd.updater.json" || die "updater differs from a compose-created container"
-[ "$(running_version)" = "$V2" ] || die "expected $V2 after the compose recreate"
+[[ "$(running_version)" = "$V2" ]] || die "expected $V2 after the compose recreate"
 
 # ---- 6. rollback ---------------------------------------------------------------------------------
 log "update $V2 -> $V3 (exits at start) rolls back"
@@ -311,18 +311,18 @@ wait_can_update "$V3"
 v2_image="$(docker inspect --format '{{.Image}}' "${PROJECT}-app-1")"
 before="$(ids)"
 r="$(post /api/v1/status/update/start "{\"version\":\"$V3\"}")"; echo "$r"
-[ "${r##*$'\n'}" = 202 ] || die "start: $r"
+[[ "${r##*$'\n'}" = 202 ]] || die "start: $r"
 run="$(follow)"; echo "$run"
 echo "$run" | grep -q '"state":"failed"' || die "expected failed"
 echo "$run" | grep -Eq '"error_code":"(crash_loop|exited)"' || die "expected crash_loop or exited"
 echo "$run" | field backup_id | grep -Eq -- '-pre-update$' || die "the failed run lost its backup name"
-[ "$(running_version)" = "$V2" ] || die "expected $V2 to answer again after the rollback"
+[[ "$(running_version)" = "$V2" ]] || die "expected $V2 to answer again after the rollback"
 get /api/v1/status | tail -1 | grep -q 200 || die "maintenance is still on after the rollback"
 audit="$(sql "SELECT action FROM audit_log WHERE action LIKE 'instance.update%' ORDER BY id" | tail -2 | tr '\n' ' ')"
-[ "$audit" = "instance.update_start instance.update_failed " ] || die "audit rows after the rollback: $audit"
+[[ "$audit" = "instance.update_start instance.update_failed " ]] || die "audit rows after the rollback: $audit"
 settle
-[ "$(ids)" = "$before" ] || { ids; die "containers differ after the rollback"; }
-[ "$(docker image inspect --format '{{.Id}}' "${REPO}:latest")" = "$v2_image" ] || die ":latest does not point at $V2 again"
+[[ "$(ids)" = "$before" ]] || { ids; die "containers differ after the rollback"; }
+[[ "$(docker image inspect --format '{{.Id}}' "${REPO}:latest")" = "$v2_image" ]] || die ":latest does not point at $V2 again"
 # the release that failed leaves no image behind, and its last words are kept
 for _ in $(seq 1 15); do docker image inspect "${REPO}:${V3}" >/dev/null 2>&1 || break; sleep 2; done
 if docker image inspect "${REPO}:${V3}" >/dev/null 2>&1; then die "the image of the failed release $V3 is still tagged"; fi

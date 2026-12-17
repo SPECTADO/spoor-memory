@@ -2,6 +2,8 @@
  * Key-level diff of two revision frontmatters (web-ui.md §6 `FrontmatterDiff`): added, removed and changed
  * keys; `tags` and `anchors` compared as sets. `spoor_id` and `title` are left out (the title is shown inline).
  */
+import { compareStrings } from '@spoor/shared'
+
 export type FmChange =
   | { key: string; kind: 'added'; value: unknown }
   | { key: string; kind: 'removed'; value: unknown }
@@ -20,7 +22,9 @@ export function frontmatterDiff(
 ): FmChange[] {
   const a = oldFm ?? {}
   const b = newFm ?? {}
-  const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => !SKIP.has(k)).sort()
+  const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])]
+    .filter((k) => !SKIP.has(k))
+    .sort(compareStrings)
   const out: FmChange[] = []
   for (const key of keys) {
     const inA = key in a && a[key] !== undefined

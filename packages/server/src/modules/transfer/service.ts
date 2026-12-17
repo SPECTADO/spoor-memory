@@ -106,7 +106,7 @@ export class TransferService {
       // `project.transfer` implies it today; the explicit check keeps the rule if that ever changes.
       const spacesIn =
         parsed.kind === 'lossless' ? parsed.items.map((i) => i.m.space) : parsed.files.map((f) => f.space)
-      if (spacesIn.some(isHumanOnlySpace)) assertLibrary()
+      if (spacesIn.some((s) => isHumanOnlySpace(s))) assertLibrary()
       const defaultName = parsed.kind === 'lossless' ? parsed.manifest.project.name : 'Imported'
       const outcome = await importArchive(this.deps, {
         parsed,

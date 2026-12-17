@@ -9,6 +9,7 @@ import {
   agentsMdBlock,
   checkInstallBlockValues,
   claudeMdImportsAgents,
+  compareStrings,
   currentAgentsBlock,
   isReleaseVersion,
   LATEST_VERSION_HEADER,
@@ -266,7 +267,7 @@ function canonical(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`
   if (v && typeof v === 'object')
     return `{${Object.keys(v)
-      .sort()
+      .sort(compareStrings)
       .map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`)
       .join(',')}}`
   return JSON.stringify(v)

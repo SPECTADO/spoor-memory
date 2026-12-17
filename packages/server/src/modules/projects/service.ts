@@ -3,6 +3,7 @@
  * sections 7, 8). The shared space is the `kind='shared'` row with slug `_shared`, created at startup.
  */
 import {
+  compareStrings,
   dedupeOrderIssue,
   mergeSettings,
   type ProjectJson,
@@ -420,7 +421,7 @@ export class ProjectService {
           cur.settings,
           optional === undefined
             ? settingsPatch
-            : { ...settingsPatch, skills: { optional: [...new Set(optional)].sort() } },
+            : { ...settingsPatch, skills: { optional: [...new Set(optional)].sort(compareStrings) } },
         )
         const next = validateSettings(stored)
         set.settings = stored
