@@ -8,7 +8,7 @@
  * would store and anything the API accepts re-imports. Their `invalid_input` becomes `invalid_archive`
  * naming the file.
  */
-import { extrasOf, knownKeys } from '@spoor/shared'
+import { compareStrings, extrasOf, knownKeys } from '@spoor/shared'
 import { type CONFIDENCES, MEMORY_TYPES } from '../../db/schema.js'
 import { ApiError } from '../../lib/errors.js'
 import type { Space } from '../../ports.js'
@@ -167,6 +167,6 @@ export function exportFrontmatter(i: ExportFrontmatterInput): Record<string, unk
     fm.status = i.status
   }
   const known = knownKeys(i.space)
-  for (const k of Object.keys(i.extras).sort()) if (!known.has(k)) fm[k] = i.extras[k]
+  for (const k of Object.keys(i.extras).sort(compareStrings)) if (!known.has(k)) fm[k] = i.extras[k]
   return fm
 }

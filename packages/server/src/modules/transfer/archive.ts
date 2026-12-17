@@ -8,7 +8,7 @@
  * Provenance in the archive is untrusted text. Here every actor label becomes `imported: <label>` and the
  * original `{via, actor_label, token_id, client_name}` is kept in `imported_from`; no user id exists.
  */
-import { cleanLine, frontmatterSchemas, isHumanOnlySpace, spaces } from '@spoor/shared'
+import { cleanLine, compareStrings, frontmatterSchemas, isHumanOnlySpace, spaces } from '@spoor/shared'
 import type { Space } from '../../ports.js'
 import { canonicalFrontmatter, sameContent } from '../items/index.js'
 import { readMarkdown, sha256Hex } from './canonical.js'
@@ -552,7 +552,7 @@ function h1(body: string): string | null {
 function parseFiles(entries: Map<string, Uint8Array>): FilesArchive {
   const files: FileItem[] = []
   const notes: string[] = []
-  for (const name of [...entries.keys()].sort()) {
+  for (const name of [...entries.keys()].sort(compareStrings)) {
     if (name === README_ENTRY) continue
     if (name.startsWith('revisions/') || name === 'audit.jsonl') {
       throw invalidArchive('Revisions and audit rows need a manifest.json.', [

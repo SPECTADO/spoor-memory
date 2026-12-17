@@ -6,6 +6,7 @@
 import { z } from 'zod'
 import { dimsOfEmbeddingTag, embeddingTagSchema, providerOfTag } from './embedding-catalog.js'
 import { skillNameSchema } from './frontmatter.js'
+import { compareStrings } from './sort.js'
 
 /** At most this many optional shared skills switched on per project. */
 export const SKILLS_OPTIONAL_MAX = 200
@@ -417,5 +418,5 @@ export function settingsPatchPaths(patch: ProjectSettingsPatch): string[] {
     if (!isRecord(values)) continue
     for (const [k, v] of Object.entries(values)) if (v !== undefined) out.push(`${section}.${k}`)
   }
-  return out.sort()
+  return out.sort(compareStrings)
 }

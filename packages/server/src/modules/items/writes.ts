@@ -6,6 +6,7 @@
 import {
   cleanLine,
   codePointLength,
+  compareStrings,
   type HUMAN_ONLY_SPACES,
   ITEM_LIMITS,
   isHumanOnlySpace,
@@ -373,7 +374,7 @@ export function stableJson(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(stableJson).join(',')}]`
   if (v && typeof v === 'object') {
     return `{${Object.keys(v as object)
-      .sort()
+      .sort(compareStrings)
       .map((k) => `${JSON.stringify(k)}:${stableJson((v as Record<string, unknown>)[k])}`)
       .join(',')}}`
   }

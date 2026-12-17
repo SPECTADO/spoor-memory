@@ -9,6 +9,7 @@
  */
 
 import { basename } from 'node:path'
+import { compareStrings } from '@spoor/shared'
 import {
   Backpressure,
   DEFER_EDGES,
@@ -456,7 +457,7 @@ export async function cmdAdrImport(
       // for a later run instead of linking the wrong ADR.
       const missing = run.missingNumbers()
       const links: string[] = []
-      for (const p of Object.keys(section.entries).sort()) {
+      for (const p of Object.keys(section.entries).sort(compareStrings)) {
         const e = section.entries[p] as QueueEntry
         if (e.status !== 'edges') continue
         const waits = [...adrRefNumbers(p, readFileText(ctx, p) ?? '')]

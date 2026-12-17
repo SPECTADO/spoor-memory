@@ -6,7 +6,7 @@
  */
 import { existsSync, readdirSync, readFileSync, renameSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { isGlob, matchAnchor, normalizePath, staticPrefix } from '@spoor/shared'
+import { compareStrings, isGlob, matchAnchor, normalizePath, staticPrefix } from '@spoor/shared'
 import { IMPORT_BATCH_BYTES, IMPORT_BATCH_FILES, importFileBytes } from './backoff.js'
 import { type ApiResult, api, type Ctx, projectPath } from './ctx.js'
 import { sha256, writeAtomic } from './fsutil.js'
@@ -176,7 +176,7 @@ function matchedFiles(
       if (keep(rel)) out.add(rel)
     })
   }
-  return [...out].sort()
+  return [...out].sort(compareStrings)
 }
 
 /** Files matched by `docs.include` minus `docs.exclude`, sorted. */

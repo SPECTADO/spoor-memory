@@ -11,6 +11,7 @@
  *   shared one of the same name. Renaming a shared skill rewrites that name in every project's setting.
  */
 import {
+  compareStrings,
   resolveProjectSettings,
   type SkillCatalogEntry,
   type SkillMeta,
@@ -140,7 +141,8 @@ export async function renameOptionalSkill(tx: Tx, from: string, to: string): Pro
 }
 
 /** `skills.optional` as stored: sorted, each name once. */
-export const normaliseOptional = (names: readonly string[]): string[] => [...new Set(names)].sort()
+export const normaliseOptional = (names: readonly string[]): string[] =>
+  [...new Set(names)].sort(compareStrings)
 
 // ---- which skills a project sees -----------------------------------------------------------------------
 

@@ -30,6 +30,18 @@ interface Pending {
   reject: (err: Error) => void
 }
 
+/** A promise settled from outside; a rejection nobody awaits is not reported as unhandled. */
+function deferredLoad(): { promise: Promise<void>; resolve: () => void; reject: (err: Error) => void } {
+  let resolve!: () => void
+  let reject!: (err: Error) => void
+  const promise = new Promise<void>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  promise.catch(() => undefined) // a failed load is reported to whoever awaits `ready`, not as unhandled
+  return { promise, resolve, reject }
+}
+
 export class InferenceWorker<Input = unknown> {
   /** Resolves once the model is loaded; rejects when the load fails or the worker dies first. */
   readonly ready: Promise<void>
@@ -42,19 +54,16 @@ export class InferenceWorker<Input = unknown> {
     this.#worker = new Worker(script, { workerData })
     // an idle worker must not keep the process alive; `run` refs it while requests are in flight
     this.#worker.unref()
-    let settle: { resolve: () => void; reject: (err: Error) => void } | undefined
-    this.ready = new Promise<void>((resolve, reject) => {
-      settle = { resolve, reject }
-    })
-    this.ready.catch(() => undefined) // a failed load is reported to whoever awaits `ready`, not as unhandled
+    const load = deferredLoad()
+    this.ready = load.promise
     this.#worker.ref() // until the load settles
+    let settled = false
     const loaded = (err?: Error) => {
-      if (!settle) return
-      const s = settle
-      settle = undefined
+      if (settled) return
+      settled = true
       this.#idle()
-      if (err) s.reject(err)
-      else s.resolve()
+      if (err) load.reject(err)
+      else load.resolve()
     }
     const close = (err: Error) => {
       if (this.#closed) return

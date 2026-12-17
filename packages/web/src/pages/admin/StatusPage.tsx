@@ -10,6 +10,7 @@
  * Installation card.
  */
 
+import { compareStrings } from '@spoor/shared'
 import { useQueryClient } from '@tanstack/react-query'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router'
@@ -91,7 +92,7 @@ function Fact({ label, mono, children }: { label: string; mono?: boolean; childr
 const SPACES: readonly string[] = ALL_SPACES
 
 function ItemsTable({ items }: { items: InstanceStatusJson['records']['items'] }) {
-  const lifecycles = [...new Set(Object.values(items).flatMap((l) => Object.keys(l)))].sort()
+  const lifecycles = [...new Set(Object.values(items).flatMap((l) => Object.keys(l)))].sort(compareStrings)
   const spaces = [...SPACES, ...Object.keys(items).filter((s) => !SPACES.includes(s))]
   if (lifecycles.length === 0) return <p className="text-sm text-muted">No items yet.</p>
   return (

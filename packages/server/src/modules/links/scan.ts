@@ -209,7 +209,7 @@ async function scanLink(
     }
     progress.push(done ? horizon : upTo)
   }
-  const next = progress.reduce((a, b) => (b.ms < a.ms ? b : a))
+  const next = progress.reduce((a, b) => (b.ms < a.ms ? b : a), horizon)
   if (next.ms > cursor.ms) {
     await withTx(db, async (tx) => {
       if (!(await lockActiveLink(tx, link.linkId))) return
