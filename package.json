@@ -13,6 +13,7 @@
     "lint": "biome check .",
     "format": "biome format --write .",
     "test": "pnpm -r test",
+    "test:coverage": "pnpm -r --workspace-concurrency=1 run test:coverage",
     "e2e": "pnpm --filter @spoor/shared --filter @spoor/server --filter @spoor/web build && pnpm --filter @spoor/web test:e2e",
     "test:db:up": "pnpm --filter @spoor/server test:db:up",
     "test:db:down": "pnpm --filter @spoor/server test:db:down",

@@ -4,6 +4,10 @@ All notable changes. Format after Keep a Changelog; versions follow semver.
 
 ## [Unreleased]
 
+### Changed
+
+- CI measures test coverage (unit and integration) and sends it to SonarQube Cloud (`sonar.yml`); the README shows it.
+
 ## [0.12.1] - 2026-12-17
 
 A patch release: good backups are no longer dropped or reported as damaged, and the security and reliability findings of

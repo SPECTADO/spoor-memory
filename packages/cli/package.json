@@ -36,12 +36,14 @@
     "lint": "biome check .",
     "test": "vitest run",
     "test:unit": "vitest run",
+    "test:coverage": "vitest run --coverage",
     "test:pack": "node scripts/pack-smoke.mjs",
     "dev": "node scripts/build.mjs --watch"
   },
   "devDependencies": {
     "@spoor/shared": "workspace:*",
     "@types/node": "22.20.5",
+    "@vitest/coverage-v8": "4.1.12",
     "esbuild": "0.28.2",
     "typescript": "6.0.3",
     "vitest": "4.1.12"
