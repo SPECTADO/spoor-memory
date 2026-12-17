@@ -245,7 +245,7 @@ function CreateProjectForm({ onClose }: { onClose: () => void }) {
         onSuccess: (p) => {
           toast.success(`Project ${p.name} created.`)
           onClose()
-          navigate(projectPath(p.slug))
+          void navigate(projectPath(p.slug))
         },
         onError: (err) => {
           if (isApiError(err, 'slug_taken')) setErrors({ slug: 'This slug is taken.' })

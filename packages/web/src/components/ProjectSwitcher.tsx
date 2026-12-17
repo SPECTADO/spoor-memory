@@ -19,7 +19,7 @@ export function ProjectSwitcher({ current }: { current: string | null }) {
         value={current ?? ''}
         onChange={(e) => {
           const v = e.target.value
-          navigate(v ? projectPath(v) : '/projects')
+          void navigate(v ? projectPath(v) : '/projects')
         }}
       >
         <option value="">All projects</option>

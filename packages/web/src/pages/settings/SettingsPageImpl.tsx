@@ -118,7 +118,7 @@ function DangerZone({ project }: { project: ProjectJson }) {
           del.mutate(project.slug, {
             onSuccess: () => {
               toast.success(`Project ${project.name} deleted.`)
-              navigate('/projects', { replace: true })
+              void navigate('/projects', { replace: true })
             },
           })
         }

@@ -216,7 +216,7 @@ function ItemEditor({ slug, space, item }: { slug: string; space: Space; item?: 
   const finish = (to: string, state?: unknown) => {
     done.current = true
     clearDraft(key)
-    navigate(to, state === undefined ? undefined : { state })
+    void navigate(to, state === undefined ? undefined : { state })
   }
 
   // `extra`: the stored extras of the revision the PATCH is based on (a skill's keys travel there)
