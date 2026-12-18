@@ -179,7 +179,7 @@ anything.
 | DELETE | `/me/two-factor/passkeys/:id` | re-auth | | 200 `{two_factor}`. 409 `last_factor`, 404 `not_found` |
 | POST | `/me/two-factor/recovery-codes` | re-auth | none | 200 `{two_factor, recovery_codes}`; the old codes stop working. 409 `two_factor_off` |
 | GET | `/two-factor/policy` | IA | | 200 `{policy}`: `off`, `admins` or `all` |
-| PUT | `/two-factor/policy` | IA | `{policy}` | 200 `{policy}`. 409 `two_factor_off`: anything but `off` needs 2FA on the admin's own account |
+| PUT | `/two-factor/policy` | IA | `{policy}` | 200 `{policy}`. 409 `two_factor_off`: anything but `off` needs 2FA on the admin's own account. 403 `reauth_required`: a lower policy (`all` → `admins` → `off`) needs a re-authentication of this session in the last 10 minutes (§1.1) |
 | DELETE | `/users/:id/two-factor` | IA, re-auth | | 200 the user as in §2.2. Removes every factor, the recovery codes, open logins and all sessions of that user; tokens stay. Nothing happens when 2FA was off. 403 `forbidden` for the own account, 404 `not_found` |
 
 Every change of the own 2FA deletes the user's other sessions. While the policy covers a user without 2FA, every cookie route

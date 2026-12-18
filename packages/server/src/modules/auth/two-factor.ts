@@ -22,6 +22,7 @@ import {
   type PasskeyRegistrationJson,
   type PasskeyRequestOptionsJson,
   policyCovers,
+  policyLowers,
   REAUTH_TTL_S,
   type RecoveryCodesResponse,
   type reauthRequest,
@@ -814,7 +815,12 @@ export class TwoFactorService {
     return readPolicy(this.#db)
   }
 
-  async setPolicy(ctx: UserContext, policy: TwoFactorPolicy): Promise<TwoFactorPolicy> {
+  /**
+   * Raising the policy needs 2FA on the admin's own account. Lowering it needs a fresh re-authentication of this session
+   * (password and, with 2FA on, a second factor), so a stolen admin session alone cannot switch the requirement off.
+   */
+  async setPolicy(who: SessionContext, policy: TwoFactorPolicy): Promise<TwoFactorPolicy> {
+    const { ctx } = who
     return withTx(this.#db, async (tx) => {
       // the lock keeps the admin's own factors as they are until the commit
       await lockUser(tx, ctx.user.id, 'share')
@@ -824,6 +830,7 @@ export class TwoFactorService {
       // two changes at once: the audit rows must name the value that was really replaced
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('spoor-two-factor-policy'))`)
       const old = await readPolicy(tx)
+      if (policyLowers(old, policy)) await this.#requireReauth(tx, who)
       await tx.execute(sql`
         INSERT INTO instance_settings (key, value, updated_by)
         VALUES (${TWO_FACTOR_SETTINGS_KEY}, ${JSON.stringify({ policy })}::jsonb, ${ctx.user.id})

@@ -368,7 +368,8 @@ With `SPOOR_AUTO_INIT=0`, in CI, and with a CLI before 0.11.1 it asks for `spoor
 - *Secrets key.* Authenticator apps need `SPOOR_SECRETS_KEY` (section 3); passkeys need https with a domain name (section 4).
 - *Proxy.* When you rate-limit logins at the proxy, add `POST /api/v1/auth/passkey/options` (section 4).
 - *Requiring it.* An instance admin turns on 2FA on their own account first, then chooses the policy on Admin, Users. It counts at
-  the next request: a covered user without 2FA can then reach only its setup. Tokens, agents and the CLI keep working.
+  the next request: a covered user without 2FA can then reach only its setup. Tokens, agents and the CLI keep working. Lowering
+  the policy asks for the admin's password and second step again.
 
 **Upgrading to 0.12 (secret guard on writes, same-text check, recall eval; ADR-0084, ADR-0085).** Back up first, as always
 (the one-click update makes a `pre-update` backup itself). Nothing else is required.

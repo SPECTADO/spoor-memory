@@ -1,8 +1,9 @@
-import { TWO_FACTOR_POLICIES, type TwoFactorPolicy } from '@spoor/shared'
+import { policyLowers, TWO_FACTOR_POLICIES, type TwoFactorPolicy } from '@spoor/shared'
 import { useState } from 'react'
 import { Link } from 'react-router'
 import { isApiError } from '../../api/client'
 import { usePutTwoFactorPolicy, useTwoFactor, useTwoFactorPolicy } from '../../api/hooks.twoFactor'
+import { useReauthGate } from '../../components/ReauthDialog'
 import { Alert, Button, ErrorState, SkeletonRows, useToast } from '../../ui'
 
 const OPTIONS: Record<TwoFactorPolicy, { label: string; hint: string }> = {
@@ -26,6 +27,7 @@ export function TwoFactorPolicyCard() {
   const own = useTwoFactor()
   const put = usePutTwoFactorPolicy()
   const toast = useToast()
+  const gate = useReauthGate()
   const [choice, setChoice] = useState<TwoFactorPolicy | null>(null)
 
   const current = policy.data?.policy
@@ -33,17 +35,23 @@ export function TwoFactorPolicyCard() {
   // turning it on needs 2FA on the admin's own account (the server refuses otherwise), so offer only "optional" until then
   const ownOn = own.data?.enabled === true
 
-  const save = () => {
-    if (!selected || selected === current) return
-    put.mutate(
-      { policy: selected },
-      {
-        onSuccess: () => {
-          setChoice(null)
-          toast.success('Two-factor policy saved.')
-        },
-      },
-    )
+  const saved = () => {
+    setChoice(null)
+    toast.success('Two-factor policy saved.')
+  }
+
+  // Lowering it needs the password and second factor again (two-factor.md section 7); raising it does not.
+  const save = async () => {
+    if (!selected || !current || selected === current) return
+    if (!policyLowers(current, selected)) {
+      put.mutate({ policy: selected }, { onSuccess: saved })
+      return
+    }
+    try {
+      if (await gate.run(() => put.mutateAsync({ policy: selected }))) saved()
+    } catch {
+      // put.error shows it
+    }
   }
 
   return (
@@ -64,7 +72,7 @@ export function TwoFactorPolicyCard() {
             className="space-y-3"
             onSubmit={(e) => {
               e.preventDefault()
-              save()
+              void save()
             }}
           >
             {put.error && (
@@ -124,6 +132,7 @@ export function TwoFactorPolicyCard() {
           </form>
         )}
       </div>
+      {gate.dialog}
     </section>
   )
 }

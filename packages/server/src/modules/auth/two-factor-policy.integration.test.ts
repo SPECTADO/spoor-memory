@@ -189,6 +189,33 @@ describe('the policy routes', () => {
   })
 })
 
+describe('lowering the policy', () => {
+  it('needs a fresh re-authentication (password and second factor); raising it does not', async () => {
+    const app = mfaApp()
+    const { boss, c } = await admin2fa(app)
+    const put = (policy: string) => c.request('PUT', `${API}/two-factor/policy`, { body: { policy } })
+    expect((await put('all')).status).toBe(200)
+    for (const lower of ['admins', 'off']) {
+      await expectError(await put(lower), 403, 'reauth_required')
+      expect(await readPolicy(db())).toBe('all')
+    }
+    expect((await audits('instance.two_factor_policy')).map((r) => r.data)).toEqual([
+      { old: 'off', new: 'all' },
+    ])
+    // a damaged stored value counts as `all`, so changing it to anything less needs the re-authentication too
+    await storePolicy({ policy: 'everyone' })
+    await expectError(await put('admins'), 403, 'reauth_required')
+    await grant(boss.id)
+    expect(await json(await put('admins'))).toEqual({ policy: 'admins' })
+    expect(await json(await put('off'))).toEqual({ policy: 'off' })
+    expect((await audits('instance.two_factor_policy')).map((r) => r.data)).toEqual([
+      { old: 'off', new: 'all' },
+      { old: 'all', new: 'admins' },
+      { old: 'admins', new: 'off' },
+    ])
+  })
+})
+
 describe("removing another user's 2FA", () => {
   it('needs the own re-authentication; ends factors, sessions and open logins, keeps tokens', async () => {
     const app = mfaApp()

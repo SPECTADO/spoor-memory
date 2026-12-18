@@ -271,7 +271,7 @@ of the session.
 | GET | `/users`, `/users/:id` (and `PATCH`) | | `AdminUserJson`, now with `two_factor: boolean` | |
 | DELETE | `/users/:id/two-factor` | | 200 `AdminUserJson`; no change and no audit row when it was off | `reauth_required`, `forbidden` (own account), `not_found` |
 | GET | `/two-factor/policy` | | `{policy}` | |
-| PUT | `/two-factor/policy` | `twoFactorPolicyRequest` | `{policy}` | `two_factor_off`: any policy but `off` needs 2FA on the admin's own account |
+| PUT | `/two-factor/policy` | `twoFactorPolicyRequest` | `{policy}` | `two_factor_off`: any policy but `off` needs 2FA on the admin's own account; `reauth_required`: a lower policy (`all` → `admins` → `off`) needs a fresh re-authentication of this session |
 
 `POST /invites/accept` answers `InviteAcceptResponse` (201, §5).
 
@@ -354,14 +354,15 @@ transaction, as `rekeyJudgeSecret` does (`rekeyTotpSecrets(tx, secrets)`; audit 
 - **Cancelled passkey prompt** (`NotAllowedError`): back to the form, not an error. Already registered (`InvalidStateError`): say so.
 - **Invite page.** `login_required`: go to `/login` with "Password set. Log in to continue."
 - **Admin.** Users: a "2FA" column and "Remove 2FA" (confirm dialog) for others. The policy, three radio buttons, on the same
-  page; without own 2FA only "off" can be chosen, with a link to the account page.
+  page; without own 2FA only "off" can be chosen, with a link to the account page. Saving a lower policy goes through the
+  re-authentication dialog first.
 
 ## 10. Threat notes
 
 - **Password known.** One login gives 5 tries, all logins together 10 before the lock. The answer shows which methods exist; that
   is the price of letting the user choose, and needs the password.
 - **Session stolen.** It cannot change 2FA without the password and a second factor. It can do what a session could do before;
-  an admin's can also lower the policy, as it can change every other instance setting without a password.
+  an admin's cannot lower the policy either: that needs the re-authentication too (decided by the owner on 2026-12-18).
 - **Phishing.** A TOTP or recovery code can be relayed by a fake page, a passkey cannot. The user guide recommends passkeys.
 - **Covered, but not set up.** Whoever knows the password of such a user can set up their own factor. After removing the 2FA of a
   user whose password may be known, an admin also sends a reset invite.

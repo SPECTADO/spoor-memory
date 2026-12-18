@@ -167,9 +167,10 @@ describe('AdminUsersPage: two-factor', () => {
       'GET /api/v1/me': [200, admin],
       'GET /api/v1/users': users(),
       'GET /api/v1/two-factor/policy': [200, { policy: 'all' }],
+      // a re-authentication of the last minutes: lowering the policy needs one
       'GET /api/v1/me/two-factor': [
-        [200, twoFactorFixture({ ...own, required: true })],
-        [200, twoFactorFixture({ ...own, required: false })],
+        [200, twoFactorFixture({ ...own, required: true, reauth_until: future() })],
+        [200, twoFactorFixture({ ...own, required: false, reauth_until: future() })],
       ],
       'PUT /api/v1/two-factor/policy': [200, { policy: 'off' }],
     })
@@ -180,6 +181,36 @@ describe('AdminUsersPage: two-factor', () => {
     await screen.findByText('Two-factor policy saved.')
     await act(() => router.navigate('/account'))
     expect(await screen.findByRole('button', { name: 'Remove the app' })).toBeInTheDocument()
+  })
+
+  it('lowering the policy asks to confirm it is you first, and a cancel changes nothing', async () => {
+    const m = mockApi({
+      'GET /api/v1/me': [200, admin],
+      'GET /api/v1/users': users(),
+      'GET /api/v1/two-factor/policy': [200, { policy: 'all' }],
+      'GET /api/v1/me/two-factor': [
+        200,
+        twoFactorFixture({
+          enabled: true,
+          required: true,
+          totp: { available: true, state: 'on', confirmed_at: '2026-12-01T10:00:00Z' },
+        }),
+      ],
+      'PUT /api/v1/two-factor/policy': [200, { policy: 'admins' }],
+    })
+    renderApp('/admin/users')
+    const group = await screen.findByRole('group', { name: 'Two-factor policy' })
+    await userEvent.click(within(group).getByLabelText('Required for instance admins'))
+    await userEvent.click(screen.getByRole('button', { name: 'Save policy' }))
+    const reauth = await screen.findByRole('dialog', { name: 'Confirm it is you' })
+    expect(within(reauth).getByLabelText(/^Password/)).toBeInTheDocument()
+    expect(m.find('PUT', '/api/v1/two-factor/policy')).toHaveLength(0)
+    await userEvent.click(within(reauth).getByRole('button', { name: 'Cancel' }))
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Confirm it is you' })).not.toBeInTheDocument(),
+    )
+    expect(m.find('PUT', '/api/v1/two-factor/policy')).toHaveLength(0)
+    expect(screen.queryByText('Two-factor policy saved.')).not.toBeInTheDocument()
   })
 
   it('allows only "optional" without 2FA on the own account, and links to where to set it up', async () => {

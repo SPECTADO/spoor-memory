@@ -30,7 +30,7 @@ Full notes: operations.md §7, "Upgrading to the next version". In short:
   passkeys, make new recovery codes. Every change asks for the password (and second step) again, ends your other sessions and is
   audited.
 - **Instance policy** on Admin, Users: optional, required for instance admins, or required for everyone. A covered user without
-  2FA reaches only its setup.
+  2FA reaches only its setup. Lowering it asks for the admin's password and second step again.
 - **Lost device.** Instance admins remove a user's 2FA on Admin, Users; for the last admin there is
   `docker compose exec app node dist/reset-two-factor.js <email>`.
 

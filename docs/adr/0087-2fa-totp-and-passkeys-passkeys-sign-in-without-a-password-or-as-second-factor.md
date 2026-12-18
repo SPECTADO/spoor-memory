@@ -2,7 +2,7 @@
 spoor_id: 42eb3be8-c25c-46e9-b5f9-6dfb1f14303d
 adr: 87
 title: "2FA: TOTP and passkeys; passkeys sign in without a password or as second factor; instance policy off/admins/all; TOTP needs SPOOR_SECRETS_KEY"
-status: proposed
+status: accepted
 date: 2026-12-17
 deciders: [ladislav.soukup@gmail.com]
 drafted_from: [m168]
@@ -22,6 +22,7 @@ We will support TOTP and passkeys as second factors and as sign-in methods. 2FA 
 - Trade-off: TOTP is unavailable unless `SPOOR_SECRETS_KEY` is set, and passkeys need https with a domain or localhost.
 - Trade-off: a full restore does not bring back removed factors.
 - An instance admin can remove a user's 2FA, and a container command covers the case of the last admin.
+- Raising the policy needs 2FA on the admin's own account; lowering it needs the admin's password and second factor again (decided by the owner on 2026-12-18), so a stolen admin session alone cannot switch the requirement off.
 - API tokens, MCP, and the CLI are unchanged.
 
 ## Alternatives considered

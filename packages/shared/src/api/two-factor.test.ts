@@ -9,6 +9,7 @@ import {
   passkeyAssertionRequest,
   passkeyRpId,
   policyCovers,
+  policyLowers,
   RECOVERY_CODE_ALPHABET,
   RECOVERY_CODE_LENGTH,
   reauthRequest,
@@ -159,6 +160,16 @@ describe('instance policy', () => {
   it('covers admins only or everyone', () => {
     const [admin, user] = [{ is_admin: true }, { is_admin: false }]
     expect([policyCovers('off', admin), policyCovers('off', user)]).toEqual([false, false])
+    expect([
+      policyLowers('all', 'admins'),
+      policyLowers('admins', 'off'),
+      policyLowers('all', 'off'),
+    ]).toEqual([true, true, true])
+    expect([policyLowers('off', 'all'), policyLowers('admins', 'all'), policyLowers('all', 'all')]).toEqual([
+      false,
+      false,
+      false,
+    ])
     expect([policyCovers('admins', admin), policyCovers('admins', user)]).toEqual([true, false])
     expect([policyCovers('all', admin), policyCovers('all', user)]).toEqual([true, true])
   })

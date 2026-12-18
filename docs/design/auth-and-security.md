@@ -767,8 +767,9 @@ Design, data model, routes and threat notes: [two-factor.md](two-factor.md). The
   `two_factor_setup_required` on every cookie route except `GET /me`, logout, the setup routes and the routes that work
   without a session. One guard, the last of `cookieApiGuards` (`twoFactorGuard`), does this for all modules and reads the
   policy with the session, so a change counts at the next request. An admin can require 2FA only while it is on for their
-  own account; the last factor of a covered user cannot be removed (409 `last_factor`). Lowering the policy needs no
-  password, like every other instance setting.
+  own account; the last factor of a covered user cannot be removed (409 `last_factor`). Lowering the policy needs a fresh
+  re-authentication of the admin's session, password and second factor (403 `reauth_required`), so a stolen admin session
+  alone cannot switch the requirement off.
 - **Lost device.** An instance admin removes another user's 2FA (`DELETE /users/:id/two-factor`, after a re-authentication;
   never their own). For the last admin there is a command in the server container, `node dist/reset-two-factor.js <email>`
   (operations.md): whoever can run commands in the container already controls the database.

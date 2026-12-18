@@ -312,6 +312,11 @@ export function policyCovers(policy: TwoFactorPolicy, user: { is_admin: boolean 
   return policy === 'all' || (policy === 'admins' && user.is_admin)
 }
 
+/** Whether a change of the policy covers fewer users: it then needs the admin's fresh re-authentication. */
+export function policyLowers(from: TwoFactorPolicy, to: TwoFactorPolicy): boolean {
+  return TWO_FACTOR_POLICIES.indexOf(to) < TWO_FACTOR_POLICIES.indexOf(from)
+}
+
 // ---- where passkeys work -------------------------------------------------------------------------------------------
 
 /**

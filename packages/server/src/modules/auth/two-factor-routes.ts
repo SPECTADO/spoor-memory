@@ -201,9 +201,9 @@ export function twoFactorRoutes(
         return c.json({ policy: await twoFactor.policy() } satisfies TwoFactorPolicyJson)
       })
       .put('/two-factor/policy', async (c) => {
-        const ctx = requireInstanceAdmin(c)
+        requireInstanceAdmin(c)
         const { policy } = await readJson(c, twoFactorPolicyRequest)
-        return c.json({ policy: await twoFactor.setPolicy(ctx, policy) } satisfies TwoFactorPolicyJson)
+        return c.json({ policy: await twoFactor.setPolicy(own(c), policy) } satisfies TwoFactorPolicyJson)
       })
   )
 }

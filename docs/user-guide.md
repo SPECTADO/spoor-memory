@@ -470,8 +470,8 @@ expire after 90 days. The page does not accept a code from a link, on purpose.
   authentication on. **Remove 2FA** is for somebody who lost their device and has no recovery code: it removes their app, passkeys and
   recovery codes and ends their sessions, and asks for your own password and second step. If somebody else may know their password, also
   send a reset invite. For your own account use the account page. Above the list you choose whether two-factor authentication is
-  **Optional**, **Required for instance admins** or **Required for everyone**; to require it you need it on your own account first. Users
-  without it can then reach only its setup, from their next click. Tell them beforehand.
+  **Optional**, **Required for instance admins** or **Required for everyone**; to require it you need it on your own account first, and lowering it
+  asks for your password and second step again. Users without it can then reach only its setup, from their next click. Tell them beforehand.
 - **Invites**: create a link with optional email, project roles, flags and expiry (default 7 days); copy it, it is shown once; revoke
   open ones. Project admins invite from their project's Members page, for their own project only.
 - **Status**: what the deployment runs and holds right now: version, embedding model, record counts, database, runtime.
