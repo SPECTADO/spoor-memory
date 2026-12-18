@@ -4,6 +4,11 @@ All notable changes. Format after Keep a Changelog; versions follow semver.
 
 ## [Unreleased]
 
+### Security
+
+- **Web UI dependency.** `react-router` 7.18.7 (was 7.18.4) fixes GHSA-2rq8-3rm6-2w8f and GHSA-qhgm-jj2j-75wj, both rated high.
+  Both concern server rendering, which Spoor does not use (the web UI is a static single-page app), so the risk was low.
+
 ## [0.13.0] - 2026-12-18
 
 Two-factor login and passkeys for the web UI. Nothing changes until somebody turns it on. Migration 0025 is one-way.
