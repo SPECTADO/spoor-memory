@@ -98,7 +98,7 @@ function ProjectSearchBox({ slug }: { slug: string }) {
   const submit = (e: FormEvent) => {
     e.preventDefault()
     const t = q.trim()
-    if (t) navigate(projectPath(slug, `search?q=${encodeURIComponent(t)}`))
+    if (t) void navigate(projectPath(slug, `search?q=${encodeURIComponent(t)}`))
   }
   return (
     // biome-ignore lint/a11y/useSemanticElements: <search> is not in the JSX types; role="search" is equivalent

@@ -405,7 +405,7 @@ function ItemActions({
               onSuccess: () => {
                 setDialog(null)
                 toast.success(`Deleted ${item.handle}`)
-                navigate(projectPath(slug, item.space), { replace: true })
+                void navigate(projectPath(slug, item.space), { replace: true })
               },
             },
           )

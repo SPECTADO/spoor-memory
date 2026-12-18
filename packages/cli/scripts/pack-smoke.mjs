@@ -22,6 +22,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+/** The order of EXPECTED: UTF-16 code units, as `compareStrings` of @spoor/shared. */
+function byCodeUnit(a, b) {
+  if (a < b) return -1
+  return a > b ? 1 : 0
+}
+
 const pkgDir = fileURLToPath(new URL('..', import.meta.url))
 const repoRoot = join(pkgDir, '..', '..')
 const args = process.argv.slice(2)
@@ -55,10 +61,10 @@ try {
     .split('\n')
     .filter((l) => l !== '' && !l.endsWith('/'))
     .map((l) => l.replace(/^package\//, ''))
-    .sort()
+    .sort(byCodeUnit)
   check(JSON.stringify(packed) === JSON.stringify(EXPECTED), `tarball files ${JSON.stringify(packed)}`)
   const dry = JSON.parse(sh('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: pkgDir }))
-  const dryFiles = dry[0].files.map((f) => f.path).sort()
+  const dryFiles = dry[0].files.map((f) => f.path).sort(byCodeUnit)
   check(
     JSON.stringify(dryFiles) === JSON.stringify(EXPECTED),
     `npm pack --dry-run files ${JSON.stringify(dryFiles)}`,

@@ -100,7 +100,7 @@ export function adrFiles(ctx: Ctx): { files: string[]; skipped: string[] } {
   const dir = ctx.repo.adr_dir
   let names: string[] = []
   try {
-    names = readdirSync(join(ctx.root, dir)).sort()
+    names = readdirSync(join(ctx.root, dir)).sort(compareStrings)
   } catch {
     return { files: [], skipped: [] }
   }

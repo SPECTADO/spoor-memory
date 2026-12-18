@@ -207,7 +207,7 @@ function Compare({
         ? { skill: { name: fm.name, description: fm.description, required: fm.required === true } }
         : {}),
     }
-    navigate(itemPath(slug, item.handle, 'edit'), { state: { restore: state } })
+    void navigate(itemPath(slug, item.handle, 'edit'), { state: { restore: state } })
   }
 
   if (next.isPending) return <Skeleton className="h-64 w-full" />
