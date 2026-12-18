@@ -4,9 +4,50 @@ All notable changes. Format after Keep a Changelog; versions follow semver.
 
 ## [Unreleased]
 
+Two-factor login and passkeys for the web UI. Nothing changes until somebody turns it on. Migration 0025 is one-way.
+
+### Upgrade notes
+
+Full notes: operations.md §7, "Upgrading to the next version". In short:
+
+- **Migration 0025** adds five tables and the column `sessions.reauth_at`. Rolling back means restoring the backup taken before
+  the upgrade.
+- **Authenticator apps need `SPOOR_SECRETS_KEY`.** Their secrets are encrypted under it. Keep the key with your backups, and
+  press "Re-encrypt" before you remove `SPOOR_SECRETS_KEY_PREVIOUS`, or the apps stop working. Passkeys work without the key.
+- **Passkeys need https with a domain name** (or `localhost`) in `SPOOR_PUBLIC_URL`. Changing that host later makes existing
+  passkeys unusable.
+- **Proxy.** When you rate-limit logins, add `POST /api/v1/auth/passkey/options`.
+- **API clients of the cookie API.** `POST /auth/login` answers `{mfa_required: true, …}` without a session for a user with 2FA.
+  `POST /invites/accept` now also answers `login_required`. Tokens, MCP and the CLI are unchanged.
+
+### Added
+
+- **Two-factor login.** With an authenticator app (TOTP) or a passkey on the account, a password alone no longer logs in. Ten
+  single-use recovery codes cover a lost device. Five tries per login; ten wrong codes in a row lock code entry for that user
+  for 15 minutes and longer, and write an audit row.
+- **Sign in with a passkey**, without a password, always with biometrics or a PIN.
+- **Account page, "Two-factor authentication".** Set up, replace and remove the app (QR code), add and remove up to 20 named
+  passkeys, make new recovery codes. Every change asks for the password (and second step) again, ends your other sessions and is
+  audited.
+- **Instance policy** on Admin, Users: optional, required for instance admins, or required for everyone. A covered user without
+  2FA reaches only its setup. Lowering it asks for the admin's password and second step again.
+- **Lost device.** Instance admins remove a user's 2FA on Admin, Users; for the last admin there is
+  `docker compose exec app node dist/reset-two-factor.js <email>`.
+
 ### Changed
 
+- A password reset invite of a user with 2FA sets the password but no longer logs in: the second step is still needed.
+- A password change, a reset or disabling a user also ends that user's unfinished logins.
+- A full restore keeps everybody's current two-factor settings, as it already does for passwords and revoked tokens.
+- "Re-encrypt" on Admin, Embedding also covers authenticator-app secrets.
+- Answers of the account, user and invite routes carry `Cache-Control: no-store`.
 - CI measures test coverage (unit and integration) and sends it to SonarQube Cloud (`sonar.yml`); the README shows it.
+
+### Fixed
+
+- **Key rotation on installs made by `install.sh`.** Their `docker-compose.yml` did not pass `SPOOR_SECRETS_KEY_PREVIOUS` to the
+  app, so the old key was never read. Run `install.sh` again before you rotate the key; the one-click update does not change
+  that file.
 
 ## [0.12.1] - 2026-12-17
 

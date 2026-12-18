@@ -33,7 +33,10 @@ export function ProvidersTab({ config }: { config: EmbeddingConfigResponse }) {
       )}
       {s.on_previous_key > 0 && (
         <Alert tone="info" title={`${plural(s.on_previous_key, 'key')} use the previous secrets key`}>
-          <p>Re-encrypt them with the current key before you remove SPOOR_SECRETS_KEY_PREVIOUS.</p>
+          <p>
+            Re-encrypt them with the current key before you remove SPOOR_SECRETS_KEY_PREVIOUS. The count
+            includes the authenticator-app secrets of users, whose codes would stop working.
+          </p>
           <Button
             size="sm"
             className="mt-2"

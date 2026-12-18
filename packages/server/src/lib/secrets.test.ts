@@ -102,6 +102,20 @@ describe('createSecrets', () => {
     expect(s.open(judge, emb)).toBeInstanceOf(SecretUnavailable)
   })
 
+  it('a TOTP ciphertext is bound to its user and table', () => {
+    const s = createSecrets({ current: '11'.repeat(32) })
+    const binding = { table: 'user_totp', providerId: 'user-1', kind: 'totp', origin: 'login' } as const
+    const sealed = s.seal(binding, 'JBSWY3DPEHPK3PXP')
+    expect(s.open(binding, sealed)).toBe('JBSWY3DPEHPK3PXP')
+    for (const other of [
+      { ...binding, providerId: 'user-2' },
+      { ...binding, table: 'judge_providers' as const },
+      { ...binding, table: undefined },
+    ]) {
+      expect(s.open(other, sealed)).toBeInstanceOf(SecretUnavailable)
+    }
+  })
+
   it('a wrong key is secret_unavailable (unknown kid)', () => {
     const sealed = createSecrets({ current: KEY_A }).seal(binding, 'k')
     const r = createSecrets({ current: KEY_B }).open(binding, sealed)

@@ -158,6 +158,46 @@ describe('purge-ephemeral', () => {
              (now() - interval '15 days', 'purged', 0.5, 1, 1, 1, 1, 0, 0)`)
   }
 
+  it('clears unfinished two-factor state: expired challenges and setups, counts nobody added to', async () => {
+    const [ann, bob, cyd] = [await createUser(db()), await createUser(db()), await createUser(db())]
+    const challenge = (expires: string) =>
+      db().execute(sql`INSERT INTO auth_challenges (id_hash, purpose, webauthn_challenge, created_at, expires_at)
+        VALUES (${sha256(randomSecret())}, 'passkey_login', 'abc', now() - interval '1 hour', now() + ${expires}::interval)`)
+    await challenge('1 minute')
+    await challenge('-1 second')
+    const sealed = `v1.${'a'.repeat(11)}.${'b'.repeat(16)}.cccc`
+    await db().execute(sql`INSERT INTO user_totp
+        (user_id, secret_enc, confirmed_at, last_step, pending_secret_enc, pending_expires_at) VALUES
+      (${ann.id}, NULL, NULL, NULL, ${sealed}, now() - interval '1 second'),
+      (${bob.id}, ${sealed}, now(), 1, ${sealed}, now() - interval '1 second'),
+      (${cyd.id}, NULL, NULL, NULL, ${sealed}, now() + interval '1 minute')`)
+    await db().execute(sql`INSERT INTO second_factor_locks (user_id, failures, updated_at) VALUES
+      (${ann.id}, 3, now() - interval '31 days'), (${bob.id}, 3, now() - interval '29 days')`)
+    const scheduler = createScheduler(
+      { db: db(), logger: pino({ level: 'silent' }), config: testConfig() },
+      { instanceId: 'it:purge-2fa' },
+    )
+    await scheduler.seed()
+    await scheduler.runNow('purge-ephemeral')
+    await scheduler.idle()
+    const [run] = await db().select().from(jobRuns)
+    expect(run).toMatchObject({
+      status: 'ok',
+      stats: { auth_challenges: 1, totp_setups: 1, totp_replacements: 1, second_factor_locks: 1 },
+    })
+    const totp = await db().execute<{ user_id: string; on: boolean; pending: boolean }>(sql`
+      SELECT user_id, secret_enc IS NOT NULL AS on, pending_secret_enc IS NOT NULL AS pending FROM user_totp`)
+    const byUser = new Map(totp.rows.map((r) => [r.user_id, [r.on, r.pending]]))
+    expect(byUser).toEqual(
+      new Map([
+        [bob.id, [true, false]],
+        [cyd.id, [false, true]],
+      ]),
+    )
+    const locks = await db().execute<{ user_id: string }>(sql`SELECT user_id FROM second_factor_locks`)
+    expect(locks.rows).toEqual([{ user_id: bob.id }])
+  })
+
   it('deletes only rows past their fixed cutoffs and reports the counts', async () => {
     await seedEphemeral()
     const scheduler = createScheduler(

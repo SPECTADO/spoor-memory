@@ -1,6 +1,7 @@
 /**
  * Request guards of the cookie surface `/api/v1/*` (auth-and-security.md sections 1, 3, 4; api.md 0.1).
- * Order on `/api/v1`: rejectAuthorizationHeader → jsonBodyLimit → originCheck → sessionAuth, then routes.
+ * Order on `/api/v1`: accountNoStore → rejectAuthorizationHeader → jsonBodyLimit → originCheck → sessionAuth →
+ * twoFactorGuard, then routes.
  */
 import type { Context, MiddlewareHandler } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
@@ -30,6 +31,14 @@ export const securityHeaders: MiddlewareHandler = async (c, next) => {
   } catch {
     // immutable headers (a proxied Response): leave them
   }
+}
+
+const ACCOUNT_PATHS = /^\/api\/v1\/(?:auth|me|two-factor|users|invites)(?:\/|$)/
+
+/** Answers about accounts, logins and factors are never stored, errors and refusals of the later guards included. */
+export const accountNoStore: MiddlewareHandler<AppEnv> = async (c, next) => {
+  if (ACCOUNT_PATHS.test(c.req.path)) c.header('Cache-Control', 'no-store')
+  await next()
 }
 
 /** Cookie routes never take bearer tokens: an `Authorization` header is 400 (api.md 0.1). */
@@ -102,12 +111,47 @@ export function sessionAuth(db: Db, config: Pick<Config, 'cookieSecure'>): Middl
       if (session) {
         c.set('auth', { user: session.user, project: null, role: null, via: 'cookie', clientName: 'web' })
         c.set('sessionIdHash', session.idHash)
+        c.set('twoFactor', session.twoFactor)
       } else {
         clearSessionCookie(c, config)
       }
     }
     await next()
   }
+}
+
+const within = (path: string, base: string) => path === base || path.startsWith(`${base}/`)
+
+/**
+ * What a logged-in user reaches who still has to set up 2FA (docs/design/two-factor.md section 7): who they are, the
+ * setup, logging out, and the routes that work without a session anyway. Compared exactly, so a route is refused
+ * unless it is named here; `GET /instance` is mounted before the guards.
+ */
+export function allowedWithoutTwoFactor(method: string, path: string): boolean {
+  const p = path.replace(/^\/api\/v1(?=\/)/, '')
+  if (p === '/me') return method === 'GET'
+  if (p === '/auth/logout') return method === 'POST'
+  return (
+    within(p, '/me/two-factor') ||
+    within(p, '/auth/login') ||
+    within(p, '/auth/passkey') ||
+    p === '/invites/preview' ||
+    p === '/invites/accept'
+  )
+}
+
+/**
+ * The instance policy, for every cookie route at once: a new route is covered without doing anything. Bearer routes do
+ * not pass here (tokens are not affected by the policy).
+ */
+export const twoFactorGuard: MiddlewareHandler<AppEnv> = async (c, next) => {
+  if (c.get('twoFactor')?.setup_required && !allowedWithoutTwoFactor(c.req.method, c.req.path)) {
+    throw new ApiError('two_factor_setup_required', {
+      message: 'This instance requires two-factor authentication. Set it up first.',
+      hint: 'Open Spoor in the browser and follow the setup.',
+    })
+  }
+  await next()
 }
 
 export type UserContext = AuthContext & { user: AuthUser }

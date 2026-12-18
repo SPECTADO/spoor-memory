@@ -23,6 +23,8 @@
  *   0019_proposals.sql          generated: `proposals` and `item_revisions.origin` (0.11)
  *   0021_link_suggestions.sql   generated: `link_suggestions` and `link_scan_cursors` (0.11)
  *   0022_judge.sql              generated: `judge_providers` and `judge_usage` (the AI judge, 0.11)
+ *   0025_two_factor.sql         generated: TOTP, passkeys, recovery codes, login challenges, code locks and
+ *                               `sessions.reauth_at` (docs/design/two-factor.md)
  * Enum-like columns are `text` + CHECK (as in the design), not Postgres enum types, so adding a value
  * is a one-line migration. The value lists are exported for the services and for zod schemas.
  */
@@ -86,6 +88,18 @@ export const REQUEST_SURFACES = ['mcp', 'cli'] as const
 /** Mirror `EXPORT_FORMATS` / `EXPORT_TASK_STATUSES` of @spoor/shared (ADR-0041). */
 export const EXPORT_FORMATS = ['markdown'] as const
 export const EXPORT_TASK_STATUSES = ['queued', 'running', 'ready', 'failed', 'expired'] as const
+export const AUTH_CHALLENGE_PURPOSES = [
+  'login_second_factor',
+  'passkey_login',
+  'passkey_register',
+  'reauth',
+] as const
+/** The two values of @simplewebauthn's `CredentialDeviceType`. */
+export const PASSKEY_DEVICE_TYPES = ['singleDevice', 'multiDevice'] as const
+/** Mirrors `PASSKEY_TRANSPORTS` of @spoor/shared; spaces.test.ts pins it. */
+export const PASSKEY_TRANSPORTS = ['ble', 'cable', 'hybrid', 'internal', 'nfc', 'smart-card', 'usb'] as const
+/** Mirrors `AUTH_CHALLENGE_ATTEMPTS` of @spoor/shared; spaces.test.ts pins it. */
+export const AUTH_CHALLENGE_ATTEMPTS = 5
 
 // ---- custom column types -------------------------------------------------------------------------
 
@@ -109,6 +123,9 @@ const raw = (s: string) => sql.raw(s)
 const inList = (col: string, values: readonly string[]) =>
   raw(`${col} IN (${values.map((v) => `'${v}'`).join(',')})`)
 const emptyTextArray = sql`'{}'::text[]`
+/** A nullable column that holds a secret sealed by lib/secrets.ts (`SEALED_RE`). */
+const sealedOrNull = (col: string) =>
+  raw(`${col} IS NULL OR ${col} ~ '^v1\\.[A-Za-z0-9_-]{11}\\.[A-Za-z0-9_-]{16}\\.[A-Za-z0-9_-]+$'`)
 
 // ---- 2. identity and access ----------------------------------------------------------------------
 
@@ -143,12 +160,165 @@ export const sessions = pgTable(
     lastSeenAt: tstz().notNull().defaultNow(), // idle expiry: last_seen_at + 14 d
     expiresAt: tstz().notNull(), // absolute: created_at + 30 d
     userAgent: text(),
+    /** The last re-authentication of this session; it may change 2FA for `REAUTH_TTL_S` after it. */
+    reauthAt: tstz(),
   },
   (t) => [
     index('sessions_user_idx').on(t.userId),
     index('sessions_expires_idx').on(t.expiresAt),
     check('sessions_user_agent_check', raw('length(user_agent) <= 300')),
   ],
+)
+
+/**
+ * TOTP of a user (docs/design/two-factor.md section 2). Both secrets are sealed (lib/secrets.ts) and bound to the user
+ * and this table. A setup writes only the `pending_` pair; confirming a code moves it into `secret_enc`, so a TOTP that
+ * is being replaced stays in force until the new one is proven. TOTP is on when `confirmed_at` is set.
+ */
+export const userTotp = pgTable(
+  'user_totp',
+  {
+    userId: uuid()
+      .primaryKey()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    secretEnc: text(),
+    confirmedAt: tstz(),
+    /** The last accepted time step (unix time / 30): a code of this or an earlier step is a replay. */
+    lastStep: bigint({ mode: 'number' }),
+    pendingSecretEnc: text(),
+    pendingExpiresAt: tstz(),
+    createdAt: tstz().notNull().defaultNow(),
+  },
+  () => [
+    check('user_totp_secret_enc_check', sealedOrNull('secret_enc')),
+    check('user_totp_pending_secret_enc_check', sealedOrNull('pending_secret_enc')),
+    // a confirmed TOTP always has the step its confirming code used, so that code cannot be used again
+    check(
+      'user_totp_confirmed_check',
+      raw('(secret_enc IS NULL) = (confirmed_at IS NULL) AND (secret_enc IS NULL) = (last_step IS NULL)'),
+    ),
+    check('user_totp_pending_check', raw('(pending_secret_enc IS NULL) = (pending_expires_at IS NULL)')),
+    check('user_totp_not_empty_check', raw('secret_enc IS NOT NULL OR pending_secret_enc IS NOT NULL')),
+    check('user_totp_last_step_check', raw('last_step >= 0')),
+  ],
+)
+
+/** Passkeys: WebAuthn discoverable credentials. The public key is not secret. At most `PASSKEY_LIMIT` per user (service). */
+export const userPasskeys = pgTable(
+  'user_passkeys',
+  {
+    id: id(),
+    userId: uuid()
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    credentialId: text().notNull().unique('user_passkeys_credential_id_key'), // base64url, as the browser sends it
+    /** The host it was registered for. After a change of `SPOOR_PUBLIC_URL` the browser no longer offers it. */
+    rpId: text().notNull(),
+    publicKey: bytea().notNull(), // COSE
+    counter: bigint({ mode: 'number' }).notNull(),
+    transports: text().array().notNull().default(emptyTextArray),
+    deviceType: text({ enum: PASSKEY_DEVICE_TYPES }).notNull(),
+    backedUp: boolean().notNull(),
+    name: text().notNull(),
+    createdAt: tstz().notNull().defaultNow(),
+    lastUsedAt: tstz(),
+  },
+  (t) => [
+    index('user_passkeys_user_idx').on(t.userId),
+    check(
+      'user_passkeys_credential_id_check',
+      raw("length(credential_id) <= 1364 AND credential_id ~ '^[A-Za-z0-9_-]+$'"),
+    ),
+    check('user_passkeys_rp_id_check', raw('length(rp_id) BETWEEN 1 AND 253')),
+    check('user_passkeys_public_key_check', raw('octet_length(public_key) BETWEEN 1 AND 4096')),
+    check('user_passkeys_counter_check', raw('counter BETWEEN 0 AND 4294967295')),
+    check(
+      'user_passkeys_transports_check',
+      raw(`transports <@ ARRAY[${PASSKEY_TRANSPORTS.map((v) => `'${v}'`).join(',')}]::text[]`),
+    ),
+    check('user_passkeys_device_type_check', inList('device_type', PASSKEY_DEVICE_TYPES)),
+    check('user_passkeys_name_check', raw('length(name) BETWEEN 1 AND 100')),
+  ],
+)
+
+/** Single-use recovery codes: sha256 is enough, a code has 80 random bits. Used rows stay for the count. */
+export const userRecoveryCodes = pgTable(
+  'user_recovery_codes',
+  {
+    userId: uuid()
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    codeHash: bytea().notNull(), // sha256(normalised code)
+    createdAt: tstz().notNull().defaultNow(),
+    usedAt: tstz(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.userId, t.codeHash] }),
+    check('user_recovery_codes_code_hash_check', raw('octet_length(code_hash) = 32')),
+  ],
+)
+
+/**
+ * The state between two requests of a login, a passkey registration or a re-authentication. Found only by the cookie
+ * value, good for one purpose and 5 minutes; excluded from dumps. `session_id_hash` has no foreign key on purpose: a
+ * full restore truncates `sessions`, which Postgres refuses for a referenced table, and a row of a session that is gone
+ * is useless anyway (the session must be the request's own).
+ */
+export const authChallenges = pgTable(
+  'auth_challenges',
+  {
+    idHash: bytea().primaryKey(), // sha256(cookie value)
+    purpose: text({ enum: AUTH_CHALLENGE_PURPOSES }).notNull(),
+    /** Null only for `passkey_login`: who it is comes out of the passkey. */
+    userId: uuid().references(() => users.id, { onDelete: 'cascade' }),
+    sessionIdHash: bytea(),
+    /** base64url; on `login_second_factor` set when passkey options are asked for, and cleared by their use. */
+    webauthnChallenge: text(),
+    /** `users.password_changed_at` when the password was checked: a change since then ends the login. */
+    passwordChangedAt: tstz(),
+    attempts: smallint().notNull().default(0),
+    createdAt: tstz().notNull().defaultNow(),
+    expiresAt: tstz().notNull(), // created_at + 5 min
+  },
+  (t) => [
+    index('auth_challenges_user_idx').on(t.userId),
+    index('auth_challenges_expires_idx').on(t.expiresAt),
+    index('auth_challenges_anonymous_idx').on(t.createdAt).where(sql`purpose = 'passkey_login'`),
+    check('auth_challenges_purpose_check', inList('purpose', AUTH_CHALLENGE_PURPOSES)),
+    check('auth_challenges_user_check', raw("(user_id IS NULL) = (purpose = 'passkey_login')")),
+    check(
+      'auth_challenges_session_check',
+      raw("(session_id_hash IS NOT NULL) = (purpose IN ('passkey_register','reauth'))"),
+    ),
+    check(
+      'auth_challenges_webauthn_check',
+      raw(
+        "(webauthn_challenge IS NOT NULL OR purpose = 'login_second_factor') AND length(webauthn_challenge) <= 128",
+      ),
+    ),
+    check(
+      'auth_challenges_password_check',
+      raw("(password_changed_at IS NOT NULL) = (purpose = 'login_second_factor')"),
+    ),
+    check('auth_challenges_attempts_check', raw(`attempts BETWEEN 0 AND ${AUTH_CHALLENGE_ATTEMPTS}`)),
+  ],
+)
+
+/**
+ * Wrong second-factor codes of a user in a row, over all logins and sessions. Only a request that already knew the
+ * password adds to it, so a stranger cannot lock anyone out. A right code deletes the row. Excluded from dumps.
+ */
+export const secondFactorLocks = pgTable(
+  'second_factor_locks',
+  {
+    userId: uuid()
+      .primaryKey()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    failures: integer().notNull(),
+    lockedUntil: tstz(),
+    updatedAt: tstz().notNull().defaultNow(),
+  },
+  () => [check('second_factor_locks_failures_check', raw('failures >= 1'))],
 )
 
 export type InviteGrant = { project_id: string; role: (typeof ROLES)[number] }
@@ -1340,6 +1510,11 @@ export const judgeUsage = pgTable(
 export const TABLES = {
   users,
   sessions,
+  userTotp,
+  userPasskeys,
+  userRecoveryCodes,
+  authChallenges,
+  secondFactorLocks,
   invites,
   projects,
   memberships,

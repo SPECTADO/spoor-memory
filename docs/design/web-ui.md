@@ -29,14 +29,15 @@ Markdown (`img-src 'self' data:`; a blocked image shows its alt text as a link).
 
 ## 2. Routes
 
-SPA routes live under `/projects/...`, `/shared/...`, `/admin/...`, `/live`, `/login`, `/invite`, `/device`, `/account`; `/p/*` and `/api/*` belong to the server.
+SPA routes live under `/projects/...`, `/shared/...`, `/admin/...`, `/live`, `/login`, `/invite`, `/device`, `/two-factor`, `/account`; `/p/*` and `/api/*` belong to the server.
 `/shared/*` is the same route tree as `/projects/:slug/*` with the slug fixed to `_shared` (one `projectRoutes` array mounted twice; `useProjectSlug()` returns
 `params.slug ?? '_shared'`; a `projectPath(slug, …)` helper emits the right prefix).
 
 | route | page | who | data |
 |---|---|---|---|
-| `/login?next=` | Login form | public | `POST auth/login` |
-| `/invite` (token in `#fragment`) | Accept invite | public | `POST invites/preview`, `POST invites/accept` |
+| `/login?next=` | Login form. "Sign in with a passkey" below it, when `GET instance` says `passkeys` and `browserSupportsWebAuthn()` (the options are fetched on the click). A password of a user with 2FA answers `mfa_required`; the same page then shows the second step (§2.2) | public | `POST auth/login`, `POST auth/login/totp|recovery`, `POST auth/login/passkey[/options]`, `POST auth/passkey[/options]` |
+| `/invite` (token in `#fragment`) | Accept invite. After a reset of a user with 2FA (`login_required`) there is no session: the page goes to `/login` with "Password set. Log in to continue." | public | `POST invites/preview`, `POST invites/accept` |
+| `/two-factor?next=` | The setup screen of a user the 2FA policy covers who has none (§2.1). Outside the shell. Same settings as the account page, "Log out", and, when there is nothing to set up, a link back with a note: "is set up" when a policy covers the user, else "not required for you right now" | logged in | `GET me/two-factor` and the changes of §8 |
 | `/device` | Approve a CLI login: the user **types** the code from their terminal (a `?code=` parameter is ignored); shows project, requester IP, age, role and the client name labelled "reported by the requester (unverified)"; buttons **Approve read-only** (default focus), **Approve**, **Deny** ([auth-and-security.md](auth-and-security.md) §6) | logged in, member of the code's project | `GET device/lookup`, `POST device/approve|deny` |
 | `/` | redirect to `/projects` | logged in | |
 | `/projects` | Project list: cards with counts, review badge, your role and the embedding line (0.10, §8); "Shared knowledge" card; "Live" with the count of active sessions (links `/live`); "Live now", the running sessions grouped by project above the cards while any runs (0.10.1, §8); "New project" (IA) | logged in | `GET projects`, `GET live` |
@@ -59,8 +60,8 @@ SPA routes live under `/projects/...`, `/shared/...`, `/admin/...`, `/live`, `/l
 | `/projects/:slug/tokens` | Tokens (own; all for project admin) | member | `GET/POST/DELETE …/tokens` |
 | `/projects/:slug/members` | Members, roles and the library editor flag | project admin | `GET/POST/PUT/DELETE …/members` |
 | `/projects/:slug/settings` | Settings, export/import (with "Prepare Markdown zip"), delete. A project with `restored_from` shows the banner "Restored copy, delete when done" on every page of it (`ProjectScope`) | project admin | `PATCH projects/:slug`, `GET …/jobs`, `GET …/export`, `POST …/import`, `GET/POST …/exports`, `DELETE exports/:id` |
-| `/account` | Name, password, my API tokens across projects (list, revoke) | logged in | `PATCH me`, `POST me/password`, `GET …/tokens` of every visible project (own user tokens kept), `DELETE …/tokens/:id` |
-| `/admin/users` | Users | IA | `GET/PATCH/DELETE users` |
+| `/account` | Name, password, two-factor authentication (authenticator app, passkeys, recovery codes; §8), my API tokens across projects (list, revoke) | logged in | `PATCH me`, `POST me/password`, `GET me/two-factor` and the changes of §8, `GET …/tokens` of every visible project (own user tokens kept), `DELETE …/tokens/:id` |
+| `/admin/users` | Users, and the instance 2FA policy above the table | IA | `GET/PATCH/DELETE users`, `DELETE users/:id/two-factor`, `GET/PUT two-factor/policy` |
 | `/admin/invites` | Invites and reset invites | IA (PA sees own via project members page) | `GET/POST/DELETE invites` |
 | `/admin/projects` | Every project with counts, review total, embedding model and state (0.10); `?model=<tag>` filter; "New project" | IA | `GET/POST projects` |
 | `/admin/status` | Deployment status: version, embedding models with health, an Ollama card per Ollama provider (0.10), record counts, DB and table sizes, runtime; the one-click update (0.9, §8) | IA | `GET status`, `GET status/update`, `POST status/update/start`, `GET status/update/run`, `GET /healthz`, `GET embedding/pulls?open=true`, `POST embedding/providers/:id/probe` |
@@ -79,6 +80,7 @@ Deep links to an item are `…/i/<handle>` (stable) so URLs can be pasted in cha
 
 - The guard route's loader runs `queryClient.ensureQueryData(['me'])` (`GET /api/v1/me`). A 401 `unauthenticated` redirects to
   `/login?next=<current path and query>`. `next` is accepted only if it starts with a single `/`; anything else goes to `/projects`.
+- A user the 2FA policy covers who has no 2FA has `me.two_factor.setup_required` (a `me` without `two_factor` reads as off and not required). The guard then renders no other route: it redirects to `/two-factor?next=<path and query>`, because the server answers only the setup routes and the shell's queries would be refused. A 403 `two_factor_setup_required` on any request (the policy was switched on while the page was open) refetches `me` (`createQueryClient`), which brings the user here. The setup screen leaves, to `next`, only after a change has been shown to the user (the recovery codes saved), never by itself, so a refetch of `me` cannot take the codes away.
 - `/login`, `/invite` are outside the guard; `/device` is inside it (outside the shell), so an unauthenticated visitor logs in and returns to `/device`.
 - A global `QueryCache`/`MutationCache` `onError` treats any later 401 `unauthenticated` the same way: redirect to `/login?next=`, then clear the cache (the `['me']` query is left to the guard).
 - Role gates are `<RequireRole role="editor|admin|ia">` wrappers that read `me` and the project's effective `role` (from `GET projects/:slug`). Failing the gate renders the
@@ -88,6 +90,18 @@ Deep links to an item are `…/i/<handle>` (stable) so URLs can be pasted in cha
 - Every library control is gated by `useCan('library')`, which reads `ProjectJson.can_edit_library` from `GET projects/:slug` (true for IA, project admins and members with the flag; on `/shared` for IA and shared editors). It is never derived from the role or from `useCan('editor')`, because a viewer with the flag can edit the library and an editor without it cannot.
 - **Skills** (ADR-0044, 0.9): `/projects/:slug/skills` and `/shared/skills` (nav entry "Skills" after Library) reuse the space-generic list, item, editor and history pages, gated by the same `can_edit_library`. The human-only checks live in `src/lib/spaces.ts` (`humanOnly`, `writeGate`, `mayConflict`, `wikilinkFrom`, `danglingTarget`, `ALL_SPACES`), not in scattered `space === 'library'` tests. The editor adds **Name** (checked as typed with the shared `skillNameSchema`; it follows the title until typed) and **Description** (1 to 1,024 characters, with a counter), and on `/shared` the switch **Required in every project**; the keys travel in `extra`, a PATCH lays the changed keys over the stored extras, and a 409 `already_exists` or an `extra.*` issue lands on the field. A project's Skills page shows the **Shared skills** block (`SharedSkillsPanel`, `GET …/skills`): required skills "Always on" and locked, optional ones a switch that a project admin flips (it sends the whole `settings.skills.optional`, inert names kept; others see the state read-only), and a shared skill replaced by a project skill of the same name linked to it. `/shared/skills` and the item page mark a shared skill required or optional. The dashboard has a fifth card, the map draws skills as triangles, and search, project cards, the status table, pickers and the Markdown zip wording cover skills.
 - **Live** (0.9): nav entry "Live" (lucide `Radio`) right after Dashboard, on projects only. The dashboard's Status block starts with the tile "Agents live now" (`live_sessions`, hint "N working" from `live_working`), whose label links to the page; it is absent on `/shared` and when the server sends no count (an older server, or a project with live reporting off). Saving a change of `settings.live` invalidates `['live', slug]` and `['dashboard', slug]`, so the tile does not show its cached number for the rest of its 30 s.
+
+### 2.2 The second step of a login
+
+The same page `/login` shows it, with the same `next`; there is no route of its own, so a reload starts again with the password. The first of passkey, authenticator code,
+recovery code that `methods` lists is shown, the others are links ("Use a passkey instead"), and "Start again" returns to the password. Focus moves to the new step (the code
+field, or the passkey button). The code field has `inputmode="numeric"` and `autocomplete="one-time-code"`; `123 456` is accepted. Messages: a wrong or used code; `second_factor_locked`
+with the wait and "A passkey still works"; `totp_unavailable` drops the authenticator code from the offer and says why; an empty `methods` says to ask an instance admin to remove the 2FA.
+`challenge_expired` (5 minutes, five attempts, or a changed password) goes back to the password with a note and an empty password field; after the fifth wrong try
+the page does so by itself ("Too many wrong tries"), because the server has ended the login. After a recovery code a toast gives the number left.
+
+A passkey prompt the user closes (`NotAllowedError`, `AbortError`) is a quiet note, not an error; `InvalidStateError` when adding a passkey says the device has one already; any other
+failure of the browser prompt says the browser or device could not use a passkey. `lib/webauthn.ts` sorts them. The WebAuthn library loads with the pages that use it (`api/hooks.twoFactor.ts`), not with the shell.
 
 ## 3. Data fetching
 
@@ -99,7 +113,7 @@ Deep links to an item are `…/i/<handle>` (stable) so URLs can be pasted in cha
 - `['live', slug]` (`useLive`) refetches every 5 s (`LIVE_REFRESH_MS`, `staleTime` 0), paused in a hidden tab the same way; a failed refetch keeps the last answer on screen with "Could not refresh. Showing the last answer." and a Try again button.
 - Query keys: `['me']`, `['instance']`, `['projects']`, `['project', slug]`, `['dashboard', slug]`, `['items', slug, space, filters]`, `['item', slug, ref]`, `['edges', slug, ref]`,
   `['revisions', slug, ref]`, `['revision', slug, ref, n]`, `['search', slug, params]`, `['review', slug]`, `['review', slug, section]`, `['audit', slug, filters]`, `['members', slug]`,
-  `['tokens', slug]`, `['jobs', slug]`, `['users', filters]`, `['invites', filters]`, `['admin-jobs']`; also `['review', slug, 'counts']` (so `['review', slug]` refreshes counts and sections),
+  `['tokens', slug]`, `['jobs', slug]`, `['users', filters]`, `['invites', filters]`, `['admin-jobs']`, `['two-factor']` (the own 2FA state; deliberately not under `['me']`), `['two-factor-policy']`; also `['review', slug, 'counts']` (so `['review', slug]` refreshes counts and sections),
   `['context', slug, params]`, `['resolve', slug, ref]`, `['instance-audit', filters]`, `['invite-preview', token]`, `['device-lookup', code]`,
   `['backups']` (status, settings, list), `['backups','projects',backupId]`, `['backups','restore-status']`, `['export-tasks', slug]`, `['export-task', id]`,
   `['graph', slug, params]` (prefix `['graph', slug]`), `['related', slug, ref, limit]` (prefix `['related', slug]`), `['embedding']` (prefix of `['embedding','config']`,
@@ -114,7 +128,10 @@ Deep links to an item are `…/i/<handle>` (stable) so URLs can be pasted in cha
 | pin, unpin, verify, archive, restore, supersede, delete | the same set, plus `['projects']` (counts); delete removes `['item', slug, ref]` from the cache |
 | edge add / remove | `['edges', slug]`, `['graph', slug]`, `['related', slug]` (suggestions exclude linked items), `['dashboard', slug]` (link-health line); also `['review', slug]` for every remove and for an added `conflicts_with` |
 | review actions | `['review', slug]`, `['dashboard', slug]`, `['items', slug]`, `['projects']` (row removed optimistically, rolled back on error) |
-| login, invite accept, logout | the whole cache is cleared |
+| login (a finished one: not the answer `mfa_required`), the second step of a login, passkey sign-in, invite accept, logout | the whole cache is cleared |
+| a change of 2FA, re-authentication | the answer's `two_factor` (or `reauth_until`) is written into `['two-factor']`; `GET me` is fetched again once the change has been shown to the user. The TOTP secret and recovery codes come from mutations with `gcTime: 0` into component state and are never in a cache |
+| remove a user's 2FA | `['users']` |
+| save the 2FA policy | `['me']`, `['two-factor']` (its `required` decides whether the last method can be removed); the answer is written into `['two-factor-policy']` |
 | members, tokens, settings | their own key, `['project', slug]` |
 | backup settings, start, pin, verify, delete | `['backups']` (settings: the answer is also written into the cache first) |
 | one-click update ended (the progress dialog closed) | `['admin-update']` (the notice and the last run), `['backups']` (the new `pre-update` backup) |
@@ -151,7 +168,7 @@ The account menu is a disclosure (button + list, Esc and outside click close it)
 | history | `RevisionList`, `DiffView`, `FrontmatterDiff` |
 | review | `ReviewTabs`, `ReviewRow`, `ConflictRow`, `BulkBar`, `SupersedeDialog`, `PromoteRestoreDialog` |
 | admin | `UpdateConfirmDialog`, `UpdateProgressDialog` (0.9, one-click update on `/admin/status`, §8), `UsersTable`, `InviteDialog`, `InviteResultDialog` (link, shown once), `MembersTable`, `TokenTable`, `TokenCreateDialog`, `SecretOnceDialog`, `SettingsForm`, `EmbeddingPanel`, `ExportImportPanel`, `MarkdownZipSection`, `ExportTaskStatus`, `JobsTable`, `EmbeddingAdminPage` with `ProvidersTab`, `ProviderCard`, `ConfigFields`, `ModelsTable`, `AddProviderDialog`, `AddModelDialog`, `FailuresTab`, `PullsTab` (0.10, `pages/admin/embedding/`), `AuditTable`, `BackupsPage`, `BackupScheduleForm`, `RestoreDialog`, `ProjectsInBackupDialog`, `RestoredCopyBanner` (in `ProjectScope`) |
-| auth | `LoginForm`, `InviteForm`, `DeviceApprove` |
+| auth | `LoginForm`, `InviteForm`, `DeviceApprove`, `TwoFactorPanel` (account page and setup screen), `ReauthDialog` with `useReauthGate`, `TotpSetupDialog`, `AddPasskeyDialog`, `RecoveryCodesDialog`, `QrCode`, `TwoFactorPolicyCard` |
 
 ### 4.1 Markdown rendering
 
@@ -349,8 +366,18 @@ non-empty one, else Stale. Sections: `stale | archived | expiring | conflicts | 
 
 ## 8. Admin and settings pages
 
-- **Users** (`/admin/users`, IA): search box, table (name, email, flags, projects with roles, disabled). Row menu: toggle instance admin, toggle shared editor, disable/enable, delete (type the email), "Create reset
-  invite" (opens `InviteDialog` in reset mode: `reset_user_id` of that user, no grants or flags, checkbox "Also revoke this user's API tokens", checked by default). `last_admin` errors are shown inline.
+- **Account** (`/account`): after the password form, the section "Two-factor authentication" (`TwoFactorPanel`, also the body of the setup screen `/two-factor`). It shows the state (On/Off, and why a policy requires it),
+  then three parts. *Authenticator app*: set up or replace (`TotpSetupDialog`: the QR code drawn by `uqr` as inline SVG elements built by React, so the CSP needs nothing and there is no `dangerouslySetInnerHTML`,
+  always black on white; the secret as text in a `CopyField`; the code field; until a code is confirmed an old app keeps working), remove. `totp.available: false` shows why instead of a button (no `SPOOR_SECRETS_KEY`);
+  `state: unreadable` warns that the key is gone and names only what is possible: replace while a key is set, else ask an admin or add a passkey; remove when a passkey stays. *Passkeys*: the list (name, added, last used, "synced", "registered for another address" when not `usable`), remove, "Add a passkey"
+  (`AddPasskeyDialog`: a name, then the browser prompt); `passkeys.available: false` says passkeys need https with a domain name, or localhost; a browser without WebAuthn says so. *Recovery codes*: "N of 10 left", a warning
+  at 2 or fewer, "New recovery codes". "Remove" is hidden on the last method while `required`, with the reason; the confirmation says when 2FA goes off, and when only methods that do not work here would be left. Recovery codes (`RecoveryCodesDialog`) are shown once with Copy and "Download as text" and cannot be
+  closed before "I saved these codes" is ticked; they and the TOTP secret live in component state only.
+- **Re-authentication** (`ReauthDialog`, `useReauthGate().run(change)`): before every change, when `reauth_until` of `GET me/two-factor` is null or past, and again after any `reauth_required`; then the change runs by itself.
+  The dialog asks for the password and, when 2FA is on, a second factor (passkey, code or recovery code, whichever the user has); a wrong password sits on its field, a lock says how long, a refused authenticator code is cleared because it may have been used (by the login, for example). Cancelling leaves everything as it was.
+  The admin's "Remove 2FA" on the users page uses the same gate.
+- **Users** (`/admin/users`, IA): the instance 2FA policy first (`TwoFactorPolicyCard`: three radio buttons "Optional", "Required for instance admins", "Required for everyone" and "Save policy"; the two requiring ones are disabled while the admin has no 2FA on their own account, with a link to the account page; the server's `two_factor_off` is shown in words), then search box, table (name, email, flags, projects with roles, a 2FA badge, disabled). Row actions: toggle instance admin, toggle shared editor, disable/enable, delete (type the email), "Create reset
+  invite" (opens `InviteDialog` in reset mode: `reset_user_id` of that user, no grants or flags, checkbox "Also revoke this user's API tokens", checked by default), and "Remove 2FA" for other users who have it (a confirmation, then the admin's own password through `ReauthDialog`; the sessions of that user end). `last_admin` errors are shown inline.
 - **Invites** (`/admin/invites`, IA): filter by status; **New invite** dialog: optional email, grants (rows of project select + role), instance admin and shared editor toggles (IA only), expiry hours (1–720, default 168).
   `InviteResultDialog` shows the link `<origin>/invite#spi_…` in a `CopyField` with "Shown once; copy it now. There is no email." Revoke on open invites. Project admins create invites for their own projects from the
   Members page with the same dialog restricted to their projects, without instance flags, and with at least one grant required. Accepting an invite with the
@@ -458,7 +485,8 @@ Dark mode follows `prefers-color-scheme`: components use semantic token utilitie
 `pnpm e2e` at the repo root builds shared, server and web, then runs `packages/web/e2e` (Playwright, Chromium). `playwright.config.ts` starts the **built**
 server (`e2e/support/server.mjs`: `packages/server/dist` wired like `src/index.ts`, with the deterministic fake embedding model instead of e5) on a random
 port, on a database of its own (`<test db>_web_e2e_test`, dropped and created on every run, on the server of `pnpm test:db:up` or `DATABASE_URL`), with
-`SPOOR_ADMIN_*` set and the built SPA served from `packages/web/dist`.
+`SPOOR_ADMIN_*` set and the built SPA served from `packages/web/dist`. A second server of the same kind (the next port, database
+`<test db>_web_e2e_2fa_test`, public URL on `localhost`, a test `SPOOR_SECRETS_KEY`) serves `two-factor.spec.ts` alone.
 
 - `fullstack.spec.ts`, no mocks (BRIEF definition of done item 4, which includes this section's original smoke test): the bootstrap admin logs in and sees the
   project list → creates a project → creates an invite whose link a second browser context accepts → adds that user as a member → writes a memory, a
@@ -475,6 +503,12 @@ port, on a database of its own (`<test db>_web_e2e_test`, dropped and created on
   Then (0.10) the admin opens **Embedding** from the admin navigation and sees the page; with the e2e server's fixed fake registry it says the
   configuration is not available here, with a database registry it shows the provider cards and the Failures tab's empty state.
 - `embedding-projects.spec.ts` (0.10) mocks `/api/v1` in the page: the project cards' embedding line and state badges, the "Live" count, the admin projects list's model columns and `?model=` filter, and pinning a vendor model in Settings (the egress warning, the PATCH body).
+- `two-factor.spec.ts`, no mocks, with Chrome's virtual authenticator and codes computed from the secret the page shows: a user sets up an
+  authenticator app (the QR code under the real CSP), logs in with a code, which is refused the second time; a recovery code logs in once; a passkey
+  signs in without a password and as the second step; the admin can require 2FA only after adding a passkey of their own; a user without 2FA then
+  reaches only the setup screen and cannot remove their last factor; a reset invite leads to the login page and its second step; the admin removes a
+  user's 2FA, whose sessions end and whose old passkey no longer signs in; a server on an IP address does not offer passkeys. It has its own server
+  because its policy would lock out the users of the specs that run at the same time, and because passkeys do not work on `127.0.0.1`.
 - `foundation.spec.ts`, `browse.spec.ts`, `item.spec.ts` mock `/api/v1` in the page (keyboard use, phone width, dark mode, editor details).
 - `graph.spec.ts`, no mocks: the admin seeds a project (a decision, a memory that refines it, a dangling wikilink) through the API, opens the map, sees
   the nodes and the edge, opens a side card, closes it with Escape and reopens it with Enter, zooms with the wheel, pans by dragging the background

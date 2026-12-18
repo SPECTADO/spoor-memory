@@ -31,6 +31,7 @@ import type {
   EnabledModelsResponse,
   ExportTaskListResponse,
   ExportTaskResponse,
+  FactorAddedResponse,
   GraphParams,
   GraphResponse,
   HealthJson,
@@ -39,6 +40,7 @@ import type {
   InstanceJson,
   InstanceStatusJson,
   InviteAcceptBody,
+  InviteAcceptResponse,
   InviteCreateBody,
   InviteCreateResponse,
   InviteFilters,
@@ -74,6 +76,8 @@ import type {
   LiveEventsResponse,
   LiveResponse,
   LoginBody,
+  LoginCompleteResponse,
+  LoginResponse,
   MemberJson,
   MeResponse,
   ModelCreateRequest,
@@ -81,6 +85,11 @@ import type {
   ModelPatchBody,
   Page,
   PageParams,
+  PasskeyAddedResponse,
+  PasskeyAddRequest,
+  PasskeyAssertionRequest,
+  PasskeyCreationOptionsResponse,
+  PasskeyRequestOptionsResponse,
   PasswordChangeBody,
   ProjectCreateRequest,
   ProjectJobsJson,
@@ -103,6 +112,10 @@ import type {
   ProviderTestResponse,
   PullJson,
   PullsResponse,
+  ReauthRequest,
+  ReauthResponse,
+  RecoveryCodesResponse,
+  RecoveryLoginResponse,
   RelatedResponse,
   RelationKind,
   RequestFilters,
@@ -130,6 +143,10 @@ import type {
   TokenCreateRequest,
   TokenCreateResponse,
   TokenJson,
+  TotpSetupResponse,
+  TwoFactorChangeResponse,
+  TwoFactorPolicyJson,
+  TwoFactorStatusJson,
   UndraftedDecisionsResponse,
   UpdateRunResponse,
   UpdateStartedResponse,
@@ -147,19 +164,52 @@ const I = (slug: string, ref: string) => `${P(slug)}/items/${seg(ref)}`
 
 // ---- 1. auth, me, instance ---------------------------------------------------------------------------
 
-export const login = (body: LoginBody) => api<{ user: UserJson }>('/auth/login', { body })
+export const login = (body: LoginBody) => api<LoginResponse>('/auth/login', { body })
 export const logout = () => api<void>('/auth/logout', { method: 'POST' })
 export const getMe = (o: Sig = {}) => api<MeResponse>('/me', o)
 export const patchMe = (body: { name: string }) => api<{ user: UserJson }>('/me', { method: 'PATCH', body })
 export const changePassword = (body: PasswordChangeBody) => api<void>('/me/password', { body })
 export const getInstance = (o: Sig = {}) => api<InstanceJson>('/instance', o)
 
+// ---- 1.1 two-factor login and passkeys (two-factor.md section 6) ---------------------------------------
+
+/** Second step after `login` answered `mfa_required`; the challenge cookie travels by itself. */
+export const loginTotp = (code: string) => api<LoginCompleteResponse>('/auth/login/totp', { body: { code } })
+export const loginRecovery = (code: string) =>
+  api<RecoveryLoginResponse>('/auth/login/recovery', { body: { code } })
+export const loginPasskeyOptions = () =>
+  api<PasskeyRequestOptionsResponse>('/auth/login/passkey/options', { method: 'POST' })
+export const loginPasskey = (response: PasskeyAssertionRequest['response']) =>
+  api<LoginCompleteResponse>('/auth/login/passkey', { body: { response } })
+/** Login with a passkey alone. */
+export const passkeySignInOptions = () =>
+  api<PasskeyRequestOptionsResponse>('/auth/passkey/options', { method: 'POST' })
+export const passkeySignIn = (response: PasskeyAssertionRequest['response']) =>
+  api<LoginCompleteResponse>('/auth/passkey', { body: { response } })
+
+export const getTwoFactor = (o: Sig = {}) => api<TwoFactorStatusJson>('/me/two-factor', o)
+export const reauthPasskeyOptions = () =>
+  api<PasskeyRequestOptionsResponse>('/me/two-factor/reauth/passkey/options', { method: 'POST' })
+export const reauth = (body: ReauthRequest) => api<ReauthResponse>('/me/two-factor/reauth', { body })
+export const totpSetup = () => api<TotpSetupResponse>('/me/two-factor/totp/setup', { method: 'POST' })
+export const totpConfirm = (code: string) =>
+  api<FactorAddedResponse>('/me/two-factor/totp/confirm', { body: { code } })
+export const removeTotp = () => api<TwoFactorChangeResponse>('/me/two-factor/totp', { method: 'DELETE' })
+export const passkeyAddOptions = () =>
+  api<PasskeyCreationOptionsResponse>('/me/two-factor/passkeys/options', { method: 'POST' })
+export const addPasskey = (body: PasskeyAddRequest) =>
+  api<PasskeyAddedResponse>('/me/two-factor/passkeys', { body })
+export const removePasskey = (id: string) =>
+  api<TwoFactorChangeResponse>(`/me/two-factor/passkeys/${seg(id)}`, { method: 'DELETE' })
+export const newRecoveryCodes = () =>
+  api<RecoveryCodesResponse>('/me/two-factor/recovery-codes', { method: 'POST' })
+
 // ---- 2.1 invites -------------------------------------------------------------------------------------
 
 /** A read, but POST: the token goes in the body, never in a URL. */
 export const previewInvite = (token: string, o: Sig = {}) =>
   api<InvitePreview>('/invites/preview', { body: { token }, ...o })
-export const acceptInvite = (body: InviteAcceptBody) => api<{ user: UserJson }>('/invites/accept', { body })
+export const acceptInvite = (body: InviteAcceptBody) => api<InviteAcceptResponse>('/invites/accept', { body })
 export const listInvites = (f: InviteFilters = {}, o: Sig = {}) =>
   api<Page<InviteJson>>('/invites', { query: { ...f }, ...o })
 export const createInvite = (body: InviteCreateBody) => api<InviteCreateResponse>('/invites', { body })
@@ -174,6 +224,13 @@ export const patchUser = (id: string, body: UserPatchBody) =>
   api<AdminUserJson>(`/users/${seg(id)}`, { method: 'PATCH', body })
 export const deleteUser = (id: string, confirmEmail: string) =>
   api<void>(`/users/${seg(id)}`, { method: 'DELETE', query: { confirm: confirmEmail } })
+
+/** An instance admin removes all 2FA of another user (needs a recent re-authentication of the admin). */
+export const removeUserTwoFactor = (id: string) =>
+  api<AdminUserJson>(`/users/${seg(id)}/two-factor`, { method: 'DELETE' })
+export const getTwoFactorPolicy = (o: Sig = {}) => api<TwoFactorPolicyJson>('/two-factor/policy', o)
+export const putTwoFactorPolicy = (body: TwoFactorPolicyJson) =>
+  api<TwoFactorPolicyJson>('/two-factor/policy', { method: 'PUT', body })
 
 // ---- 3. device flow (browser side) -------------------------------------------------------------------
 

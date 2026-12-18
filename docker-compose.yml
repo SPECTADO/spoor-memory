@@ -58,7 +58,8 @@ services:
       SPOOR_PG_BIN_DIR: ${SPOOR_PG_BIN_DIR:-/usr/lib/postgresql/17/bin}
       # one-click update: empty = off; the same value reaches the updater service below
       SPOOR_UPDATER_SECRET: ${SPOOR_UPDATER_SECRET:-}
-      # encrypts provider API keys stored in the database (ADR-0067); empty = keys come from env only.
+      # encrypts provider API keys and authenticator-app secrets stored in the database (ADR-0067); empty = provider
+      # keys come from env only and no authenticator apps.
       # The _FILE variants read a mounted file (Docker secrets); set a variable or its _FILE, not both
       SPOOR_SECRETS_KEY: ${SPOOR_SECRETS_KEY:-}
       SPOOR_SECRETS_KEY_FILE: ${SPOOR_SECRETS_KEY_FILE:-}

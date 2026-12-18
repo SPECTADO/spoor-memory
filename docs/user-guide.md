@@ -8,8 +8,11 @@ mode. Terms are defined in [GLOSSARY.md](../GLOSSARY.md). Agents have their own 
 - **First admin**: the account made from `SPOOR_ADMIN_EMAIL` and `SPOOR_ADMIN_PASSWORD` (see [operations.md](operations.md)).
 - **Everyone else** gets an invite link (`/invite#spi_...`) from an admin. Open it, choose a name and password. There is no
   email: the admin copies the link to you. An invite for an email that already has an account is refused; ask to be added to the
-  project instead. A forgotten password is fixed by an instance admin creating a reset invite for you.
-- Sessions last 30 days and end after 14 idle days. Account (top right menu): your name, password and every API token you hold.
+  project instead. A forgotten password is fixed by an instance admin creating a reset invite for you. With two-factor
+  authentication on, you log in with the new password and your second step afterwards.
+- **With a passkey** you can sign in without typing a password: "Sign in with a passkey" on the login page (shown when the server's
+  address and your browser support it).
+- Sessions last 30 days and end after 14 idle days. Account (top right menu): your name, password, two-factor authentication (below) and every API token you hold.
 - The bottom of the left menu shows the versions, for example `Web 0.9.0 · Server 0.9.0`. If they differ after an upgrade, the
   line turns into a warning: press "Reload to update" to get the current web UI. An open page checks the server's version
   every 5 minutes. Each version links to its release on GitHub.
@@ -17,6 +20,37 @@ mode. Terms are defined in [GLOSSARY.md](../GLOSSARY.md). Agents have their own 
   release notes. Only an instance admin can update the server: from Admin, Status with one button when the operator has
   enabled one-click update (below, "Updating Spoor"), otherwise on the host. See [operations.md](operations.md) "Update check"
   to switch the check off.
+
+### Two-factor authentication and passkeys
+
+Account, **Two-factor authentication**, protects your login with a second step, so somebody who has your password still cannot get
+in. Your API tokens, your agents and the `spoor` CLI are not affected. You can use either method or both:
+
+- **Passkey** (recommended): your fingerprint, face or device PIN, or a security key. It also signs you in without a password, and a
+  fake login page cannot trick it. Press **Add a passkey**, give it a name such as "Work laptop" and follow your browser. You can have
+  up to 20, so add one per device. A passkey works only for the address it was made for; one made for an earlier address of your
+  Spoor is marked "registered for another address".
+- **Authenticator app**: a 6-digit code from an app on your phone. Press **Set up an authenticator app**, scan the QR code (or type
+  the key below it) and enter the code the app shows. Each code works once. To move to a new phone, press **Replace the app**; the
+  old one keeps working until you confirm the new one.
+
+With the first method you get **10 recovery codes**. Each logs you in once when you have lost your device. They are shown only then:
+copy or download them, keep them somewhere other than on that device, and tick "I saved these codes". **New recovery codes** replaces
+all of them; the page shows how many are left.
+
+**Logging in** then takes your password and one of your methods; links below the field switch to another one. You have 5 minutes and five
+tries, then you start again with the password. After ten wrong codes in a row codes are locked for a while (15 minutes, longer each
+time); a passkey still works. If you did not cause that yourself, somebody knows your password: change it. That stops them, but the
+lock runs its time; a reset invite from an instance admin ends it at once.
+
+**Changing anything here** asks for your password again and, when two-factor authentication is on, for your second step. That holds for
+10 minutes. Every change signs out your other sessions.
+
+**Lost your device?** Log in with a recovery code, remove the lost passkey or app and make new codes. Without a recovery code, ask an
+instance admin to remove your two-factor authentication; afterwards set it up again.
+
+Your instance may **require** it. If you have none yet, you then see only the setup page after logging in, until you have set up one
+method and saved your recovery codes; and you cannot remove your last method.
 
 ## 2. Roles
 
@@ -432,7 +466,12 @@ expire after 90 days. The page does not accept a code from a link, on purpose.
   settings name the model) and its embedding state (**ok**, or the same state as on the project cards); create a project.
   Opened from a model on the **Embedding** page, the list shows only the projects that use that model (Show all clears it).
 - **Users**: search, make someone instance admin or shared editor, disable, delete (type the email), **Create reset invite**
-  (optionally revoking their API tokens). The last admin cannot be removed.
+  (optionally revoking their API tokens). The last admin cannot be removed. The **2FA** column shows who has two-factor
+  authentication on. **Remove 2FA** is for somebody who lost their device and has no recovery code: it removes their app, passkeys and
+  recovery codes and ends their sessions, and asks for your own password and second step. If somebody else may know their password, also
+  send a reset invite. For your own account use the account page. Above the list you choose whether two-factor authentication is
+  **Optional**, **Required for instance admins** or **Required for everyone**; to require it you need it on your own account first, and lowering it
+  asks for your password and second step again. Users without it can then reach only its setup, from their next click. Tell them beforehand.
 - **Invites**: create a link with optional email, project roles, flags and expiry (default 7 days); copy it, it is shown once; revoke
   open ones. Project admins invite from their project's Members page, for their own project only.
 - **Status**: what the deployment runs and holds right now: version, embedding model, record counts, database, runtime.
@@ -484,7 +523,7 @@ or older than the database); ask whoever runs the server.
   password hashes); ask the operator to copy the backup directory off the server.
 - **Restore...** replaces the whole instance with that backup. Step 1 shows what the backup holds and the warnings (everything
   made since is lost, everyone is logged out; API tokens revoked or deleted since stay revoked, users disabled or deleted since
-  stay or come back disabled, and newer passwords are kept); step 2 asks you to type the phrase
+  stay or come back disabled, and newer passwords and everyone's two-factor settings are kept); step 2 asks you to type the phrase
   shown (`RESTORE 2026-11-20 03:00`) and your password; step 3 shows progress while the instance is in maintenance
   (every page says so) and sends you to the sign-in page when it is done. Spoor first makes a `pre-restore` backup, so a
   wrong restore can be undone by restoring that. It refuses when other Spoor containers use the database or when the backup is

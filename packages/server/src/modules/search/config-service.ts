@@ -59,6 +59,7 @@ import {
   secretOrigin,
 } from '../../lib/secrets.js'
 import type { EmbeddingProvider } from '../../ports.js'
+import { rekeyTotpSecrets } from '../auth/factors.js'
 import type { UserContext } from '../auth/index.js'
 import { rekeyJudgeSecret } from '../judge/service.js'
 import { lockAssignable, modelByTagFresh } from './assignable.js'
@@ -723,12 +724,25 @@ export class EmbeddingConfigService {
       })
       // the AI judge's key is sealed with the same key and rotates with it (project-links.md section 11)
       const judgeRekeyed = await rekeyJudgeSecret(tx, this.#opts.secrets)
+      // and so do the TOTP secrets of users (two-factor.md section 8)
+      const totpRekeyed = await rekeyTotpSecrets(tx, this.#opts.secrets)
+      const others = [
+        ...(judgeRekeyed ? ['the AI judge key'] : []),
+        ...(totpRekeyed ? [`${totpRekeyed} TOTP secret(s)`] : []),
+      ]
       await writeAudit(tx, webActor(ctx), {
         action: 'embedding.secrets_rekeyed',
-        summary: `${ctx.user.email} re-encrypted ${result.rekeyed} embedding provider key(s)${judgeRekeyed ? ' and the AI judge key' : ''}`,
-        data: { count: result.rekeyed, ...(judgeRekeyed ? { judge: judgeRekeyed } : {}) },
+        summary: [
+          `${ctx.user.email} re-encrypted ${result.rekeyed} embedding provider key(s)`,
+          ...others,
+        ].join(' and '),
+        data: {
+          count: result.rekeyed,
+          ...(judgeRekeyed ? { judge: judgeRekeyed } : {}),
+          ...(totpRekeyed ? { totp: totpRekeyed } : {}),
+        },
       })
-      return { rekeyed: result.rekeyed + judgeRekeyed }
+      return { rekeyed: result.rekeyed + judgeRekeyed + totpRekeyed }
     })
   }
 

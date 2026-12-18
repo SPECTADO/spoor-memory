@@ -164,7 +164,21 @@ review queue until a human runs the push with `--force` or aligns the file.
 **Invite**: A single-use, expiring link (`/invite#spi_…`) created by an admin; accepting it creates a user and grants project roles. There is no email. Only a **reset invite** (created by an instance admin for one named user) can change an existing
 user's password; any other invite for an existing account's email is refused.
 
-**Session**: A web login: a random cookie (`spoor_sid`, `__Host-spoor_sid` over https) whose sha256 is a `sessions` row. It ends at logout, after 30 days, after 14 idle days, or when the user's password is reset or the user is disabled or deleted. Sessions are for the web UI only; agents use **tokens**.
+**Session**: A web login: a random cookie (`spoor_sid`, `__Host-spoor_sid` over https) whose sha256 is a `sessions` row. It ends at logout, after 30 days, after 14 idle days, when the user's password is reset or the user is disabled or deleted, and, except the current one, when the password or the **two-factor authentication** changes. Sessions are for the web UI only; agents use **tokens**.
+
+**Two-factor authentication** (2FA): A web login that needs a second step after the password: a code of an **authenticator app**, a **passkey** or a **recovery code**. It is on for a user who has at least one **factor**. Tokens, agents and the CLI are not affected. Avoid: MFA, two-step verification.
+
+**Factor**: What turns **two-factor authentication** on: a confirmed **authenticator app** or a **passkey**. **Recovery codes** are not a factor; they go with the last one.
+
+**Authenticator app** (TOTP): An app that computes a 6-digit code every 30 seconds from a secret it shares with the server. One per user; each code works once. The secret is stored encrypted under `SPOOR_SECRETS_KEY`.
+
+**Passkey**: A key pair on a device, in a password manager or on a security key, unlocked with biometrics or a PIN. It is a second step, or a whole login without a password. Bound to the host of `SPOOR_PUBLIC_URL`; the server keeps only the public key.
+
+**Recovery code**: One of 10 single-use codes for a login without the device. Shown once, stored as sha256.
+
+**Re-authentication**: Confirming the password (and second step) again before a change of **two-factor authentication**. Good for 10 minutes in that **session**; a login does not count.
+
+**Two-factor policy**: The instance setting `off`, `admins` or `all` (web UI: Optional, Required for instance admins, Required for everyone). A covered user without 2FA reaches only its setup.
 
 **Effective role**: The project role a request acts with: the membership role (`admin` for an **instance admin** without one), capped by a token's read-only cap. In the **shared space**, which has no members, the web UI shows `admin` for an instance admin, `editor` for a **shared editor** and `viewer` for everyone else.
 

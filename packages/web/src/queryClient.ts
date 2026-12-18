@@ -14,14 +14,18 @@ const STARTING_RETRIES = 24 // 2 minutes at 5 s
 
 /** Defaults of docs/design/web-ui.md §3. */
 export function createQueryClient(opts: QueryClientOptions = {}): QueryClient {
-  const unauth = (err: unknown, key?: readonly unknown[]) => {
-    if (!(err instanceof ApiError) || err.code !== 'unauthenticated') return
+  const onError = (err: unknown, key?: readonly unknown[]) => {
+    if (!(err instanceof ApiError)) return
+    // the instance policy now wants 2FA from this user (it changed while the page was open): `GET /me` carries
+    // `two_factor.setup_required`, and the route guard then shows only the setup page (two-factor.md section 9)
+    if (err.code === 'two_factor_setup_required') void client.invalidateQueries({ queryKey: qk.me() })
+    if (err.code !== 'unauthenticated') return
     if (key && key[0] === qk.me()[0]) return
     opts.onUnauthenticated?.()
   }
-  return new QueryClient({
-    queryCache: new QueryCache({ onError: (err, query) => unauth(err, query.queryKey) }),
-    mutationCache: new MutationCache({ onError: (err) => unauth(err) }),
+  const client: QueryClient = new QueryClient({
+    queryCache: new QueryCache({ onError: (err, query) => onError(err, query.queryKey) }),
+    mutationCache: new MutationCache({ onError: (err) => onError(err) }),
     defaultOptions: {
       queries: {
         staleTime: 30_000,
@@ -40,4 +44,5 @@ export function createQueryClient(opts: QueryClientOptions = {}): QueryClient {
       mutations: { retry: false },
     },
   })
+  return client
 }

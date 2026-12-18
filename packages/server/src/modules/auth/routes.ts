@@ -1,12 +1,15 @@
 /**
  * Cookie routes of the auth module, mounted at /api/v1 (api.md sections 1, 2.1, 2.2).
- * Parsing and status codes only; the logic is in service.ts and invites.ts.
+ * Parsing and status codes only; the logic is in service.ts and invites.ts. The second step of a login, passkeys and
+ * the 2FA of an account are in two-factor-routes.ts.
  */
 import {
   INVITE_STATUSES,
+  type InviteAcceptResponse,
   inviteAcceptRequest,
   inviteCreateRequest,
   invitePreviewRequest,
+  type LoginResponse,
   loginRequest,
   mePatchRequest,
   passwordChangeRequest,
@@ -18,10 +21,12 @@ import type { ServerDeps } from '../../lib/deps.js'
 import { paginationQuery } from '../../lib/pagination.js'
 import { readJson, readQuery, uuidOr404 } from '../../lib/validate.js'
 import type { AppEnv } from '../../types.js'
+import { clearChallengeCookie, setChallengeCookie } from './challenges.js'
 import type { InviteService } from './invites.js'
 import { requireInstanceAdmin, requireUser } from './middleware.js'
 import type { AuthService, UserService } from './service.js'
 import { clearSessionCookie, setSessionCookie } from './sessions.js'
+import { loginRequestContext } from './two-factor-routes.js'
 
 export interface AuthRouteServices {
   auth: AuthService
@@ -40,14 +45,15 @@ export function authRoutes(deps: ServerDeps, s: AuthRouteServices) {
       // ---- 1. auth ----
       .post('/auth/login', async (c) => {
         const body = await readJson(c, loginRequest)
-        const { user, sid } = await s.auth.login(
-          body.email,
-          body.password,
-          c.req.header('user-agent'),
-          c.get('sessionIdHash'),
-        )
-        setSessionCookie(c, config, sid)
-        return c.json({ user })
+        const req = loginRequestContext(c, config)
+        const result = await s.auth.login(body.email, body.password, req)
+        if ('mfa' in result) {
+          setChallengeCookie(c, config, result.cookie)
+          return c.json(result.mfa satisfies LoginResponse)
+        }
+        if (req.challenge) clearChallengeCookie(c, config)
+        setSessionCookie(c, config, result.sid)
+        return c.json({ user: result.user } satisfies LoginResponse)
       })
       .post('/auth/logout', async (c) => {
         requireUser(c)
@@ -55,7 +61,11 @@ export function authRoutes(deps: ServerDeps, s: AuthRouteServices) {
         clearSessionCookie(c, config)
         return c.body(null, 204)
       })
-      .get('/me', async (c) => c.json(await s.auth.me(requireUser(c).user)))
+      .get('/me', async (c) => {
+        const { user } = requireUser(c)
+        const twoFactor = c.get('twoFactor') ?? { enabled: false, setup_required: false }
+        return c.json(await s.auth.me(user, twoFactor))
+      })
       .patch('/me', async (c) => {
         const ctx = requireUser(c)
         const body = await readJson(c, mePatchRequest)
@@ -77,7 +87,7 @@ export function authRoutes(deps: ServerDeps, s: AuthRouteServices) {
         const body = await readJson(c, inviteAcceptRequest)
         const { user, sid } = await s.invites.accept(body, c.req.header('user-agent'))
         if (sid) setSessionCookie(c, config, sid)
-        return c.json({ user }, 201)
+        return c.json({ user, login_required: sid === null } satisfies InviteAcceptResponse, 201)
       })
       .get('/invites', async (c) => {
         const ctx = requireUser(c)

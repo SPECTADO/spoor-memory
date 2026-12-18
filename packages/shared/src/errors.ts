@@ -17,10 +17,16 @@ export const ERROR_STATUS = {
   plain_http_secret: 400,
   /** A write whose title, body or extras look like they hold a credential (auth-and-security.md section 19). */
   secret_detected: 400,
+  /** Two-factor login: the state between two steps is missing, expired or used up; start that flow again. */
+  challenge_expired: 400,
   // 401
   unauthenticated: 401,
   invalid_credentials: 401,
   invalid_token: 401,
+  /** A wrong or already used TOTP code, recovery code or passkey answer, after the password. */
+  invalid_second_factor: 401,
+  /** A login with a passkey alone failed; deliberately without the reason. */
+  invalid_passkey: 401,
   // 403
   forbidden: 403,
   forbidden_role: 403,
@@ -35,6 +41,10 @@ export const ERROR_STATUS = {
   confirmation_failed: 403,
   /** `POST /p/:slug/api/live` while the project's `live.enabled` is off (0.9); the reporter pauses for an hour. */
   live_disabled: 403,
+  /** The instance policy wants 2FA and the user has none: only the setup routes answer. */
+  two_factor_setup_required: 403,
+  /** A change of 2FA without a recent re-authentication of this session. */
+  reauth_required: 403,
   // 404
   not_found: 404,
   user_not_found: 404,
@@ -93,6 +103,16 @@ export const ERROR_STATUS = {
   proposal_state: 409,
   /** Proposals (0.11): accepting would duplicate an item of the target; `details.handle` names it. */
   proposal_duplicate: 409,
+  /** Removing the last factor of a user the instance policy covers. */
+  last_factor: 409,
+  /** An action that needs 2FA on the own account (new recovery codes, switching the policy on). */
+  two_factor_off: 409,
+  /** The stored TOTP secret cannot be decrypted (the secrets key is gone); use another method. */
+  totp_unavailable: 409,
+  /** Passkeys need https with a domain name, or localhost, in `SPOOR_PUBLIC_URL`. */
+  passkeys_unavailable: 409,
+  /** The user already has the maximum of passkeys. */
+  passkey_limit: 409,
   // 413
   payload_too_large: 413,
   zip_limits: 413,
@@ -105,6 +125,8 @@ export const ERROR_STATUS = {
   // 429
   /** Too many live events from one token within a minute (0.9). */
   rate_limited: 429,
+  /** Too many wrong second-factor codes of this user; `Retry-After` and `details.retry_after_s`. Passkeys still work. */
+  second_factor_locked: 429,
   // 501
   /**
    * A route this server has, but not with this configuration: the embedding admin routes without the database

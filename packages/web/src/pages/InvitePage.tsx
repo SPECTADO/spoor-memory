@@ -12,6 +12,7 @@ import type { InvitePreview } from '../api/types'
 import { CenteredPage } from '../components/CenteredPage'
 import { dateTime } from '../lib/format'
 import { Alert, Badge, Button, ErrorState, Input, issuesByField, SkeletonRows } from '../ui'
+import type { LoginLocationState } from './LoginPage'
 
 /** `spi_…` from a fragment, a pasted link, or a pasted bare token. */
 export function extractInviteToken(text: string): string | null {
@@ -104,7 +105,16 @@ function AcceptForm({ token, invite }: { token: string; invite: InvitePreview })
       reset
         ? { token, password }
         : { token, password, name: name.trim(), ...(lockedEmail ? {} : { email: email.trim() }) },
-      { onSuccess: () => navigate('/projects', { replace: true }) },
+      {
+        onSuccess: (r) =>
+          // a reset of a user with 2FA (or of a disabled one) creates no session: the password alone is not a login
+          r.login_required
+            ? navigate('/login', {
+                replace: true,
+                state: { notice: 'password_set' } satisfies LoginLocationState,
+              })
+            : navigate('/projects', { replace: true }),
+      },
     )
   }
 

@@ -22,7 +22,8 @@ RUN pnpm --filter @spoor/server deploy --prod /out \
  && cp -r packages/server/drizzle /out/drizzle \
  && cp -r packages/server/scripts /out/scripts \
  && test -f /out/dist/index.js \
- && test -f /out/dist/updater.js
+ && test -f /out/dist/updater.js \
+ && test -f /out/dist/reset-two-factor.js
 
 # ---- model: bake the embedding weights, then prove they load offline --------------------------
 FROM build AS model

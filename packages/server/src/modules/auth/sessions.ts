@@ -3,7 +3,7 @@
  * sha256(cookie value), so a DB leak yields no usable session.
  */
 
-import { cleanLine } from '@spoor/shared'
+import { cleanLine, type MeTwoFactorJson, policyCovers } from '@spoor/shared'
 import { and, eq, gt, ne, sql } from 'drizzle-orm'
 import type { Context } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
@@ -12,6 +12,7 @@ import { sessions, users } from '../../db/schema.js'
 import type { AuthUser } from '../../lib/auth-context.js'
 import { randomSecret, sha256 } from '../../lib/crypto.js'
 import type { DbOrTx } from '../../lib/db.js'
+import { policyOf, STORED_POLICY, TWO_FACTOR_ON } from './factors.js'
 
 export const SESSION_ABSOLUTE_DAYS = 30
 export const SESSION_IDLE_DAYS = 14
@@ -66,12 +67,13 @@ export async function createSession(
 
 /**
  * The live session's user: absolute expiry, idle expiry and a not-disabled user. `last_seen_at` is
- * written at most every 5 minutes.
+ * written at most every 5 minutes. Whether 2FA is on and whether the instance policy asks for it is read in the same
+ * statement, never cached: a policy change or a promotion to admin counts at the next request.
  */
 export async function loadSession(
   db: DbOrTx,
   sid: string,
-): Promise<{ user: AuthUser; idHash: Buffer } | null> {
+): Promise<{ user: AuthUser; idHash: Buffer; twoFactor: MeTwoFactorJson } | null> {
   const idHash = sha256(sid)
   const rows = await db
     .select({
@@ -81,6 +83,8 @@ export async function loadSession(
       isAdmin: users.isAdmin,
       sharedEditor: users.sharedEditor,
       disabledAt: users.disabledAt,
+      twoFactorOn: TWO_FACTOR_ON,
+      policy: STORED_POLICY,
       lastSeenStale: sql<boolean>`${sessions.lastSeenAt} < now() - make_interval(mins => ${SESSION_TOUCH_MINUTES})`,
     })
     .from(sessions)
@@ -99,7 +103,13 @@ export async function loadSession(
     await db.update(sessions).set({ lastSeenAt: sql`now()` }).where(eq(sessions.idHash, idHash))
   }
   const { id, email, name, isAdmin, sharedEditor } = row
-  return { user: { id, email, name, isAdmin, sharedEditor }, idHash }
+  const enabled = row.twoFactorOn === true
+  const covered = policyCovers(policyOf(row.policy), { is_admin: isAdmin })
+  return {
+    user: { id, email, name, isAdmin, sharedEditor },
+    idHash,
+    twoFactor: { enabled, setup_required: covered && !enabled },
+  }
 }
 
 export async function deleteSession(db: DbOrTx, idHash: Buffer): Promise<void> {

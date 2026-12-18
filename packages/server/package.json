@@ -26,6 +26,7 @@
     "@hono/node-server": "2.1.5",
     "@huggingface/transformers": "4.3.1",
     "@modelcontextprotocol/server": "2.4.0",
+    "@simplewebauthn/server": "14.2.0",
     "@spoor/shared": "workspace:*",
     "drizzle-orm": "0.45.4",
     "fflate": "0.8.3",
