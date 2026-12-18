@@ -6,6 +6,8 @@ All notable changes. Format after Keep a Changelog; versions follow semver.
 
 ### Security
 
+- **Invisible characters.** The byte order mark and the other zero-width characters in the sources are written as `\u`
+  escapes, as the bidirectional controls were in 0.12.1. `pnpm lint` now fails on any raw one in a tracked file.
 - **Web UI dependency.** `react-router` 7.18.7 (was 7.18.4) fixes GHSA-2rq8-3rm6-2w8f and GHSA-qhgm-jj2j-75wj, both rated high.
   Both concern server rendering, which Spoor does not use (the web UI is a static single-page app), so the risk was low.
 - **Development tools.** `vite` 8.3.8 (was 8.3.4) fixes GHSA-p4f5-76q4-ffq7, critical, for a dev server exposed to the network
