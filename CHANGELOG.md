@@ -4,11 +4,13 @@ All notable changes. Format after Keep a Changelog; versions follow semver.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-18
+
 Two-factor login and passkeys for the web UI. Nothing changes until somebody turns it on. Migration 0025 is one-way.
 
 ### Upgrade notes
 
-Full notes: operations.md §7, "Upgrading to the next version". In short:
+Full notes: operations.md §7, "Upgrading to 0.13". In short:
 
 - **Migration 0025** adds five tables and the column `sessions.reauth_at`. Rolling back means restoring the backup taken before
   the upgrade.
@@ -17,6 +19,7 @@ Full notes: operations.md §7, "Upgrading to the next version". In short:
 - **Passkeys need https with a domain name** (or `localhost`) in `SPOOR_PUBLIC_URL`. Changing that host later makes existing
   passkeys unusable.
 - **Proxy.** When you rate-limit logins, add `POST /api/v1/auth/passkey/options`.
+- **CLI.** Install the matching CLI (`npm i -g spoor-memory@0.13.0`); it has no change of its own.
 - **API clients of the cookie API.** `POST /auth/login` answers `{mfa_required: true, …}` without a session for a user with 2FA.
   `POST /invites/accept` now also answers `login_required`. Tokens, MCP and the CLI are unchanged.
 

@@ -360,12 +360,13 @@ and once the CLI matches, the session start in a repo whose committed `.claude/s
 `spoor init` runs `spoor init` itself (0.11.1) and names the files to commit; new hooks take effect in the session after that.
 With `SPOOR_AUTO_INIT=0`, in CI, and with a CLI before 0.11.1 it asks for `spoor init` instead.
 
-**Upgrading to the next version (two-factor login and passkeys).** Back up first, as always (the one-click update makes a
+**Upgrading to 0.13 (two-factor login and passkeys; ADR-0087).** Back up first, as always (the one-click update makes a
 `pre-update` backup itself). Nothing changes until somebody turns it on: everyone logs in as before, and the policy starts as "Optional".
 
 - *Migration 0025* adds five tables and one column, runs at startup and is one-way: rolling back means restoring the backup taken before
   the upgrade, without the two-factor settings made since.
 - *Secrets key.* Authenticator apps need `SPOOR_SECRETS_KEY` (section 3); passkeys need https with a domain name (section 4).
+- *CLI.* Install `spoor-memory@0.13.0`, the version of the server; it has no change of its own.
 - *Proxy.* When you rate-limit logins at the proxy, add `POST /api/v1/auth/passkey/options` (section 4).
 - *Requiring it.* An instance admin turns on 2FA on their own account first, then chooses the policy on Admin, Users. It counts at
   the next request: a covered user without 2FA can then reach only its setup. Tokens, agents and the CLI keep working. Lowering

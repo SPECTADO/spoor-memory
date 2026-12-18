@@ -1,6 +1,6 @@
 # Two-factor authentication and passkeys
 
-Status: implemented (unreleased). Brief agreed 2026-12-17 between the owner (Ladislav Soukup) and Claude.
+Status: implemented, 0.13.0 (2026-12-18). Brief agreed 2026-12-17 between the owner (Ladislav Soukup) and Claude.
 
 ## 1. Brief
 
