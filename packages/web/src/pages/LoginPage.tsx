@@ -112,7 +112,7 @@ function PasswordStep({
       {
         onSuccess: (r) => {
           if (isMfaRequired(r)) onSecondStep(r.methods)
-          else navigate(next, { replace: true })
+          else void navigate(next, { replace: true })
         },
       },
     )
@@ -260,7 +260,9 @@ function SecondStep({
     setCode('')
     setProblem(null)
   }
-  const done = () => navigate(next, { replace: true })
+  const done = () => {
+    void navigate(next, { replace: true })
+  }
   const failed = (m: SecondFactorMethod) => (e: unknown) => {
     if (isApiError(e, 'challenge_expired')) return onRestart(EXPIRED_TEXT)
     if (isApiError(e, 'invalid_second_factor') && ++wrongTries.current >= AUTH_CHALLENGE_ATTEMPTS) {
