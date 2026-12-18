@@ -12,7 +12,7 @@ describe('splitFrontmatter', () => {
     expect(p.body).toBe('# H\n\nbody\n')
   })
   it('handles BOM, CRLF, trailing blanks on the fence, empty frontmatter and no frontmatter', () => {
-    expect(splitFrontmatter('﻿---\r\ntitle: X\r\n---\r\nbody').data).toEqual({ title: 'X' })
+    expect(splitFrontmatter('\uFEFF---\r\ntitle: X\r\n---\r\nbody').data).toEqual({ title: 'X' })
     expect(splitFrontmatter('--- \ntitle: X\n---\nbody\n')).toEqual({
       data: { title: 'X' },
       body: 'body\n',

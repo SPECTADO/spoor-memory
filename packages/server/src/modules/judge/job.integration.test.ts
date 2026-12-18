@@ -446,7 +446,7 @@ describe('link-judge job', () => {
     expect(j.reason.length).toBeLessThanOrEqual(200)
     expect(j.reason).toContain('Line one Line two')
     expect(j.reason).toContain('<img src=x onerror=alert(1)>')
-    expect(cleanReason('a\r\nb\tc​d')).toBe('a b c d')
+    expect(cleanReason('a\r\nb\tc\u200Bd')).toBe('a b c d')
     expect(cleanReason(' '.repeat(5))).toBe('')
   })
 

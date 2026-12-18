@@ -12,7 +12,7 @@ describe('stripControl', () => {
   })
 
   it('keeps ordinary text, accents, emoji and zero-width joiners', () => {
-    const s = 'Příliš žluťoučký kůň 👩‍💻 ok'
+    const s = 'Příliš žluťoučký kůň 👩\u200D💻 ok'
     expect(stripControl(s)).toBe(s)
   })
 
