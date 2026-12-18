@@ -4,6 +4,15 @@ All notable changes. Format after Keep a Changelog; versions follow semver.
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-18
+
+A patch release: no critical or high `pnpm audit` advisory is left, and the reliability findings of the CI-based
+SonarQube scan are fixed. No migration and no setting change.
+
+### Upgrade notes
+
+- **CLI.** Install the matching CLI (`npm i -g spoor-memory@0.13.1`); it has no change of its own.
+
 ### Security
 
 - **Invisible characters.** The byte order mark and the other zero-width characters in the sources are written as `\u`
@@ -13,6 +22,11 @@ All notable changes. Format after Keep a Changelog; versions follow semver.
 - **Development tools.** `vite` 8.3.8 (was 8.3.4) fixes GHSA-p4f5-76q4-ffq7, critical, for a dev server exposed to the network
   (ours listens on `localhost`). `cross-spawn` is pinned to 7.1.2 by an override (pulled in by the MCP client used in tests):
   GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh and GHSA-w3gc-668g-rf8f, Windows only. Neither reaches the image or the npm package.
+
+### Changed
+
+- **Reliability findings.** The web UI marks the `navigate()` calls it does not wait for, and the CLI mirror and the package
+  smoke test sort with an explicit code-unit order, the same order as before. No behaviour change.
 
 ## [0.13.0] - 2026-12-18
 
