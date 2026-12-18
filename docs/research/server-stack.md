@@ -114,7 +114,7 @@ const files = unzipSync(buf, { filter: f => {
 - gray-matter 4.0.3: last release 2021-04-24, CJS, depends on js-yaml ^3 (old major), no round-trip of comments/ordering on `stringify`. Recommendation: `yaml` 2.9.1 (active, `Document` API preserves comments and key order, needed for `spoor adr import` writing `spoor_id` back into user files) with a 15-line splitter:
 ```ts
 import { parse, parseDocument } from 'yaml'
-const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(src.replace(/^﻿/, ''))
+const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(src.replace(/^\uFEFF/, ''))
 const data = m ? parse(m[1], { schema: 'core' }) : {}   // core schema: no timestamps surprises
 const body = m ? m[2] : src
 // write back: const doc = parseDocument(m[1]); doc.set('spoor_id', id); out = `---\n${doc.toString()}---\n${body}`

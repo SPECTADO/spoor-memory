@@ -34,7 +34,7 @@ const firstLine = (s: string) => s.split('\n')[0]?.slice(0, 200) ?? 'invalid YAM
 
 /** Split `---\n<yaml>\n---\n<body>` (a leading BOM is dropped). */
 export function splitFrontmatter(content: string): SplitMarkdown {
-  const src = content.replace(/^﻿/, '')
+  const src = content.replace(/^\uFEFF/, '')
   const m = FM_RE.exec(src)
   if (!m) return { data: {}, body: src, hasFrontmatter: false }
   const yamlText = m[1] ?? ''

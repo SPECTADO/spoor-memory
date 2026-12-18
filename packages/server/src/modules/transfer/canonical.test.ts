@@ -46,7 +46,7 @@ describe('serializeMarkdown / readMarkdown', () => {
 
   it('treats a file without frontmatter as all body and accepts BOM and empty frontmatter', () => {
     expect(splitMarkdown('# Title\ntext', 'x.md')).toEqual({ fm: {}, body: '# Title\ntext' })
-    expect(splitMarkdown('﻿---\na: 1\n---\nb', 'x.md')).toEqual({ fm: { a: 1 }, body: 'b' })
+    expect(splitMarkdown('\uFEFF---\na: 1\n---\nb', 'x.md')).toEqual({ fm: { a: 1 }, body: 'b' })
     expect(splitMarkdown('---\n---\nbody', 'x.md')).toEqual({ fm: {}, body: 'body' })
   })
 

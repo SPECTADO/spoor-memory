@@ -8,7 +8,7 @@
 import { isMap, parseDocument } from 'yaml'
 import { isSpoorId } from './safety.js'
 
-const FM_RE = /^(﻿?)---[ \t]*(\r?\n)(?:([\s\S]*?)\r?\n)?(---[ \t]*(?:\r?\n|$))/
+const FM_RE = /^(\uFEFF?)---[ \t]*(\r?\n)(?:([\s\S]*?)\r?\n)?(---[ \t]*(?:\r?\n|$))/
 
 interface Fm {
   bom: string
@@ -73,7 +73,7 @@ export function insertSpoorId(content: string, id: string): string {
   const fm = splitRaw(content)
   if (!fm) {
     const nl = content.includes('\r\n') ? '\r\n' : '\n'
-    const bom = content.startsWith('﻿') ? '﻿' : ''
+    const bom = content.startsWith('\uFEFF') ? '\uFEFF' : ''
     return `${bom}---${nl}spoor_id: ${id}${nl}---${nl}${content.slice(bom.length)}`
   }
   const before = parseMap(fm.yaml)
