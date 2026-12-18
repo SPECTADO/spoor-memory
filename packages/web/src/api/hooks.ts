@@ -158,9 +158,12 @@ export function useLogin() {
   })
 }
 
+/**
+ * No cache clearing here: `useSignOut` clears it after leaving the page. Cleared first, the auth guard sees the ended
+ * session and sends the user to `/login?next=<this page>`, so the next login lands back there.
+ */
 export function useLogout() {
-  const qc = useQueryClient()
-  return useMutation({ mutationFn: E.logout, onSettled: () => qc.clear() })
+  return useMutation({ mutationFn: E.logout })
 }
 
 export function usePatchMe() {

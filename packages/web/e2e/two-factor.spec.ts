@@ -119,8 +119,7 @@ async function expectLoggedIn(page: Page): Promise<void> {
 async function logOut(page: Page, user: { name: string }): Promise<void> {
   await page.getByRole('button', { name: user.name }).click()
   await page.getByRole('button', { name: 'Log out' }).click()
-  // the guard may see the cleared session before the menu navigates, and then adds ?next=
-  await expect(page).toHaveURL(/\/login(?:\?next=[^&]*)?$/)
+  await expect(page).toHaveURL('/login')
 }
 
 const reauthDialog = (page: Page) => page.getByRole('dialog', { name: 'Confirm it is you' })

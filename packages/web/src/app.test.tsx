@@ -247,6 +247,29 @@ describe('app shell', () => {
     expect(router.state.location.pathname).toBe('/login')
     expect(api.find('POST', '/api/v1/auth/logout')).toHaveLength(1)
   })
+
+  it('logging out lands on a plain /login, also when the guard sees the ended session first', async () => {
+    mockApi({
+      'GET /api/v1/me': [[200, meFixture()], apiError(401, 'unauthenticated')],
+      'GET /api/v1/account': [200, {}],
+      'POST /api/v1/auth/logout': [204],
+    })
+    const { router, qc } = renderApp('/account')
+    // the cache may be emptied only once the app has left the page: emptied earlier, the guard refetches `me`, gets 401
+    // and sends the user to /login?next=/account, whichever of the two navigations wins the race
+    const clearedOn: string[] = []
+    const clear = qc.clear.bind(qc)
+    qc.clear = () => {
+      clearedOn.push(router.state.location.pathname)
+      clear()
+    }
+    await userEvent.click(await screen.findByRole('button', { name: /Ann/ }))
+    await userEvent.click(screen.getByRole('button', { name: 'Log out' }))
+    expect(await screen.findByRole('heading', { name: 'Log in' })).toBeInTheDocument()
+    expect(router.state.location.pathname).toBe('/login')
+    expect(router.state.location.search).toBe('')
+    expect(clearedOn).toEqual(['/login'])
+  })
 })
 
 describe('library nav', () => {
