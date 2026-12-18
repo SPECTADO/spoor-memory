@@ -4,6 +4,14 @@ All notable changes. Format after Keep a Changelog; versions follow semver.
 
 ## [Unreleased]
 
+### Security
+
+- **Web UI dependency.** `react-router` 7.18.7 (was 7.18.4) fixes GHSA-2rq8-3rm6-2w8f and GHSA-qhgm-jj2j-75wj, both rated high.
+  Both concern server rendering, which Spoor does not use (the web UI is a static single-page app), so the risk was low.
+- **Development tools.** `vite` 8.3.8 (was 8.3.4) fixes GHSA-p4f5-76q4-ffq7, critical, for a dev server exposed to the network
+  (ours listens on `localhost`). `cross-spawn` is pinned to 7.1.2 by an override (pulled in by the MCP client used in tests):
+  GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh and GHSA-w3gc-668g-rf8f, Windows only. Neither reaches the image or the npm package.
+
 ## [0.13.0] - 2026-12-18
 
 Two-factor login and passkeys for the web UI. Nothing changes until somebody turns it on. Migration 0025 is one-way.
