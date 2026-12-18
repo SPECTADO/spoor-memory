@@ -206,7 +206,40 @@ export interface InstanceJson {
   public_url: string
   providers: { name: string; tag: string; dims: number; remote: boolean }[]
   default_provider: string
+  /** Passkeys work under this instance's `SPOOR_PUBLIC_URL`: the login page may offer them. */
+  passkeys: boolean
 }
+
+// ---- two-factor login and passkeys (docs/design/two-factor.md section 6) ------------------------------
+
+export type {
+  AdminUserJson,
+  FactorAddedResponse,
+  InviteAcceptResponse,
+  LoginCompleteResponse,
+  LoginResponse,
+  MeTwoFactorJson,
+  MfaRequiredResponse,
+  PasskeyAddedResponse,
+  PasskeyAddRequest,
+  PasskeyAssertionRequest,
+  PasskeyCreationOptionsResponse,
+  PasskeyJson,
+  PasskeyRequestOptionsResponse,
+  ReauthRequest,
+  ReauthResponse,
+  RecoveryCodeRequest,
+  RecoveryCodesResponse,
+  RecoveryLoginResponse,
+  SecondFactorMethod,
+  TotpCodeRequest,
+  TotpSetupResponse,
+  TotpState,
+  TwoFactorChangeResponse,
+  TwoFactorPolicy,
+  TwoFactorPolicyJson,
+  TwoFactorStatusJson,
+} from '@spoor/shared'
 
 // ---- invites and users (api.md §2) -------------------------------------------------------------------
 
@@ -249,11 +282,6 @@ export interface InviteCreateResponse {
 }
 export interface InviteFilters extends PageParams {
   status?: InviteStatus
-}
-export interface AdminUserJson extends UserJson {
-  disabled_at: string | null
-  created_at: string
-  memberships: MeResponse['memberships']
 }
 export interface UserFilters extends PageParams {
   q?: string

@@ -62,7 +62,7 @@ secret value) and exits 1.
 |---|---|---|
 | `DATABASE_URL` | required | runtime role connection string (`NOSUPERUSER`). Compose builds it |
 | `DATABASE_MIGRATE_URL` | unset | superuser URL used once for `CREATE EXTENSION vector, unaccent` and a `GRANT CREATE`. Unset: the extensions must already exist and the runtime role needs `CREATE` on the database |
-| `SPOOR_PUBLIC_URL` | `http://localhost:3000` | the origin users type, no path. Drives the CSRF origin check, the MCP endpoint's `Origin` check (section 7, "Upgrading to 0.9"), cookie flags (`https` gives `Secure` and `__Host-` cookies), invite and device links and install.md. Never derived from the `Host` header, so a mismatch breaks logins (section 8) |
+| `SPOOR_PUBLIC_URL` | `http://localhost:3000` | the origin users type, no path. Drives the CSRF origin check, the MCP endpoint's `Origin` check (section 7, "Upgrading to 0.9"), cookie flags (`https` gives `Secure` and `__Host-` cookies), the host passkeys are bound to (section 4, "Passkeys need TLS"), invite and device links and install.md. Never derived from the `Host` header, so a mismatch breaks logins (section 8) |
 | `SPOOR_PORT`, `SPOOR_HOST` | `3000`, `0.0.0.0` | listen port and address inside the container |
 | `SPOOR_ADMIN_EMAIL`, `SPOOR_ADMIN_PASSWORD`, `SPOOR_ADMIN_NAME` | required on an empty database; name `Admin` | bootstrap instance admin; password 12 to 256 characters |
 | `LOG_LEVEL` | `info` | `trace` `debug` `info` `warn` `error` `fatal`; JSON lines on stdout, secrets redacted, no request bodies |
@@ -82,7 +82,7 @@ secret value) and exits 1.
 | `SPOOR_BACKUP_DIR` | compose: `/var/lib/spoor/backups` (named volume `spoor-backups`) | the backup directory (ADR-0038): `backups/<id>/` bundles, `exports/` (Markdown zips, safety archives), `.tmp/`. Unset = backups unavailable; the app still runs. A bind mount must be writable by uid 1000 (the image's `node` user). Scheduled backups stay off until an instance admin enables them on `/admin/backups` |
 | `SPOOR_PG_BIN_DIR` | `/usr/lib/postgresql/17/bin` in the image | pg_dump, pg_restore and psql (major 17); unset = PATH. Tools older than the database server make backups unavailable |
 | `SPOOR_UPDATER_SECRET` | unset | switches one-click update on (section 7): the secret the app shows the updater, at least 32 characters (`openssl rand -hex 32`); a shorter one is a configuration error. Compose gives the same value to both services. Unset: the app never calls an updater |
-| `SPOOR_SECRETS_KEY` | unset | encrypts the embedding-provider API keys and the AI judge's API key (0.11) that instance admins store in the database (ADR-0067). At least 32 random bytes as base64, base64url or hex (`openssl rand -base64 32`); a passphrase or a shorter value is a configuration error. Unset: provider keys come from env only. See "Secrets key" below |
+| `SPOOR_SECRETS_KEY` | unset | encrypts the embedding-provider API keys and the AI judge's API key (0.11) that instance admins store in the database (ADR-0067), and the authenticator-app secrets of users; unset, nobody can set up an authenticator app. At least 32 random bytes as base64, base64url or hex (`openssl rand -base64 32`); a passphrase or a shorter value is a configuration error. Unset: provider keys come from env only. See "Secrets key" below |
 | `SPOOR_SECRETS_KEY_PREVIOUS` | unset | the key before the last rotation, still read until "Re-encrypt"; needs `SPOOR_SECRETS_KEY` and must differ from it. See "Secrets key" below |
 | `SPOOR_UPDATER_URL` | `http://updater:8765` | where the updater listens (http or https); the default is the compose service on the internal `updater` network. Not passed through by the repository's compose file |
 | `SPOOR_WEB_DIR`, `SPOOR_MIGRATIONS_DIR` | set by the image | only for runs outside the image |
@@ -114,6 +114,8 @@ Fixed on purpose: port 8765, the state directory `/state`, the Docker socket pat
 
 ### Secrets key
 
+The key protects two things in the database: API keys of providers, and the authenticator-app secrets of users.
+
 Spoor 0.10 lets instance admins store embedding-provider API keys in the database (Admin, Embedding). They are
 encrypted with AES-256-GCM under `SPOOR_SECRETS_KEY` and bound to the provider and the host they are sent to
 (auth-and-security.md §16). You need the key only to store keys in the database: Ollama, keyless OpenAI-compatible
@@ -125,6 +127,11 @@ rotated with the others: **Re-encrypt** on Admin, Embedding re-encrypts the judg
 judge works only with a provider that needs no key (Ollama, a keyless OpenAI-compatible server). The AI judge is off until an
 admin enables a provider AND a project switches it on; it sends item text of such projects to the provider you configure
 (auth-and-security.md §18), so a hosted provider means that text leaves your network.
+
+**Authenticator apps need the key.** The server must be able to read a user's TOTP secret to check a code, so it is stored
+encrypted under the same key. Without `SPOOR_SECRETS_KEY` nobody can set up an authenticator app; passkeys work without it.
+If the key is lost or replaced without the rotation below, the apps already set up stop working: their users log in with a
+passkey or a recovery code, or an admin removes their two-factor authentication ("Two-factor authentication" in section 8).
 
 **Setup.**
 
@@ -141,15 +148,20 @@ app containers on one database, give every one the same key.
 key. A backup restored on an instance with another key (or without one) works, but its stored provider keys are
 unreadable: those providers show "re-enter the key" and their embeddings wait until you set the right key or enter the
 provider keys again. Store the secrets key where you store backup credentials, **as long as you keep backups made with
-it**. A lost key cannot be recovered; enter the provider keys again.
+it**. A lost key cannot be recovered; enter the provider keys again, and users set up their authenticator apps again.
 
 **Rotation.**
 
 1. On every app container set `SPOOR_SECRETS_KEY_PREVIOUS` to the old key and `SPOOR_SECRETS_KEY` to a new one, and
-   restart them. Keys under the old key keep working (the key id says which key opens them).
+   restart them. Keys under the old key keep working (the key id says which key opens them). A `docker-compose.yml` that
+   `install.sh` wrote before this version passes only `SPOOR_SECRETS_KEY` to the app, and the one-click update does not
+   change that file: run `install.sh` again first (it keeps your `.env`), or add the line
+   `SPOOR_SECRETS_KEY_PREVIOUS: ${SPOOR_SECRETS_KEY_PREVIOUS:-}` next to `SPOOR_SECRETS_KEY`.
 2. When every container runs with the new key, press **Re-encrypt** on Admin, Embedding (or
    `POST /api/v1/embedding/secrets/rekey`). It re-encrypts only the keys still on the previous key; the page shows how
    many remain. Re-encryption never happens on its own at startup, so a container still on the old key is not broken.
+   **Do not remove `SPOOR_SECRETS_KEY_PREVIOUS` before this step**: the authenticator apps of all users would stop working.
+   The number on the page includes their secrets; the step re-encrypts them too.
 3. Keep the old key with the backups made before the rotation. Only one previous key is read at a time: to restore a
    backup made two rotations ago, set that backup's key as `SPOOR_SECRETS_KEY_PREVIOUS` for the restore, then press
    Re-encrypt.
@@ -179,8 +191,15 @@ docker compose --profile caddy up -d
 - allow request bodies up to 50 MB (project import);
 - do not buffer responses under `/p/*/mcp`, and keep idle timeouts above 60 s;
 - append the client address to `X-Forwarded-For` and set `SPOOR_TRUST_PROXY` (below);
-- rate-limit there, the app has no limiter. First `POST /p/*/device/code` (a few per minute per IP), then `POST /api/v1/auth/login`
-  and `POST /api/v1/invites/*`. Without a limit a flood of device codes only evicts older pending codes, but it slows legitimate logins.
+- rate-limit there, the app has no limiter. First `POST /p/*/device/code` (a few per minute per IP), then `POST /api/v1/auth/login`,
+  `POST /api/v1/auth/passkey/options` (public, writes a row per call, at most 10,000 rows) and `POST /api/v1/invites/*`. Without a limit a flood of device codes only evicts older pending codes, but it slows legitimate logins.
+
+**Passkeys need TLS and a domain name.** Browsers allow passkeys only on https with a domain name, or on `localhost`. With plain http
+or an IP address in `SPOOR_PUBLIC_URL` the login page does not offer them and the account page says why; authenticator apps work
+everywhere. A passkey belongs to the host of `SPOOR_PUBLIC_URL`. **Changing that host makes every existing passkey unusable** (a new
+port or a path in front of it does not). Users who have only passkeys then need a recovery code or an admin, so before you move to
+another domain, ask them to add an authenticator app or to have their recovery codes at hand, and check your own account first. Moving
+back to the old host makes the old passkeys work again.
 
 ### SPOOR_TRUST_PROXY
 
@@ -201,7 +220,8 @@ for two layers: the built-in bundles, and a copy of them off the machine, which 
 
 - `database.dump`: `pg_dump -Fc` of schemas `public` and `drizzle`, run by the app with the runtime role and the `postgresql-client-17`
   tools in the image (`SPOOR_PG_BIN_DIR`). It holds users (password hashes), token hashes, embeddings, history and the audit log;
-  it leaves out the contents of sessions, device codes, the request log, resource samples and live agent sessions, and (0.10) the
+  it also holds users' passkeys (public keys), recovery codes (hashes) and authenticator-app secrets (encrypted, as below);
+  it leaves out the contents of sessions, device codes, unfinished two-factor logins, the request log, resource samples and live agent sessions, and (0.10) the
   ephemeral embedding state: model health, the last Ollama probe and the Ollama pulls. Provider and model settings are in it, with
   provider API keys only in their encrypted form (section 3, "Secrets key"). Treat it as a secret. The web UI
   has **no download** for it.
@@ -272,7 +292,9 @@ container on the same database first (the restore refuses with `other_instances`
 connection open, so an idle container is seen too). Credentials are not rewound: tokens revoked since the backup stay
 revoked, users disabled since stay disabled, newer passwords are kept, used or revoked invites stay unusable; for a backup
 of the same instance, tokens deleted since come back revoked and users deleted since come back disabled (re-enable or
-delete them under Admin, Users). The live backup schedule is kept, also when the app dies after the commit (the next start
+delete them under Admin, Users). Two-factor authentication is not rewound either: every user the instance knows keeps exactly the
+passkeys, authenticator app and recovery codes they have now, so a removed passkey does not come back and 2FA that was turned on
+since stays on; for a backup of the same instance the 2FA policy stays as well. The live backup schedule is kept, also when the app dies after the commit (the next start
 writes it back). If the restore fails, the transaction
 rolls back and the database is as it was; if the process dies in the middle, `restore-state.json` in `SPOOR_BACKUP_DIR` and
 the next start tell whether it finished (`done`) or not (`interrupted`, nothing changed). A failure after the commit (a
@@ -306,7 +328,9 @@ after the restore; when it used a key this instance does not have, either enter 
 key as `SPOOR_SECRETS_KEY_PREVIOUS` (and restart) before or after the restore. An instance without any `SPOOR_SECRETS_KEY`
 sets that key as `SPOOR_SECRETS_KEY` instead (startup refuses `SPOOR_SECRETS_KEY_PREVIOUS` alone). The AI judge's key follows the same rules: unreadable after a restore it shows "cannot be decrypted" on Admin, AI judge, the judge stays off, and entering the key again fixes it. Until then the affected providers show
 `secret_unavailable`: their projects search full-text only and new chunks wait as pending. The same holds for a dump restored by hand or on
-another instance.
+another instance. Users who come only from the backup of another instance bring their authenticator-app secrets along; without that
+key these apps do not work, and the users need a passkey (same host only), a recovery code or an admin. A dump restored by hand with
+`pg_restore` is taken as it is: factors removed since come back, so check Admin, Users afterwards.
 
 `--role=spoor_app` keeps the runtime role as owner of every restored object. After a restore of a dump taken on an older version the
 app migrates forward at startup. Test a restore once on a scratch machine before you need it.
@@ -335,6 +359,18 @@ releases: after the upgrade, every session start whose CLI differs from the serv
 and once the CLI matches, the session start in a repo whose committed `.claude/settings.json` or `.mcp.json` is from an older
 `spoor init` runs `spoor init` itself (0.11.1) and names the files to commit; new hooks take effect in the session after that.
 With `SPOOR_AUTO_INIT=0`, in CI, and with a CLI before 0.11.1 it asks for `spoor init` instead.
+
+**Upgrading to 0.13 (two-factor login and passkeys; ADR-0087).** Back up first, as always (the one-click update makes a
+`pre-update` backup itself). Nothing changes until somebody turns it on: everyone logs in as before, and the policy starts as "Optional".
+
+- *Migration 0025* adds five tables and one column, runs at startup and is one-way: rolling back means restoring the backup taken before
+  the upgrade, without the two-factor settings made since.
+- *Secrets key.* Authenticator apps need `SPOOR_SECRETS_KEY` (section 3); passkeys need https with a domain name (section 4).
+- *CLI.* Install `spoor-memory@0.13.0`, the version of the server; it has no change of its own.
+- *Proxy.* When you rate-limit logins at the proxy, add `POST /api/v1/auth/passkey/options` (section 4).
+- *Requiring it.* An instance admin turns on 2FA on their own account first, then chooses the policy on Admin, Users. It counts at
+  the next request: a covered user without 2FA can then reach only its setup. Tokens, agents and the CLI keep working. Lowering
+  the policy asks for the admin's password and second step again.
 
 **Upgrading to 0.12 (secret guard on writes, same-text check, recall eval; ADR-0084, ADR-0085).** Back up first, as always
 (the one-click update makes a `pre-update` backup itself). Nothing else is required.
@@ -912,7 +948,33 @@ responses (`request_id`) and in the UI's error panels, so a user report maps to 
 | `spoor adr import` or `spoor docs import` says `server busy` or the server answers `503 busy` | more repo pushes or imports ran at once than `SPOOR_PUSH_CONCURRENCY` allows (default 3 per project, `max(it, SPOOR_DB_POOL_MAX - 2)` in all). The CLI waits `Retry-After` and tries again up to 5 times in a row (300 s of waiting at most), then stops with the number of files remaining; run the same command again to resume. Two people importing the same project, or an import plus a busy hook sweep, is the usual cause; raise the variable only with a larger `SPOOR_DB_POOL_MAX` and enough CPU for the embedding model. An import from a checkout that is still running keeps `.spoor/import.lock`: one import per checkout |
 | imported ADRs or docs are found by words but not by meaning yet | imports store items at once and embed later (`Spoor-Defer-Embedding`, also any `adr/import` of more than 10 files); the `embed-pending` job fills them every minute, in batches it sizes per model (16 with the local model). A few hundred files take several minutes. Check Admin, Jobs: it needs `SPOOR_JOBS=on` in at least one container; Run now starts it. Until then the results show `embedding_pending` |
 | import is rejected `payload_too_large` or `zip_limits` | upload over 50 MB or archive over its caps; export with `history=0` |
-| lost admin password | another instance admin creates a reset invite for you (Admin, Users). If none exists: stop the app and set `users.is_admin` on a user with `psql`, or restore a backup |
+| a user lost their phone or passkey | a recovery code logs them in; without one, an instance admin removes their 2FA; for the last admin there is a container command. See "Two-factor authentication" below |
+| the login page offers no "Sign in with a passkey" | `SPOOR_PUBLIC_URL` is plain http or an IP address (section 4), or the browser has no passkey support |
+| a passkey worked before and no longer does | the host of `SPOOR_PUBLIC_URL` changed; the account page marks such passkeys "registered for another address". Add a new one, remove the old |
+| codes from an authenticator app are always wrong | the clock: a code is good for its 30 seconds and the one before and after. Check the time of the phone and of the server. A code also works only once |
+| "Too many wrong codes" at login | 10 wrong codes in a row lock that user's code entry for 15 minutes, doubling up to 24 hours. Only somebody who knows the password can cause it, so look for `user.second_factor_locked` in Admin, Instance audit and change the password if it was not the user. A passkey still works; a reset invite ends the lock, a password change does not |
+| "Your authenticator app cannot be used on this server" | `SPOOR_SECRETS_KEY` is missing or is not the key the secret was stored under (section 3). Set the right key again, as `SPOOR_SECRETS_KEY` or as `SPOOR_SECRETS_KEY_PREVIOUS` |
+| lost admin password | another instance admin creates a reset invite for you (Admin, Users). With 2FA on you still need your second factor afterwards. If none exists: stop the app and set `users.is_admin` on a user with `psql`, or restore a backup |
+
+**Two-factor authentication: a lost device.** In this order:
+
+1. The user logs in with the password and a **recovery code**, then removes the lost passkey or app on their account page and makes
+   new recovery codes. Another passkey or app works as well.
+2. Without any of these, an instance admin opens Admin, Users and presses **Remove 2FA** for that user (the admin confirms with their
+   own password and second factor). This removes the app, all passkeys and recovery codes and ends the user's sessions; API tokens
+   stay. The password alone then logs in. If somebody else may know that password, also send a reset invite: while the policy
+   requires 2FA, whoever logs in first can set up their own second factor. Make sure the request really comes from the user.
+3. The **last instance admin** has nobody to ask. Whoever can reach the host runs, while the server is running:
+
+   ```sh
+   docker compose exec app node dist/reset-two-factor.js ann@example.com
+   ```
+
+   It does the same as the button for one email address, and writes an audit row (`user.two_factor_reset`, actor `system`). Exit code
+   0 means done (also when 2FA was already off), 1 no such user or no usable database, 2 wrong usage. The password is not changed. If
+   it is lost too and nobody can create a reset invite, see "lost admin password" above.
+
+A password reset alone is not a way around a lost device: after a reset invite, a user with 2FA still needs the second step.
 
 **Embeddings stay pending** (0.10, embedding-providers.md §3 and §12). Since 0.10 a failing or slow chunk never blocks
 the chunks behind it: each request has its own timeout and batch size, a failing batch is split to find the chunk at

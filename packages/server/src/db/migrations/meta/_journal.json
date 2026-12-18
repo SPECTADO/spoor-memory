@@ -176,6 +176,13 @@
       "when": 1796996319880,
       "tag": "0024_edge_scope_on_cascade",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1797524575568,
+      "tag": "0025_two_factor",
+      "breakpoints": true
     }
   ]
 }

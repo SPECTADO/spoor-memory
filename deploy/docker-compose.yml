@@ -44,7 +44,8 @@ services:
       SPOOR_ADMIN_EMAIL: ${SPOOR_ADMIN_EMAIL:?set SPOOR_ADMIN_EMAIL in .env}
       SPOOR_ADMIN_PASSWORD: ${SPOOR_ADMIN_PASSWORD:?set SPOOR_ADMIN_PASSWORD in .env}
       SPOOR_TRUST_PROXY: ${SPOOR_TRUST_PROXY:-}
-      SPOOR_SECRETS_KEY: ${SPOOR_SECRETS_KEY:-} # encrypts provider API keys stored in the database (ADR-0067)
+      SPOOR_SECRETS_KEY: ${SPOOR_SECRETS_KEY:-} # encrypts provider API keys and authenticator-app secrets in the database (ADR-0067)
+      SPOOR_SECRETS_KEY_PREVIOUS: ${SPOOR_SECRETS_KEY_PREVIOUS:-} # the key before a rotation, until "Re-encrypt" (docs/operations.md, section 3)
       SPOOR_BACKUP_DIR: /var/lib/spoor/backups
       SPOOR_UPDATER_SECRET: ${SPOOR_UPDATER_SECRET:-} # one-click update: empty = off
     networks: [default, updater]

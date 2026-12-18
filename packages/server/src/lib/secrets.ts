@@ -1,5 +1,5 @@
 /**
- * Provider secrets at rest (docs/design/embedding-providers.md section 9, ADR-0067).
+ * Provider and TOTP secrets at rest (docs/design/embedding-providers.md section 9, two-factor.md section 4, ADR-0067).
  *
  * AES-256-GCM under a key derived by HKDF-SHA256 from `SPOOR_SECRETS_KEY`. Every ciphertext names its key by a
  * key id (kid) and is bound by its AAD to the provider row and the origin the secret is sent to, so a ciphertext
@@ -59,14 +59,20 @@ function derive(ikm: Buffer): DerivedKey {
   }
 }
 
-/** What a ciphertext is bound to: the provider row and where its secret is sent. */
+/**
+ * What a ciphertext is bound to: the provider row and where its secret is sent. A TOTP secret is sent nowhere: it is
+ * bound to its user (`providerId`), with the fixed kind `totp` and origin `login` (modules/auth/factors.ts).
+ */
 export interface SecretBinding {
   providerId: string
   kind: string
   /** `scheme://host:port` of the effective base URL ({@link secretOrigin}), or the fixed API origin of the kind. */
   origin: string
-  /** The table of the row, in the AAD. Default `embedding_providers`; the AI judge binds `judge_providers`. */
-  table?: 'embedding_providers' | 'judge_providers'
+  /**
+   * The table of the row, in the AAD. Default `embedding_providers`; the AI judge binds `judge_providers`, TOTP
+   * `user_totp`. The text for the existing tables must never change: stored secrets would no longer open.
+   */
+  table?: 'embedding_providers' | 'judge_providers' | 'user_totp'
 }
 
 /**

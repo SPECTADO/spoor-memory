@@ -57,3 +57,8 @@ export function safeNext(next: string | null | undefined, fallback = '/projects'
 
 export const loginPath = (next?: string) =>
   next && next !== '/' ? `/login?next=${encodeURIComponent(next)}` : '/login'
+
+/** The setup screen of a user the 2FA policy covers; `next` is where they were going. */
+export const TWO_FACTOR_PATH = '/two-factor'
+export const twoFactorPath = (next?: string) =>
+  next && next !== '/' ? `${TWO_FACTOR_PATH}?next=${encodeURIComponent(next)}` : TWO_FACTOR_PATH

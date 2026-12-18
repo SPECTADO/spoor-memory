@@ -7,7 +7,7 @@ import { render } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { createMemoryRouter, RouterProvider } from 'react-router'
 import { vi } from 'vitest'
-import type { MeResponse } from '../api/types'
+import type { MeResponse, TwoFactorStatusJson } from '../api/types'
 import { createQueryClient } from '../queryClient'
 import { createTestRouter } from '../router'
 import { ToastProvider } from '../ui'
@@ -73,10 +73,25 @@ export function mockApi(routes: Record<string, Reply | Reply[]>) {
 export function meFixture(
   over: Partial<MeResponse['user']> = {},
   memberships: MeResponse['memberships'] = [],
+  twoFactor?: MeResponse['two_factor'],
 ): MeResponse {
   return {
     user: { id: 'u1', email: 'ann@example.com', name: 'Ann', is_admin: false, shared_editor: false, ...over },
     memberships,
+    ...(twoFactor ? { two_factor: twoFactor } : {}),
+  }
+}
+
+/** `GET /me/two-factor` of a user with 2FA off, passkeys available and a secrets key; override what a test needs. */
+export function twoFactorFixture(over: Partial<TwoFactorStatusJson> = {}): TwoFactorStatusJson {
+  return {
+    enabled: false,
+    required: false,
+    reauth_until: null,
+    totp: { available: true, state: 'off', confirmed_at: null },
+    passkeys: { available: true, items: [] },
+    recovery_codes: { left: 0, total: 10 },
+    ...over,
   }
 }
 

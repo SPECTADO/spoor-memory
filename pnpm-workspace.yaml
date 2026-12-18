@@ -16,3 +16,9 @@ ignoredBuiltDependencies:
 # Needed by `pnpm deploy` on pnpm 10 (workspace deps become injected copies).
 # Drop this when moving to pnpm >= 12.2.
 injectWorkspacePackages: true
+
+# Security overrides of transitive dependencies; drop each when its parent ships the fixed version.
+# cross-spawn < 7.1.1 (via @modelcontextprotocol/client, tests only): GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh,
+# GHSA-w3gc-668g-rf8f, all Windows only.
+overrides:
+  "cross-spawn@<7.1.1": 7.1.2

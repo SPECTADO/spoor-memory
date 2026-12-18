@@ -21,6 +21,9 @@ import type {
 export const qk = {
   me: () => ['me'] as const,
   instance: () => ['instance'] as const,
+  /** The own two-factor state (`GET /me/two-factor`). */
+  twoFactor: () => ['two-factor'] as const,
+  twoFactorPolicy: () => ['two-factor-policy'] as const,
   invitePreview: (token: string) => ['invite-preview', token] as const,
   deviceLookup: (code: string) => ['device-lookup', code] as const,
 

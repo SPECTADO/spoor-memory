@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -234,6 +234,16 @@ describe('loadConfig', () => {
         SPOOR_SECRETS_KEY_PREVIOUS: other,
       })
       expect(ok.SPOOR_SECRETS_KEY_PREVIOUS).toBe(other)
+    })
+
+    // Compose hands over only what its file names: a key that stays in .env makes a rotation look finished while
+    // the stored secrets cannot be read any more
+    it.each(['docker-compose.yml', 'deploy/docker-compose.yml'])('%s passes both keys to the app', (file) => {
+      const compose = readFileSync(new URL(`../../../${file}`, import.meta.url), 'utf8')
+      const app = compose.split(/^ {2}(?=\w+:)/m).find((service) => service.startsWith('app:'))
+      for (const name of ['SPOOR_SECRETS_KEY', 'SPOOR_SECRETS_KEY_PREVIOUS']) {
+        expect(app).toContain(`      ${name}: \${${name}:-}`)
+      }
     })
 
     it('all four variables are secrets (SECRET_VARS plus the _FILE form)', () => {

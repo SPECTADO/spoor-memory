@@ -5,7 +5,7 @@
  * `queryClient.invalidateQueries` themselves.
  */
 
-import { isLiveStatus } from '@spoor/shared'
+import { isLiveStatus, isMfaRequired } from '@spoor/shared'
 import {
   type InfiniteData,
   keepPreviousData,
@@ -144,15 +144,26 @@ export const useInstance = () =>
     refetchInterval: 5 * 60_000,
   })
 
-/** On success the whole cache is dropped: nothing of a previous user may survive a login. */
+/**
+ * On a finished login the whole cache is dropped: nothing of a previous user may survive it. The answer
+ * `mfa_required` is no login yet (the second step follows, see hooks.twoFactor.ts), so the cache stays.
+ */
 export function useLogin() {
   const qc = useQueryClient()
-  return useMutation({ mutationFn: E.login, onSuccess: () => qc.clear() })
+  return useMutation({
+    mutationFn: E.login,
+    onSuccess: (r) => {
+      if (!isMfaRequired(r)) qc.clear()
+    },
+  })
 }
 
+/**
+ * No cache clearing here: `useSignOut` clears it after leaving the page. Cleared first, the auth guard sees the ended
+ * session and sends the user to `/login?next=<this page>`, so the next login lands back there.
+ */
 export function useLogout() {
-  const qc = useQueryClient()
-  return useMutation({ mutationFn: E.logout, onSettled: () => qc.clear() })
+  return useMutation({ mutationFn: E.logout })
 }
 
 export function usePatchMe() {
@@ -186,7 +197,7 @@ export const useInvitePreview = (token: string | null) =>
     staleTime: Number.POSITIVE_INFINITY,
   })
 
-/** Accepting logs the new user in (Set-Cookie): drop the cache like a login. */
+/** Accepting logs the new user in (Set-Cookie), unless `login_required` (a reset of a 2FA user): drop the cache. */
 export function useAcceptInvite() {
   const qc = useQueryClient()
   return useMutation({ mutationFn: E.acceptInvite, onSuccess: () => qc.clear() })

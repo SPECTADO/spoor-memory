@@ -69,6 +69,11 @@ export function createRoutes(qc: QueryClient): RouteObject[] {
           hydrateFallbackElement: <FullPageSpinner />,
           children: [
             { path: '/device', lazy: page(() => import('./pages/DevicePage'), 'DevicePage') },
+            // outside the shell: the shell's queries are refused while the policy wants 2FA set up
+            {
+              path: '/two-factor',
+              lazy: page(() => import('./pages/TwoFactorSetupPage'), 'TwoFactorSetupPage'),
+            },
             {
               element: <AppShell />,
               children: [

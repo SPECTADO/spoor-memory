@@ -47,7 +47,8 @@ RUN pnpm --filter @spoor/server deploy --prod /out \
  && cp -r packages/server/drizzle /out/drizzle \
  && cp -r packages/server/scripts /out/scripts \
  && test -f /out/dist/index.js \
- && test -f /out/dist/updater.js
+ && test -f /out/dist/updater.js \
+ && test -f /out/dist/reset-two-factor.js
 
 # ---- model: bake the embedding weights, then prove they load offline --------------------------
 FROM build AS model
@@ -411,6 +412,8 @@ Engine, Podman and rootless Docker (the last two are unsupported).
    `starting`, which the updater would read as a migration still running), `/api/*` and `/p/*` answer 503 `schema_newer`,
    and every other path a static page with the two ways out ([operations.md](../operations.md) §7). drizzle's migrator
    compares the same two numbers and would silently apply nothing. A full restore's startup steps pass the same guard.
+   Directly after the migrations the server applies the two-factor state a full restore carried over, if there is any
+   ([two-factor.md](two-factor.md) §8): at a start this finishes a restore whose process died after its commit.
    **Migrations** run as the runtime role, so it owns every object: check out **one dedicated** `pg` client (not the pool), take
    `SELECT pg_advisory_lock(hashtext('spoor-migrate'))` on it, run drizzle `migrate()` with a drizzle instance bound to that same client,
    `pg_advisory_unlock` on it, and release the client in `finally`. A session-level lock taken through a pool could be unlocked on a
@@ -446,7 +449,7 @@ with placeholders and comments; `.env` is gitignored.
 |---|---|---|
 | `DATABASE_URL` | none, **required** | Postgres connection string of the **runtime** role (`NOSUPERUSER`, owns the tables). In compose built from `POSTGRES_APP_PASSWORD` |
 | `DATABASE_MIGRATE_URL` | unset | Superuser connection used once at startup for `CREATE EXTENSION`; never used for requests. Unset → the extensions must already exist |
-| `SPOOR_PUBLIC_URL` | `http://localhost:3000` | Externally visible origin, no trailing path. Used for the origin check, cookie flags, invite and device links, install.md. Never derived from `Host` |
+| `SPOOR_PUBLIC_URL` | `http://localhost:3000` | Externally visible origin, no trailing path. Used for the origin check, cookie flags, invite and device links, install.md, and as the address passkeys are bound to: they need https with a domain name (or `localhost`), and changing the host makes existing ones unusable. Never derived from `Host` |
 | `SPOOR_PORT` | `3000` | Listen port inside the container |
 | `SPOOR_HOST` | `0.0.0.0` | Listen address |
 | `SPOOR_ADMIN_EMAIL` | none, required on an empty database | Bootstrap instance admin email |
@@ -477,7 +480,7 @@ with placeholders and comments; `.env` is gitignored.
 | `SPOOR_BACKUP_DIR` | unset; compose: `/var/lib/spoor/backups` (named volume `spoor-backups`) | Backup directory (ADR-0038): `backups/<id>/`, `exports/`, `.tmp/`. Unset = backups unavailable (the app still runs). Absolute path; a bind mount must be writable by uid 1000 |
 | `SPOOR_PG_BIN_DIR` | unset (PATH); image: `/usr/lib/postgresql/17/bin` | Directory of pg_dump, pg_restore and psql. Missing tools, or tools older (major) than the server, make backups unavailable |
 | `SPOOR_UPDATER_SECRET` | unset | One-click update (§3.1): the bearer secret the app sends the updater, 32 to 512 characters (shorter is a configuration error). Unset = the feature is off and no call is ever made |
-| `SPOOR_SECRETS_KEY` | unset | Encrypts the provider API keys instance admins store in the database (AES-256-GCM, ADR-0067; [embedding-providers.md](embedding-providers.md) §9). A random key that decodes as base64, base64url or hex to **at least 32 bytes**: `openssl rand -base64 32`. Anything else (a passphrase, a short string) stops startup, because HKDF does not stretch passwords. Unset = provider keys can only come from env; providers without a key keep working. Startup logs one line `secrets key` with `secrets_key_set`, the non-secret `key_id` and `previous_key_set`; the key itself is never logged, returned or stored |
+| `SPOOR_SECRETS_KEY` | unset | Encrypts the provider API keys instance admins store in the database and the authenticator-app (TOTP) secrets of users (AES-256-GCM, ADR-0067; [embedding-providers.md](embedding-providers.md) §9, [two-factor.md](two-factor.md) §4). A random key that decodes as base64, base64url or hex to **at least 32 bytes**: `openssl rand -base64 32`. Anything else (a passphrase, a short string) stops startup, because HKDF does not stretch passwords. Unset = provider keys can only come from env and nobody can set up an authenticator app; providers without a key and passkeys keep working. Startup logs one line `secrets key` with `secrets_key_set`, the non-secret `key_id` and `previous_key_set`; the key itself is never logged, returned or stored |
 | `SPOOR_SECRETS_KEY_PREVIOUS` | unset | The key before the last rotation, same format: still read, so keys stored under it keep working until an instance admin presses "Re-encrypt" (operations.md, "Secrets key"). Also how a backup made under an older key is read after a restore. A configuration error when set without `SPOOR_SECRETS_KEY` or equal to it (also in another encoding) |
 | `SPOOR_UPDATER_URL` | `http://updater:8765` | Where the updater listens (http or https). Not passed through by `docker-compose.yml` |
 | `NODE_ENV` | `production` in the image | Set by the image; do not change |
@@ -534,7 +537,7 @@ import `@spoor/shared` from its `dist/`, so jobs that type-check or test build i
 | `unit` | | | build shared, `pnpm -r run test:unit` (shared, server unit project, web, cli); CLI package smoke test: `pnpm --filter "spoor-memory..." build && pnpm --filter spoor-memory test:pack` (ADR 0013) |
 | `integration` | | pgvector | installs `postgresql-client-17` from PGDG (`SPOOR_PG_BIN_DIR=/usr/lib/postgresql/17/bin`, for the backup tests), build shared, `pnpm --filter @spoor/server test:integration` with `SPOOR_JOBS=off` (REST + MCP tools, fake EmbeddingProvider), then creates the database `spoor_eval_test` and runs the recall eval `pnpm eval:recall --provider fake` against it (search-and-digest.md section 9). Locally the backup tests use real tools on PATH, else a `docker exec` shim into `spoor-test-db` (`packages/server/test/pg-shim`), else they are skipped |
 | `e2e-server` | lint, unit, integration | pgvector | `pnpm build`, `pnpm --filter @spoor/server test:e2e` (real server in process, the built CLI; database `<name>_e2e_test`) |
-| `e2e-web` | lint, unit, integration | pgvector | `pnpm --filter @spoor/web exec playwright install --with-deps chromium`, then `pnpm e2e` (builds shared, server and web; Playwright starts the built server with the fake embedding model on database `<name>_web_e2e_test` and a random port, serving the built SPA); `actions/upload-artifact` uploads `packages/web/playwright-report` and `test-results` on failure |
+| `e2e-web` | lint, unit, integration | pgvector | `pnpm --filter @spoor/web exec playwright install --with-deps chromium`, then `pnpm e2e` (builds shared, server and web; Playwright starts the built server with the fake embedding model on database `<name>_web_e2e_test` and a random port, serving the built SPA, and a second one on `<name>_web_e2e_2fa_test` for the two-factor spec); `actions/upload-artifact` uploads `packages/web/playwright-report` and `test-results` on failure |
 | `compose-smoke` | lint, unit, integration | | BRIEF DoD 1 as an operator runs it (deviations H13, review-log-phase5 D1): `.env` from `.env.example` with generated passwords and an admin, `docker compose up -d --build --wait --wait-timeout 600`, `curl /healthz`, the bootstrap admin logs in (`POST /api/v1/auth/login`), logs on failure, `docker compose down -v`. Runs also when `release.yml` calls the workflow |
 | `image` | all of the above | | QEMU + buildx, multi-arch `linux/amd64,linux/arm64` build with the GHA cache. On a push to `main` it logs in to GHCR (`packages: write`) and pushes `develop` and `sha-<short>` (ADR-0019), but only when `spoor-memory@<server version>` is already on npm (I30); pull requests only build. Skipped when `release.yml` calls the workflow (`skip_image: true`) |
 

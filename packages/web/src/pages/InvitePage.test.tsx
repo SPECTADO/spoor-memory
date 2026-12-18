@@ -94,6 +94,22 @@ describe('InvitePage', () => {
     expect(m.find('POST', '/api/v1/invites/accept')[0]?.body).toEqual({ token: TOKEN, password: PASSWORD })
   })
 
+  it('reset of a user with 2FA creates no session: goes to the login page with a note', async () => {
+    const m = mockApi({
+      'POST /api/v1/invites/preview': [200, preview({ reset: true, email: 'bob@example.com', grants: [] })],
+      'POST /api/v1/invites/accept': [201, { user: meFixture().user, login_required: true }],
+    })
+    const { router } = renderApp(`/invite#${TOKEN}`)
+    await userEvent.type(await screen.findByLabelText(/^New password/), PASSWORD)
+    await userEvent.type(screen.getByLabelText(/^Repeat/), PASSWORD)
+    await userEvent.click(screen.getByRole('button', { name: 'Set password and log in' }))
+    expect(await screen.findByRole('heading', { name: 'Log in' })).toBeInTheDocument()
+    expect(screen.getByText('Password set. Log in to continue.')).toBeInTheDocument()
+    expect(router.state.location.pathname).toBe('/login')
+    // nothing of the app was asked for: there is no session
+    expect(m.find('GET', '/api/v1/me')).toHaveLength(0)
+  })
+
   it('explains an invalid link', async () => {
     mockApi({ 'POST /api/v1/invites/preview': apiError(404, 'not_found') })
     renderApp(`/invite#${TOKEN}`)

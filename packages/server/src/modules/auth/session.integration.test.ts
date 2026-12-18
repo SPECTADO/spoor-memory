@@ -123,6 +123,7 @@ describe('session lifecycle', () => {
     expect(me).toEqual({
       user: { id: u.id, email: 'ann@example.com', name: u.name, is_admin: false, shared_editor: false },
       memberships: [{ project: { id: p.id, slug: 'acme', name: 'Acme' }, role: 'editor' }],
+      two_factor: { enabled: false, setup_required: false },
     })
   })
 

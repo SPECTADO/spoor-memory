@@ -117,7 +117,8 @@ e2e/           Playwright specs; support/ has the server launcher (server.mjs), 
   the **built** server serving the built SPA. `playwright.config.ts` starts `e2e/support/server.mjs` (the server's `dist/`
   wired like `src/index.ts`, with the deterministic fake embedding model) on a random port (`SPOOR_E2E_PORT` pins it) and a
   database of its own, `<test db>_web_e2e_test`, dropped and created per run on the server of `pnpm test:db:up` (or
-  `DATABASE_URL`); the bootstrap admin is `admin@example.com` / `admin-password-e2e`. Needs the test database up and
+  `DATABASE_URL`), and a second server for `two-factor.spec.ts` (next port, `<test db>_web_e2e_2fa_test`, public URL on
+  `localhost`, a test `SPOOR_SECRETS_KEY`); the bootstrap admin is `admin@example.com` / `admin-password-e2e`. Needs the test database up and
   Chromium installed once: `pnpm exec playwright install chromium`. The server gets a fresh `SPOOR_BACKUP_DIR`
   (`<tmpdir>/spoor-web-e2e-<port>`) and passes `SPOOR_PG_BIN_DIR` on from the environment. Without pg client tools the
   backups step only checks the "not available" state. CI installs postgresql-client-17. Locally,
@@ -126,4 +127,7 @@ e2e/           Playwright specs; support/ has the server launcher (server.mjs), 
   - `fullstack.spec.ts` walks the real stack with two browser contexts (admin and an invited user), serially. Reach for
     `sql()` from `e2e/support/db.ts` only for state the UI cannot make quickly (old timestamps), and for API calls from a
     page use `page.request` with an `origin` header (the server checks it on unsafe methods).
+  - `two-factor.spec.ts` is a serial walk too, with Chrome's virtual authenticator (CDP `WebAuthn.*`) and codes computed in
+    the test. It owns its server because its policy locks out users without 2FA, and because passkeys do not work on an IP
+    address.
   - `foundation`, `browse` and `item` specs mock `/api/v1` with `page.route`, so they need no data.

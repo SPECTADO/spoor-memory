@@ -88,7 +88,8 @@ CREATE TABLE sessions (
   created_at   timestamptz NOT NULL DEFAULT now(),
   last_seen_at timestamptz NOT NULL DEFAULT now(),   -- idle expiry: last_seen_at + 14 d
   expires_at   timestamptz NOT NULL,                  -- absolute: created_at + 30 d
-  user_agent   text CHECK (length(user_agent) <= 300)
+  user_agent   text CHECK (length(user_agent) <= 300),
+  reauth_at    timestamptz                     -- last re-authentication, good for 10 min of 2FA changes (migration 0025)
 );
 CREATE INDEX sessions_user_idx ON sessions (user_id);
 CREATE INDEX sessions_expires_idx ON sessions (expires_at);
@@ -194,6 +195,77 @@ CREATE INDEX device_codes_pending_idx ON device_codes (created_at) WHERE status 
 -- storage bound: at most 10,000 live rows instance-wide; a new code evicts the oldest pending rows
 -- (auth-and-security.md §6).
 ```
+
+### 2.0a Two-factor login and passkeys (migration 0025, [two-factor.md](two-factor.md) section 2)
+
+```sql
+CREATE TABLE user_totp (                        -- the authenticator app: at most one per user
+  user_id            uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  secret_enc         text,                      -- sealed under SPOOR_SECRETS_KEY (lib/secrets.ts), bound to the user
+  confirmed_at       timestamptz,               -- set = this factor is on
+  last_step          bigint CHECK (last_step >= 0),  -- time step of the last accepted code: no code works twice
+  pending_secret_enc text,                      -- a setup nobody confirmed yet; the old app keeps working
+  pending_expires_at timestamptz,               -- 10 minutes
+  created_at         timestamptz NOT NULL DEFAULT now(),
+  CHECK ((secret_enc IS NULL) = (confirmed_at IS NULL) AND (secret_enc IS NULL) = (last_step IS NULL)),
+  CHECK ((pending_secret_enc IS NULL) = (pending_expires_at IS NULL)),
+  CHECK (secret_enc IS NOT NULL OR pending_secret_enc IS NOT NULL)
+);                                              -- both *_enc columns also CHECK the sealed format `v1.<kid>.<iv>.<data>`
+
+CREATE TABLE user_passkeys (                    -- at most 20 per user (app rule)
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id       uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  credential_id text NOT NULL UNIQUE CHECK (length(credential_id) <= 1364 AND credential_id ~ '^[A-Za-z0-9_-]+$'),
+  rp_id         text NOT NULL CHECK (length(rp_id) BETWEEN 1 AND 253),  -- the host it was made for
+  public_key    bytea NOT NULL CHECK (octet_length(public_key) BETWEEN 1 AND 4096),  -- COSE
+  counter       bigint NOT NULL CHECK (counter BETWEEN 0 AND 4294967295),
+  transports    text[] NOT NULL DEFAULT '{}',   -- CHECK: only the known transport names
+  device_type   text NOT NULL CHECK (device_type IN ('singleDevice','multiDevice')),
+  backed_up     boolean NOT NULL,
+  name          text NOT NULL CHECK (length(name) BETWEEN 1 AND 100),
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  last_used_at  timestamptz
+);
+CREATE INDEX user_passkeys_user_idx ON user_passkeys (user_id);
+
+CREATE TABLE user_recovery_codes (
+  user_id    uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  code_hash  bytea NOT NULL CHECK (octet_length(code_hash) = 32),  -- sha256 of the normalised code (80 random bits)
+  created_at timestamptz NOT NULL DEFAULT now(),
+  used_at    timestamptz,                       -- single use; a used code stays until the set is replaced
+  PRIMARY KEY (user_id, code_hash)
+);
+
+CREATE TABLE auth_challenges (                  -- the state between two requests of one flow, 5 minutes
+  id_hash             bytea PRIMARY KEY,        -- sha256(challenge cookie)
+  purpose             text NOT NULL CHECK (purpose IN ('login_second_factor','passkey_login','passkey_register','reauth')),
+  user_id             uuid REFERENCES users(id) ON DELETE CASCADE,  -- NULL exactly for passkey_login
+  session_id_hash     bytea,                    -- passkey_register and reauth; no foreign key, see below
+  webauthn_challenge  text,
+  password_changed_at timestamptz,              -- login_second_factor: a changed password ends the login
+  attempts            smallint NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 5),
+  created_at          timestamptz NOT NULL DEFAULT now(),
+  expires_at          timestamptz NOT NULL      -- further CHECKs tie each purpose to its columns
+);
+CREATE INDEX auth_challenges_user_idx ON auth_challenges (user_id);
+CREATE INDEX auth_challenges_expires_idx ON auth_challenges (expires_at);
+CREATE INDEX auth_challenges_anonymous_idx ON auth_challenges (created_at) WHERE purpose = 'passkey_login';
+
+CREATE TABLE second_factor_locks (              -- wrong codes in a row over all logins of a user
+  user_id      uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  failures     integer NOT NULL CHECK (failures >= 1),
+  locked_until timestamptz,
+  updated_at   timestamptz NOT NULL DEFAULT now()
+);
+```
+
+- 2FA is on when `user_totp.confirmed_at` is set or the user has a `user_passkeys` row; recovery codes and a pending setup
+  alone do not count.
+- `auth_challenges.session_id_hash` has no foreign key, because a full restore truncates `sessions` and Postgres refuses
+  that for a table another one references.
+- `auth_challenges` and `second_factor_locks` are left out of backup dumps. The other three are in them, but a full restore
+  puts the live rows of every user the instance knows back (two-factor.md section 8). For that it writes the helper table
+  `spoor_restore_two_factor`, which is not in `schema.ts` and exists only from the restore's commit to the next startup step.
 
 ### 2.0 Project links (0.11, migration 0017)
 
@@ -1079,7 +1151,8 @@ transaction as any change to these tables or to `embedding` (ADR-0069).
 ```sql
 CREATE TABLE instance_settings (        -- instance-wide settings edited in the web UI (ADR-0040, migration 0010)
   key        text PRIMARY KEY,          -- 'backup': BackupSettings of packages/shared/src/api/backups.ts;
-                                        -- 'embedding', 'embedding_generation' (0.10.0, see above)
+                                        -- 'embedding', 'embedding_generation' (0.10.0, see above);
+                                        -- 'two_factor': {policy: off|admins|all} (no row = off, unreadable = all)
   value      jsonb NOT NULL,
   updated_at timestamptz NOT NULL DEFAULT now(),
   updated_by uuid REFERENCES users(id) ON DELETE SET NULL
@@ -1108,7 +1181,7 @@ CREATE INDEX export_tasks_requested_by_idx ON export_tasks (requested_by, create
 CREATE INDEX export_tasks_project_idx ON export_tasks (project_id, created_at DESC);
 ```
 Backups themselves have no table: the backup directory is the catalog (ADR-0038). A full restore keeps the live
-`instance_settings` `backup` value (ADR-0039).
+`instance_settings` `backup` value (ADR-0039) and, for a backup of this instance, the live `two_factor` value.
 Project deletion (instance admin, UI only) sets `spoor.allow_purge` and cascades everything.
 `audit_log` rows of the project are kept (no FK) and are purged only by that same transaction.
 

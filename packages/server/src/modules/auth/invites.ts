@@ -15,10 +15,13 @@ import { isUniqueViolation, type Tx, withTx } from '../../lib/db.js'
 import type { ServerDeps } from '../../lib/deps.js'
 import { ApiError } from '../../lib/errors.js'
 import { cursorTimestamp, decodeTypedCursor, page } from '../../lib/pagination.js'
+import { deleteUserChallenges } from './challenges.js'
+import { clearSecondFactorLock, isTwoFactorOn, lockUser } from './factors.js'
 import type { UserContext } from './middleware.js'
 import type { PasswordHasher } from './passwords.js'
-import { authUser, revokeUserTokens, userJson } from './service.js'
+import { revokeUserTokens } from './service.js'
 import { createSession, deleteUserSessions } from './sessions.js'
+import { authUser, userJson } from './user-json.js'
 
 type InviteRow = typeof invites.$inferSelect
 export type InviteStatus = 'open' | 'used' | 'expired' | 'revoked'
@@ -322,7 +325,8 @@ export class InviteService {
    * One transaction. The `UPDATE … SET used_at = now() … RETURNING` is the single-use gate (it also
    * re-checks that the creator still backs the invite, `creatorBacks`); a later
    * error (`already_exists`, `invalid_input`) rolls it back, so the invite stays unused.
-   * Returns the session cookie value, or null when the account is disabled (reset only).
+   * Returns the session cookie value, or null when the user has to log in: a reset of a user with 2FA (an invite
+   * link is no second factor) or of a disabled one.
    */
   async accept(input: InviteAcceptInput, userAgent: string | undefined) {
     const { db } = this.deps
@@ -348,6 +352,7 @@ export class InviteService {
 
       if (inv.resetUserId !== null) {
         // reset: exactly this user, by id; name and email are ignored
+        await lockUser(tx, inv.resetUserId, 'update')
         const [u] = await tx
           .update(users)
           .set({ passwordHash, passwordChangedAt: sql`now()` })
@@ -355,6 +360,8 @@ export class InviteService {
           .returning()
         if (!u) throw new ApiError('not_found')
         await deleteUserSessions(tx, u.id)
+        await deleteUserChallenges(tx, u.id)
+        await clearSecondFactorLock(tx, u.id)
         const revoked = inv.resetRevokeTokens ? await revokeUserTokens(tx, u.id) : 0
         await tx.update(invites).set({ usedBy: u.id }).where(eq(invites.id, inv.id))
         const ctx: AuthContext = {
@@ -369,7 +376,8 @@ export class InviteService {
           summary: `${u.email} reset their password with an invite`,
           data: { user_id: u.id, invite_id: inv.id, tokens_revoked: revoked },
         })
-        const sid = u.disabledAt === null ? await createSession(tx, u.id, userAgent) : null
+        const mayEnter = u.disabledAt === null && !(await isTwoFactorOn(tx, u.id))
+        const sid = mayEnter ? await createSession(tx, u.id, userAgent) : null
         return { user: userJson(u), sid, reset: true }
       }
 

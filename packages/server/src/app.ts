@@ -69,7 +69,11 @@ export const DB_UNAVAILABLE_RETRY_AFTER_S = 5
  * so it is answered 503 `busy` with `Retry-After` (which the CLI retries) instead of 500 `internal`.
  */
 export function handleAppError(err: unknown, c: Context<AppEnv>): Response {
-  if (err instanceof ApiError) return apiErrorResponse(c, err)
+  if (err instanceof ApiError) {
+    const wait = err.code === 'second_factor_locked' ? err.details?.retry_after_s : undefined
+    if (wait !== undefined) c.header('Retry-After', String(wait))
+    return apiErrorResponse(c, err)
+  }
   if (err instanceof HTTPException) return err.getResponse()
   if (isDbUnavailable(err)) {
     c.get('log')?.warn({ err: loggableError(err) }, 'database unavailable')
@@ -197,7 +201,7 @@ export function createAppModules(
     shared.update,
   )
   return {
-    auth: createAuthModule(deps),
+    auth: createAuthModule(deps, { secrets: shared.embedding?.secrets }),
     projects: createProjectsModule(deps),
     links,
     proposals,
@@ -354,6 +358,8 @@ export function createApp({ config, logger, state, ports, pingDb, modules: m }: 
       })),
       // the instance default's provider (SPOOR_EMBEDDING_DEFAULT, else the admin's choice, else local)
       default_provider: ports.embeddings.defaultProvider.name,
+      // whether the login page shows "Sign in with a passkey" (docs/design/two-factor.md section 4)
+      passkeys: m.auth.twoFactor.passkeys.rpId !== null,
     }),
   )
 
