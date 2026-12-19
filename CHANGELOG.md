@@ -4,6 +4,21 @@ All notable changes. Format after Keep a Changelog; versions follow semver.
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-19
+
+A documentation release for the npm package. The server and the CLI behave as in 0.13.1; no migration and no setting change.
+
+### Upgrade notes
+
+- **CLI.** Install the matching CLI (`npm i -g spoor-memory@0.13.2`); it has no change of behaviour.
+
+### Changed
+
+- **npm page of the CLI.** The README of `spoor-memory` on npmjs.com now starts with what Spoor Memory is (self-hosted,
+  web-based shared team memory for AI coding agents), says that the package is only the client and needs a deployed
+  Spoor Memory server, links to the repository, and gives a quick install in three steps: deploy the server, install the
+  CLI, connect a repository. Its links are absolute, so they work on npm. The package description and keywords say the same.
+
 ## [0.13.1] - 2026-12-18
 
 A patch release: no critical or high `pnpm audit` advisory is left, and the reliability findings of the CI-based

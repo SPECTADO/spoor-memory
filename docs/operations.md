@@ -368,6 +368,7 @@ With `SPOOR_AUTO_INIT=0`, in CI, and with a CLI before 0.11.1 it asks for `spoor
 - *Secrets key.* Authenticator apps need `SPOOR_SECRETS_KEY` (section 3); passkeys need https with a domain name (section 4).
 - *CLI.* Install the `spoor-memory` version of the server; it has no change of its own.
 - *0.13.1* has no migration and no setting change: dependency updates for security advisories and reliability fixes.
+- *0.13.2* has no migration and no setting change: only the README of the npm package changed.
 - *Proxy.* When you rate-limit logins at the proxy, add `POST /api/v1/auth/passkey/options` (section 4).
 - *Requiring it.* An instance admin turns on 2FA on their own account first, then chooses the policy on Admin, Users. It counts at
   the next request: a covered user without 2FA can then reach only its setup. Tokens, agents and the CLI keep working. Lowering
