@@ -1,12 +1,19 @@
 {
   "name": "spoor-memory",
   "version": "0.13.1",
-  "description": "Spoor CLI and Claude Code hooks: device login, ADR/doc mirror, session digest for a self-hosted Spoor memory server",
+  "description": "CLI and Claude Code hooks for Spoor Memory, the self-hosted, web-based shared team memory for AI coding agents (needs a deployed Spoor Memory server)",
   "keywords": [
     "spoor",
     "memory",
+    "team-memory",
+    "ai-agents",
+    "agent-memory",
     "mcp",
     "claude-code",
+    "cursor",
+    "codex",
+    "self-hosted",
+    "cli",
     "adr",
     "hooks"
   ],

@@ -1,17 +1,81 @@
-# spoor-memory (CLI and Claude Code hooks)
+# spoor-memory
 
-The `spoor` command: device login, repo setup, the ADR/doc mirror, client-side ADR drafting and the three
-Claude Code hooks. Behaviour is specified in [`docs/design/cli-and-hooks.md`](../../docs/design/cli-and-hooks.md)
-(implementation notes in its section 11); the reasons are in ADRs 0006, 0008, 0009 and 0010.
+**The command-line client (`spoor`) for [Spoor Memory](https://github.com/SPECTADO/spoor-memory): self-hosted, web-based
+shared team memory for AI coding agents.**
 
-## Quick start (one repository)
+Coding agents forget everything between sessions, and each developer's agent learns the same lessons separately. Spoor
+gives a whole team one memory per project: agents read and write it over [MCP](https://modelcontextprotocol.io), and
+people browse, edit and review the same content in a web UI. What one agent learns on Monday, every teammate's agent
+knows on Tuesday.
+
+> **This package is only the client. It does nothing without a Spoor Memory server.** The memory, the web UI and the MCP
+> endpoint live in a server that you (or your team's admin) deploy with Docker on your own machine. Set that up first:
+> [Deploy the server](#1-deploy-the-server-once-per-team).
+
+- Source, server and full documentation: <https://github.com/SPECTADO/spoor-memory>
+- Issues: <https://github.com/SPECTADO/spoor-memory/issues>
+- Changelog: <https://github.com/SPECTADO/spoor-memory/blob/main/CHANGELOG.md>
+- Licence: MIT
+
+## What the CLI does
+
+The server holds the memory; this CLI connects a git repository to one project on it:
+
+- **`spoor login`** signs you in from the terminal (device flow) and writes the MCP server entry, the Claude Code hooks
+  and an `AGENTS.md` block into the repository, with no secret in any committed file.
+- **Claude Code hooks** add a digest of the project memory to every session (about 1,500 tokens), push ADRs and docs
+  to the server when the agent edits them, and draft ADRs from the decisions the agent recorded.
+- **`spoor adr import` / `spoor docs import`** bring in the ADRs and docs the repository already has, and keep
+  `docs/adr/*.md` mirrored with the server afterwards.
+
+Claude Code is the fully integrated client. Cursor, Codex, Gemini CLI and any other MCP client use the same server and
+the same memory tools over MCP; they need only an endpoint and a token
+([setup per tool](https://github.com/SPECTADO/spoor-memory#ai-tool-integration)), and the CLI is optional for them.
+
+## Quick install
+
+### 1. Deploy the server (once per team)
+
+Skip this if your team already runs Spoor: ask the admin for the server URL and the project slug.
+
+You need a machine with Docker (Compose plugin 2.23.1 or later). One command downloads the install script, which asks a
+few questions, generates every secret and writes a ready-to-run `docker-compose.yml` and `.env`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SPECTADO/spoor-memory/main/deploy/install.sh | sh
+cd <the directory you chose> && docker compose up -d
+```
+
+Open the URL you chose, log in as the admin and create a project. HTTPS with your own domain, updates, backups and
+Windows: [Install the server](https://github.com/SPECTADO/spoor-memory#install-the-server-docker-compose).
+
+### 2. Install the CLI (every developer)
+
+Node 22 or later. Install globally, because the hooks look for `spoor` on the `PATH`, and use the version of your
+server (the web UI and the project's install page show it):
+
+```sh
+npm i -g spoor-memory@<server version>
+```
+
+### 3. Connect a repository
+
+```sh
+cd <your repo>                                # every command runs from the repo root (never from your home directory)
+spoor login --server https://spoor.example.com --project acme
+```
+
+Approve the login in the browser, restart Claude Code and approve the `spoor` MCP server. The agent now starts every
+session with the team's memory. The rest of this page is the reference: what `spoor login` writes, every command and
+option, and how imports work. The behaviour is specified in
+[`docs/design/cli-and-hooks.md`](https://github.com/SPECTADO/spoor-memory/blob/main/docs/design/cli-and-hooks.md).
+
+## Connecting a repository in detail
 
 Your Spoor admin gives you the server URL and the project slug; the project's install doc
 `<server>/p/<slug>/install.md` has the same steps with the values filled in.
 
 ```sh
-npm i -g spoor-memory@<server version>        # Node 22 or later; global: the hooks look for spoor on the PATH
-cd <your repo>                                # every command runs from the repo root (never from your home directory)
 spoor login --server https://spoor.example.com --project acme --no-browser
 ```
 
@@ -102,7 +166,7 @@ Commit `spoor.config.json`, `.mcp.json`, `.claude/settings.json`, `AGENTS.md`, `
 
 `spoor.config.json` (committed; `spoor init` creates it; every key optional): `server`, `project` (never the token), `adr_dir`
 (default `docs/adr`), `docs.{include, exclude, write_back}`, `draft.{enabled, command, timeout_s, max_per_run, deadline_s,
-in_ci}`, `context.{max_tokens, max_files}`, `recall.{enabled, max_items, min_chars, min_cos}`, `local_memory.{mode, paths}`. Details: [cli-and-hooks.md](../../docs/design/cli-and-hooks.md) §2.
+in_ci}`, `context.{max_tokens, max_files}`, `recall.{enabled, max_items, min_chars, min_cos}`, `local_memory.{mode, paths}`. Details: [cli-and-hooks.md](https://github.com/SPECTADO/spoor-memory/blob/main/docs/design/cli-and-hooks.md) §2.
 
 ## Commands
 
